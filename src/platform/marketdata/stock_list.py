@@ -22,7 +22,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = get_data_dir()
 CACHE_FILE = DATA_DIR / "stock_list_cache.json"
 CACHE_TTL = 86400 * 7  # 7 days
-CACHE_VERSION = 2  # Include listed ETFs; refresh pre-ETF catalogs once.
+CACHE_VERSION = 3  # 北交所清单只保留现行 920xxx 与「已切换」旧代码，需重建一次缓存。
 
 # 东方财富 A 股（使用 push2delay 域名，避免重定向）
 EASTMONEY_URL = "http://80.push2delay.eastmoney.com/api/qt/clist/get"
@@ -123,6 +123,40 @@ def _save_cache(stocks: list[dict], *, ttl: int = CACHE_TTL):
         json.dump({"version": CACHE_VERSION, "ts": time.time(), "ttl": ttl, "stocks": stocks}, f, ensure_ascii=False)
 
 
+def cache_age_seconds() -> float | None:
+    """清单缓存距今多少秒；文件缺失或损坏返回 None。
+
+    业务层用它判断清单是否「已过期到不可信」：清单过期时据此删标的会把
+    新上市股票误杀，此时应改为放行（fail-open）。
+    """
+    if not os.path.exists(CACHE_FILE):
+        return None
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return max(0.0, time.time() - float(data.get("ts") or 0))
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+# 清单刷新后的回调：业务层（如 stock_names）持有 lru_cache 快照，
+# 不失效就会一直用启动时那份清单，刷新形同虚设。
+_REFRESH_LISTENERS: list = []
+
+
+def add_refresh_listener(listener) -> None:
+    if listener not in _REFRESH_LISTENERS:
+        _REFRESH_LISTENERS.append(listener)
+
+
+def _notify_refreshed() -> None:
+    for listener in list(_REFRESH_LISTENERS):
+        try:
+            listener()
+        except Exception:
+            logger.warning("证券清单刷新回调执行失败", exc_info=True)
+
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
     "Accept": "application/json, text/plain, */*",
@@ -216,6 +250,21 @@ def _fetch_bj_page(client: httpx.Client, page: int) -> list[dict]:
     return [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "CN"} for item in items]
 
 
+def _keep_bse_only(items: list[dict]) -> list[dict]:
+    """东财 ``m:0+t:81`` 实际返回全部新三板（实测 6764 条），这里做一次源头裁剪。
+
+    只保留现行北交所代码 920xxx，以及带「(已切换)」标记的旧代码（8xxxxx）——
+    后者用于把新闻里的旧代码映射回 920xxx，其余 8xxxxx 是新三板，不可交易。
+    """
+    kept: list[dict] = []
+    for item in items:
+        symbol = str(item.get("symbol") or "")
+        name = str(item.get("name") or "")
+        if symbol.startswith("920") or "(已切换)" in name:
+            kept.append(item)
+    return kept
+
+
 def _fetch_bj_from_eastmoney() -> list[dict]:
     """东方财富北交所列表（HTTP 分页并发获取）"""
     with httpx.Client(follow_redirects=True, headers=HEADERS, timeout=30) as client:
@@ -230,7 +279,7 @@ def _fetch_bj_from_eastmoney() -> list[dict]:
         stocks = [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "CN"} for item in first_items]
 
         if total <= PAGE_SIZE:
-            return stocks
+            return _keep_bse_only(stocks)
 
         # 剩余页并发获取
         pages_needed = (total + PAGE_SIZE - 1) // PAGE_SIZE
@@ -242,7 +291,7 @@ def _fetch_bj_from_eastmoney() -> list[dict]:
                 except Exception as e:
                     logger.warning(f"东方财富北交所第 {futures[future]} 页获取失败: {e}")
 
-    return stocks
+    return _keep_bse_only(stocks)
 
 
 def _fetch_us_page(client: httpx.Client, page: int) -> list[dict]:
@@ -346,6 +395,32 @@ def _fetch_etf_from_sina() -> list[dict]:
             return [item for page in pool.map(fetch_page, range(1, pages + 1)) for item in page]
 
 
+def _fetch_lof_from_sina() -> list[dict]:
+    """场内 LOF 目录（深市 16xxxx / 沪市 50xxxx）：东财 ETF 板块不收录 LOF。"""
+    base = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center."
+    with httpx.Client(headers={"Referer": "https://finance.sina.com.cn/"}, timeout=10) as client:
+        def fetch_page(page):
+            response = client.get(base + "getHQNodeData", params={
+                "node": "lof_hq_fund", "page": page, "num": PAGE_SIZE,
+                "sort": "symbol", "asc": 1,
+            })
+            response.raise_for_status()
+            items = response.json()
+            if not isinstance(items, list) or not items:
+                raise ValueError("empty Sina LOF page")
+            return [
+                # LOF 是场内基金，按 ETF 口径处理：不参与个股名称索引与正文回填。
+                {"symbol": str(item["code"]), "name": str(item["name"]), "market": "CN", "asset_type": "etf"}
+                for item in items
+            ]
+        response = client.get(base + "getHQNodeStockCount", params={"node": "lof_hq_fund"})
+        response.raise_for_status()
+        total = int(response.json())
+        pages = (total + PAGE_SIZE - 1) // PAGE_SIZE
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            return [item for page in pool.map(fetch_page, range(1, pages + 1)) for item in page]
+
+
 def _catalog_key(item: dict) -> str:
     if item["market"] != "CN":
         return item["market"]
@@ -388,6 +463,15 @@ def refresh_stock_list() -> list[dict]:
                 failed.add(catalog)
         stocks.extend(items)
 
+    # 场内基金补齐：东财 ETF 板块不含 LOF（501/160/161/162 等）与部分债券 ETF
+    # （511010/511260/511380），用新浪节点的完整目录补上；单个补充源失败只告警，
+    # 不把 ETF 目录整体判为失败（否则会连带保留旧 ETF 并缩短缓存 TTL）。
+    for label, fetch in (("ETF", _fetch_etf_from_sina), ("LOF", _fetch_lof_from_sina)):
+        try:
+            stocks.extend(fetch())
+        except Exception as exc:
+            logger.warning("%s supplement failed: %s", label, exc)
+
     previous = _load_cache(allow_stale=True) or []
     stocks.extend(item for item in previous if _catalog_key(item) in failed)
     by_key = {}
@@ -397,6 +481,7 @@ def refresh_stock_list() -> list[dict]:
     stocks = list(by_key.values())
     if stocks:
         _save_cache(stocks, ttl=300 if failed else CACHE_TTL)
+        _notify_refreshed()
     return stocks
 
 

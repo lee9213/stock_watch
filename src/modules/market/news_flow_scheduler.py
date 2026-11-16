@@ -176,10 +176,17 @@ class NewsFlowScheduler:
         news_ids: list[int],
         *,
         log_label: str,
-    ) -> tuple[int, int]:
-        """按 id 入队；返回 (入队数, 因队列满跳过数)。已在队列中的 id 静默跳过。"""
+        allow_preempt: bool = False,
+    ) -> tuple[int, int, int]:
+        """按 id 入队；返回 (入队数, 因队列满跳过数, 抢占丢弃的旧条目数)。
+
+        已在队列中的 id 静默跳过。``allow_preempt=True`` 时，队列满会从 FIFO
+        头部取出最老的存量给新 id 让位——事件驱动的核心是时效性，新采集的新闻
+        价值远高于已排队多时的存量。抢占出的旧条目仍在库中，由 catchup 下轮捞回。
+        """
         enqueued = 0
         skipped_full = 0
+        preempted_old = 0
         for index, raw_id in enumerate(news_ids):
             news_id = int(raw_id)
             if news_id in self._queued_ids:
@@ -187,27 +194,39 @@ class NewsFlowScheduler:
             try:
                 self._analyze_queue.put_nowait(news_id)
             except asyncio.QueueFull:
-                # 队列已满，本条及后续均跳过。
-                skipped_full = len(news_ids) - index
-                break
+                if allow_preempt:
+                    # 抢占最老的存量：从队列头部取出并标记移除，为新 id 腾位。
+                    try:
+                        evicted = self._analyze_queue.get_nowait()
+                        self._queued_ids.discard(evicted)
+                        preempted_old += 1
+                        self._analyze_queue.put_nowait(news_id)
+                    except asyncio.QueueEmpty:
+                        # 极端竞争：刚好被 worker 取走（单 loop 内几乎不会发生）。
+                        skipped_full = len(news_ids) - index
+                        break
+                else:
+                    skipped_full = len(news_ids) - index
+                    break
             self._queued_ids.add(news_id)
             enqueued += 1
-        if enqueued or skipped_full:
+        if enqueued or skipped_full or preempted_old:
             logger.info(
-                "分析 id 入队：%s enqueued=%s skipped_full=%s qsize=%s/%s",
+                "分析 id 入队：%s enqueued=%s skipped_full=%s preempted_old=%s qsize=%s/%s",
                 log_label,
                 enqueued,
                 skipped_full,
+                preempted_old,
                 self._analyze_queue.qsize(),
                 ANALYZE_QUEUE_MAXSIZE,
             )
-        elif skipped_full == 0 and not enqueued and news_ids:
+        elif news_ids:
             logger.debug(
                 "分析 id 入队：%s 候选均已在队列中 candidates=%s",
                 log_label,
                 len(news_ids),
             )
-        return enqueued, skipped_full
+        return enqueued, skipped_full, preempted_old
 
     def _enqueue_unanalyzed(
         self,
@@ -240,7 +259,7 @@ class NewsFlowScheduler:
             db.close()
 
         with track_job_run("news_flow", job_id, persist_idle=False) as summary:
-            enqueued, skipped_full = self._enqueue_news_ids(
+            enqueued, skipped_full, _preempted = self._enqueue_news_ids(
                 news_ids, log_label=log_label
             )
             summary["candidates"] = len(news_ids)
@@ -391,14 +410,21 @@ class NewsFlowScheduler:
                     self._analyze_queue.task_done()
 
     async def _push_strong_signals(self, news_ids: list[int]) -> None:
-        """强信号主动推送；只有真正跑起来的调度器才推，避免测试/离线实例乱发通知。"""
-        if _active_scheduler is not self:
+        """强信号主动推送；只有真正跑起来的调度器才推，避免测试/离线实例乱发通知。
+
+        并发推送：各 id 的 DB 读取、格式化可以并行，内部限流锁保证通知速率不被突破。
+        任何一条失败不影响其余。
+        """
+        if _active_scheduler is not self or not news_ids:
             return
-        for news_id in news_ids:
+
+        async def _push_one(nid: int) -> None:
             try:
-                await push_if_strong(news_id)
+                await push_if_strong(nid)
             except Exception:
-                logger.exception("强信号推送异常 id=%s", news_id)
+                logger.exception("强信号推送异常 id=%s", nid)
+
+        await asyncio.gather(*[_push_one(nid) for nid in news_ids])
 
     def _schedule_strong_signals(self, news_ids: list[int]) -> None:
         """把推送丢到后台：推送渠道（webhook/邮件）慢的时候不能卡住队列消费。"""
@@ -412,16 +438,21 @@ class NewsFlowScheduler:
         task.add_done_callback(self._push_tasks.discard)
 
     def _enqueue_created_ids(self, created_ids: list[int]) -> int:
-        """采集后：直接把本轮新入库 id 入队（不查库扫全量 pending）。"""
+        """采集后：直接把本轮新入库 id 入队（不查库扫全量 pending）。
+
+        开启 allow_preempt：队列满时抢占最老存量给新采集的新闻让位——
+        事件驱动的核心是时效性，新鲜事件必须优先处理。
+        """
         with track_job_run(
             "news_flow", "news_flow_analyze_after_ingest", persist_idle=False
         ) as summary:
-            enqueued, skipped_full = self._enqueue_news_ids(
-                created_ids, log_label="采集后分析"
+            enqueued, skipped_full, preempted_old = self._enqueue_news_ids(
+                created_ids, log_label="采集后分析", allow_preempt=True
             )
             summary["candidates"] = len(created_ids)
             summary["enqueued"] = enqueued
             summary["skipped_full"] = skipped_full
+            summary["preempted_old"] = preempted_old
             summary["qsize"] = self._analyze_queue.qsize()
             if enqueued <= 0:
                 summary["_idle"] = True

@@ -155,7 +155,10 @@ def test_batch_prompt_keeps_rules_but_shorter_than_before():
     # 压缩后仍明确要求条数与 index 对齐（解析依赖这两点）
     assert "index 必须对应" in prompt
     assert len(BATCH_OUTPUT_SPEC) < 320, "输出格式说明应已压缩"
-    assert len(prompt) < 1750, f"5 条批量 prompt 应短于 1750 字，实际 {len(prompt)}"
+    # 上限从 1750 放宽到 2100：新增「关联代码只能是 A 股/场内基金 + 海外事件必须映射
+    # A 股传导链」是硬约束（非法代码会被 merge_stocks 剔除，新闻会失去可执行标的），
+    # 该段约 230 字。相比原始 445 字输出说明 + 冗余强调的版本仍明显更短。
+    assert len(prompt) < 2100, f"5 条批量 prompt 应短于 2100 字，实际 {len(prompt)}"
 
 
 def test_analyze_worker_concurrency_is_two():

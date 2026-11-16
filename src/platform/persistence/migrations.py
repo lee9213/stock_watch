@@ -13,7 +13,12 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
-from src.platform.persistence.news_keys import has_similar_title, news_title_key
+from src.platform.persistence.news_keys import (
+    content_signature,
+    contents_duplicate,
+    has_similar_title,
+    news_title_key,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -3043,6 +3048,555 @@ def _m164_normalize_datasource_priority(conn: Connection) -> None:
     logger.info("数据源优先级归一化：%s 条记录按组重排为 0/10/20…", len(updates))
 
 
+def _m165_clean_news_relation_codes(conn: Connection) -> None:
+    """按当前口径重写存量新闻的 relations_stocks，清掉非 A 股代码。
+
+    A 股/场内基金的代码校验（``news_store.merge_stocks``）是 2026-11-03 才加上的，
+    之前入库的行里混着港股（00700）、美股（NVDA）、商品合约（ag9999）以及伪造
+    代码，实测占全部关联代码的 11.8%。这些代码既不能做行情联动，也会把字段语义
+    污染成「杂项列表」。这里用同一套 merge_stocks 重写历史行，保证历史数据与
+    实时链路口径一致；已合规的行原样保留，重复执行幂等。
+    """
+    if not _has_table(conn, "market_news"):
+        return
+    # 延迟导入：news_store 依赖 database 模块，顶层导入会形成循环。
+    from src.modules.market.news_store import merge_stocks
+
+    rows = conn.execute(
+        text(
+            "SELECT id, relations_stocks FROM market_news "
+            "WHERE relations_stocks IS NOT NULL AND relations_stocks <> ''"
+        )
+    ).all()
+    updates: list[dict] = []
+    for news_id, raw in rows:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, list):
+            continue
+        cleaned = merge_stocks(parsed)
+        if cleaned == parsed:
+            continue
+        updates.append({"id": news_id, "stocks": json.dumps(cleaned, ensure_ascii=False)})
+    if not updates:
+        return
+    conn.execute(
+        text("UPDATE market_news SET relations_stocks = :stocks WHERE id = :id"),
+        updates,
+    )
+    logger.info("存量新闻关联代码清洗：重写 %s 条", len(updates))
+
+
+# 存量重复清理的判重窗口：与实时链路一致（预判重索引与快照索引都按 12 小时开窗）。
+_DEDUPE_WINDOW_SECONDS = 12 * 3600
+# 多公司/多事件的汇总稿：删掉会连带丢掉别家公司的信息，既不合并也不删。
+_DEDUPE_ROUNDUP_MARKERS = (
+    "家公司", "汇总", "盘点", "一览", "集锦", "等多只", "等多支", "多只股票", "只股票涨停",
+)
+
+
+def _m166_merge_duplicate_news(conn: Connection) -> None:
+    """清理存量重复新闻：12 小时窗口内正文判重，每簇保留信息量最大的一条。
+
+    背景：入库判重原先读 ``digest``，而 ``digest`` 会被 LLM 改写成摘要，与原文差异
+    很大，已分析的老新闻挡不住后到的转载，实测 9% 的行是同一事件。这里用与实时
+    链路完全相同的 ``contents_duplicate`` 回扫历史数据。
+
+    保守原则（删错的代价远大于留重）：
+    - 判重本身已要求量化事实不矛盾、主体可对齐（见 ``news_keys.contents_duplicate``）；
+    - 多公司汇总稿不参与合并，避免删掉别家公司的信息；
+    - 被删行的量化事实若在保留行里找不到，就不删；
+    - 被删行写入 ``market_news_discards``（reason='duplicate_cleanup'），下一轮采集
+      不会再抓回同一条，也保留 md5 / url / 标题 / 正文供审计。
+    重复执行幂等：第二次跑时重复行已经删除，不会产生新的删除。
+    """
+    if not _has_table(conn, "market_news"):
+        return
+    # 延迟导入：news_store 依赖 database 模块，顶层导入会形成循环。
+    from src.modules.market.news_store import merge_stocks
+
+    rows = conn.execute(
+        text(
+            "SELECT id, news_time, analyzed, relation_level, relation_reason, "
+            "bullish_level, bullish_level_reason, relations_stocks, "
+            "COALESCE(NULLIF(raw_text, ''), digest) AS body, digest, "
+            "COALESCE(url, '') AS url, news_md5, COALESCE(title_key, '') AS title_key "
+            "FROM market_news ORDER BY news_time, id"
+        )
+    ).all()
+
+    def moment(value) -> datetime | None:
+        if isinstance(value, datetime):
+            return value.replace(tzinfo=None)
+        if not value:
+            return None
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "")).replace(tzinfo=None)
+        except ValueError:
+            return None
+
+    def parse_stocks(raw) -> list:
+        if isinstance(raw, list):
+            return raw
+        if not isinstance(raw, str) or not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        return parsed if isinstance(parsed, list) else []
+
+    items: list[dict] = []
+    for row in rows:
+        when = moment(row.news_time)
+        if when is None:
+            continue
+        body = row.body or ""
+        items.append({
+            "id": row.id,
+            "when": when,
+            "analyzed": int(row.analyzed or 0),
+            "stocks": row.relations_stocks,
+            "body": body,
+            "digest": row.digest or "",
+            "url": row.url or "",
+            "news_md5": row.news_md5,
+            "title_key": row.title_key or news_title_key(body),
+            "sig": content_signature(body),
+            "relation_level": row.relation_level,
+            "relation_reason": row.relation_reason or "",
+            "bullish_level": row.bullish_level,
+            "bullish_level_reason": row.bullish_level_reason or "",
+            "roundup": any(m in (row.digest or "") for m in _DEDUPE_ROUNDUP_MARKERS),
+        })
+
+    parent = {item["id"]: item["id"] for item in items}
+
+    def find(node: int) -> int:
+        while parent[node] != node:
+            parent[node] = parent[parent[node]]
+            node = parent[node]
+        return node
+
+    def union(left: int, right: int) -> None:
+        root_left, root_right = find(left), find(right)
+        if root_left != root_right:
+            parent[max(root_left, root_right)] = min(root_left, root_right)
+
+    for i, first in enumerate(items):
+        for second in items[i + 1:]:
+            if (second["when"] - first["when"]).total_seconds() > _DEDUPE_WINDOW_SECONDS:
+                break
+            if contents_duplicate(first["sig"], second["sig"]):
+                union(first["id"], second["id"])
+
+    clusters: dict[int, list[dict]] = {}
+    for item in items:
+        clusters.setdefault(find(item["id"]), []).append(item)
+
+    def coverage(member: dict, members: list[dict]) -> int:
+        """该行覆盖了簇内多少条量化事实——覆盖越多，删掉其它行的信息损失越小。"""
+        return sum(
+            len(member["sig"].quantities & other["sig"].quantities)
+            for other in members
+            if other is not member
+        )
+
+    def keeper_key(member: dict) -> tuple:
+        return (
+            member["analyzed"],
+            bool(str(member["stocks"] or "").strip()),
+            len(member["body"]),
+            -member["id"],
+        )
+
+    def analysis_key(member: dict) -> tuple:
+        return (
+            member["analyzed"],
+            bool(str(member["stocks"] or "").strip()),
+            len(member["relation_reason"]) + len(member["bullish_level_reason"]),
+            -member["id"],
+        )
+
+    removals: list[dict] = []
+    analysis_updates: list[dict] = []
+    for members in clusters.values():
+        # 汇总稿是「多事件摘要」，合并会破坏它的覆盖面，删除会丢别家公司的信息。
+        plain = [member for member in members if not member["roundup"]]
+        if len(plain) < 2:
+            continue
+        keeper = max(plain, key=lambda m: (coverage(m, plain),) + keeper_key(m))
+        if not keeper["analyzed"]:
+            donors = [m for m in plain if m["analyzed"]]
+            if donors:
+                donor = max(donors, key=analysis_key)
+                stocks = merge_stocks(
+                    *(parse_stocks(m["stocks"]) for m in donors)
+                )
+                analysis_updates.append({
+                    "id": keeper["id"],
+                    "relation_level": donor["relation_level"],
+                    "relation_reason": donor["relation_reason"],
+                    "bullish_level": donor["bullish_level"],
+                    "bullish_level_reason": donor["bullish_level_reason"],
+                    "relations_stocks": json.dumps(stocks, ensure_ascii=False),
+                })
+        for member in plain:
+            if member is keeper:
+                continue
+            # 被删行独有的量化事实（另一档涨跌幅、另一个金额）在保留行里没有 → 不删，
+            # 否则等于把一次增量更新整段吞掉。
+            if member["sig"].quantities - keeper["sig"].quantities:
+                continue
+            removals.append(member)
+
+    if analysis_updates:
+        conn.execute(
+            text(
+                "UPDATE market_news SET analyzed = 1, analyze_fail_count = 0, "
+                "relation_level = :relation_level, relation_reason = :relation_reason, "
+                "bullish_level = :bullish_level, bullish_level_reason = :bullish_level_reason, "
+                "relations_stocks = :relations_stocks WHERE id = :id"
+            ),
+            analysis_updates,
+        )
+    if removals:
+        conn.execute(
+            text(
+                "INSERT OR IGNORE INTO market_news_discards"
+                "(news_md5, url, title_key, news_time, digest, reason, discarded_at) "
+                "VALUES (:news_md5, :url, :title_key, :news_time, :digest, "
+                "'duplicate_cleanup', datetime('now'))"
+            ),
+            [
+                {
+                    "news_md5": m["news_md5"],
+                    "url": m["url"],
+                    "title_key": m["title_key"],
+                    "news_time": m["when"].strftime("%Y-%m-%d %H:%M:%S"),
+                    "digest": m["digest"][:2000],
+                }
+                for m in removals
+            ],
+        )
+        conn.execute(
+            text("DELETE FROM market_news WHERE id = :id"),
+            [{"id": m["id"]} for m in removals],
+        )
+    logger.info(
+        "存量重复新闻清理：扫描 %s 条，删除重复 %s 条，回填分析 %s 条",
+        len(items), len(removals), len(analysis_updates),
+    )
+
+
+def _m167_cap_relation_without_stock(conn: Connection) -> None:
+    """没有关联标的的新闻，relation_level 封顶 1（宏观/指数级）。
+
+    分析口径已改成「无标的就不保留个股级关联度」，但存量里有 415 行是 rel 2~9
+    且空标的：这类行在按关联度排序/筛选时会被当成「有落地个股的强信号」，
+    实际却说不出是哪只股票。统一压到 1，bullish 与 tags 不动。
+    """
+    if not _has_table(conn, "market_news"):
+        return
+    result = conn.execute(
+        text(
+            "UPDATE market_news SET relation_level = 1 "
+            "WHERE analyzed = 1 AND relation_level > 1 "
+            "AND (relations_stocks IS NULL OR relations_stocks IN ('', '[]', 'null'))"
+        )
+    )
+    logger.info("新闻关联度封顶：%s 行无标的的高关联度已压到 1", result.rowcount or 0)
+
+
+def _m168_clean_delisted_and_measure_stocks(conn: Connection) -> None:
+    """存量关联标的清洗：退市股不可交易，度量词不是公司。
+
+    实测 600240（清单「退市华业」）被 LLM 挂成「华业资本」；875186（新三板
+    「百分点」）因正文「上涨 0.25 个百分点」被当成公司，17 行全属误挂。
+    这里用与实时链路相同的 ``merge_stocks`` + ``prune_measure_word_stocks``
+    重写历史行；清空后按 167 的口径把已分析行的 relation_level 压到 1，
+    未分析行只清标的、不动关联度。
+    """
+    if not _has_table(conn, "market_news"):
+        return
+    # 延迟导入：news_store 依赖 database 模块，顶层导入会形成循环。
+    from src.modules.market.news_store import merge_stocks
+    from src.modules.market.stock_names import prune_measure_word_stocks
+
+    rows = conn.execute(
+        text(
+            "SELECT id, analyzed, relation_level, relations_stocks, digest, raw_text "
+            "FROM market_news WHERE relations_stocks IS NOT NULL "
+            "AND relations_stocks <> ''"
+        )
+    ).all()
+    updates: list[dict] = []
+    capped = 0
+    for news_id, analyzed, relation_level, raw, digest, raw_text in rows:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, list):
+            continue
+        cleaned = prune_measure_word_stocks(
+            merge_stocks(parsed), f"{digest or ''} {raw_text or ''}"
+        )
+        if cleaned == parsed:
+            continue
+        level = int(relation_level or 0)
+        if not cleaned and int(analyzed or 0) and level > 1:
+            level = 1
+            capped += 1
+        updates.append(
+            {
+                "id": news_id,
+                "stocks": json.dumps(cleaned, ensure_ascii=False),
+                "relation_level": level,
+            }
+        )
+    if not updates:
+        return
+    conn.execute(
+        text(
+            "UPDATE market_news SET relations_stocks = :stocks, "
+            "relation_level = :relation_level WHERE id = :id"
+        ),
+        updates,
+    )
+    logger.info(
+        "存量关联标的清洗（退市/度量词）：重写 %s 条，其中 %s 条关联度压到 1",
+        len(updates),
+        capped,
+    )
+
+
+def _m169_align_stock_code_names(conn: Connection) -> None:
+    """存量关联标的：把「代码对、公司错」的条目按正文点名纠正过来。
+
+    LLM 会给出存在但属于别家的代码（「中航沈飞」挂 002179，002179 实为中航光电）；
+    港美股公司名挂 A 股代码（「吉利汽车」挂 001872 招商港口）同样有害。
+    这里用与实时链路相同的 ``merge_stocks`` + ``align_stocks`` 重算历史行，
+    清空后按 167 的口径把已分析行的 relation_level 压到 1。
+    """
+    if not _has_table(conn, "market_news"):
+        return
+    from src.modules.market.news_store import merge_stocks
+    from src.modules.market.stock_names import align_stocks, prune_measure_word_stocks
+
+    rows = conn.execute(
+        text(
+            "SELECT id, analyzed, relation_level, relations_stocks, digest, raw_text "
+            "FROM market_news WHERE relations_stocks IS NOT NULL "
+            "AND relations_stocks <> ''"
+        )
+    ).all()
+    updates: list[dict] = []
+    capped = 0
+    for news_id, analyzed, relation_level, raw, digest, raw_text in rows:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, list):
+            continue
+        body = f"{digest or ''} {raw_text or ''}"
+        cleaned = align_stocks(merge_stocks(parsed))
+        cleaned = prune_measure_word_stocks(cleaned, body)
+        if cleaned == parsed:
+            continue
+        level = int(relation_level or 0)
+        if not cleaned and int(analyzed or 0) and level > 1:
+            level = 1
+            capped += 1
+        updates.append(
+            {
+                "id": news_id,
+                "stocks": json.dumps(cleaned, ensure_ascii=False),
+                "relation_level": level,
+            }
+        )
+    if not updates:
+        return
+    conn.execute(
+        text(
+            "UPDATE market_news SET relations_stocks = :stocks, "
+            "relation_level = :relation_level WHERE id = :id"
+        ),
+        updates,
+    )
+    logger.info(
+        "存量关联标的清洗（名称-代码一致性）：重写 %s 条，其中 %s 条关联度压到 1",
+        len(updates),
+        capped,
+    )
+
+
+def _m170_drop_neeq_stocks(conn: Connection) -> None:
+    """存量关联标的：剔除新三板（8xxxxx），北交所旧代码改挂 920xxx。
+
+    东财北交所清单（``m:0+t:81``）实际混入全部新三板，43/83/87 前缀无法区分
+    北交所与新三板；新三板不可在沪深北交易所连续竞价，挂进来无法行情联动。
+    北交所 2024 年统一改号 920xxx，旧代码在清单里带「(已切换)」标记，可由
+    去掉标记后的简称一对一映射到现行代码。这里用与实时链路相同的
+    ``merge_stocks``（含旧代码改号）+ ``align_stocks`` + ``prune_measure_word_stocks``
+    重算历史行；清空后按 167 的口径把已分析行的 relation_level 压到 1。
+    """
+    if not _has_table(conn, "market_news"):
+        return
+    from src.modules.market.news_store import merge_stocks
+    from src.modules.market.stock_names import align_stocks, prune_measure_word_stocks
+
+    rows = conn.execute(
+        text(
+            "SELECT id, analyzed, relation_level, relations_stocks, digest, raw_text "
+            "FROM market_news WHERE relations_stocks IS NOT NULL "
+            "AND relations_stocks <> ''"
+        )
+    ).all()
+    updates: list[dict] = []
+    capped = 0
+    for news_id, analyzed, relation_level, raw, digest, raw_text in rows:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, list):
+            continue
+        body = f"{digest or ''} {raw_text or ''}"
+        cleaned = align_stocks(merge_stocks(parsed))
+        cleaned = prune_measure_word_stocks(cleaned, body)
+        if cleaned == parsed:
+            continue
+        level = int(relation_level or 0)
+        if not cleaned and int(analyzed or 0) and level > 1:
+            level = 1
+            capped += 1
+        updates.append(
+            {
+                "id": news_id,
+                "stocks": json.dumps(cleaned, ensure_ascii=False),
+                "relation_level": level,
+            }
+        )
+    if not updates:
+        return
+    conn.execute(
+        text(
+            "UPDATE market_news SET relations_stocks = :stocks, "
+            "relation_level = :relation_level WHERE id = :id"
+        ),
+        updates,
+    )
+    logger.info(
+        "存量关联标的清洗（新三板/北交所改号）：重写 %s 条，其中 %s 条关联度压到 1",
+        len(updates),
+        capped,
+    )
+
+
+def _m171_drop_unlisted_stocks(conn: Connection) -> None:
+    """存量关联标的：剔除清单里不存在的代码，并用刷新后的清单补齐官方简称。
+
+    证券清单补齐后（北交所只留 920xxx、新增 LOF 与债券 ETF），历史行里仍有
+    LLM 编造的未上市代码（601986/603438）与场外基金代码（000746），它们
+    无法行情联动。这里用与实时链路相同的 ``merge_stocks``（含清单成员校验）
+    + ``align_stocks`` + ``prune_measure_word_stocks`` 重算；清空后按 167 的
+    口径把已分析行的 relation_level 压到 1，清单缺失时不动存量。
+    """
+    if not _has_table(conn, "market_news"):
+        return
+    from src.modules.market.news_store import merge_stocks
+    from src.modules.market.stock_names import (
+        align_stocks,
+        catalog_available,
+        prune_measure_word_stocks,
+    )
+
+    if not catalog_available():
+        logger.warning("证券清单不可用，跳过 v171 存量清洗")
+        return
+
+    rows = conn.execute(
+        text(
+            "SELECT id, analyzed, relation_level, relations_stocks, digest, raw_text "
+            "FROM market_news WHERE relations_stocks IS NOT NULL "
+            "AND relations_stocks <> ''"
+        )
+    ).all()
+    updates: list[dict] = []
+    capped = 0
+    for news_id, analyzed, relation_level, raw, digest, raw_text in rows:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(parsed, list):
+            continue
+        body = f"{digest or ''} {raw_text or ''}"
+        cleaned = align_stocks(merge_stocks(parsed))
+        cleaned = prune_measure_word_stocks(cleaned, body)
+        if cleaned == parsed:
+            continue
+        level = int(relation_level or 0)
+        if not cleaned and int(analyzed or 0) and level > 1:
+            level = 1
+            capped += 1
+        updates.append(
+            {
+                "id": news_id,
+                "stocks": json.dumps(cleaned, ensure_ascii=False),
+                "relation_level": level,
+            }
+        )
+    if not updates:
+        return
+    conn.execute(
+        text(
+            "UPDATE market_news SET relations_stocks = :stocks, "
+            "relation_level = :relation_level WHERE id = :id"
+        ),
+        updates,
+    )
+    logger.info(
+        "存量关联标的清洗（未上市/清单刷新）：重写 %s 条，其中 %s 条关联度压到 1",
+        len(updates),
+        capped,
+    )
+
+
+def _m172_discard_exhausted_rows(conn: Connection) -> None:
+    """把重试额度耗尽、仍未被分析的行移入 discard 表。
+
+    这类行已被 catchup 永久跳过（``analyze_fail_count >= MAX_ANALYZE_FAILS``），
+    留在 market_news 里只会占位；其中内容被模型安全策略拒答的还会每轮批量
+    调用时把同批其他新闻一起拖成 400。移入 discard 后保留判重键，避免下一轮
+    采集把同一条重新入库再撞一次。
+    """
+    if not _has_table(conn, "market_news") or not _has_table(conn, "market_news_discards"):
+        return
+    discarded = conn.execute(
+        text(
+            "INSERT INTO market_news_discards "
+            "(news_md5, url, title_key, news_time, digest, reason, discarded_at) "
+            "SELECT m.news_md5, COALESCE(m.url, ''), COALESCE(m.title_key, ''), "
+            "m.news_time, SUBSTR(COALESCE(m.digest, ''), 1, 2000), "
+            "'analyze_retry_exhausted', CURRENT_TIMESTAMP "
+            "FROM market_news m WHERE m.analyzed = 0 AND m.analyze_fail_count >= 3 "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM market_news_discards d WHERE d.news_md5 = m.news_md5)"
+        )
+    ).rowcount
+    removed = conn.execute(
+        text(
+            "DELETE FROM market_news WHERE analyzed = 0 AND analyze_fail_count >= 3"
+        )
+    ).rowcount
+    logger.info("清理重试耗尽的新闻：移入 discard %s 条，删除 %s 条", discarded, removed)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -3107,6 +3661,14 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(161, "refresh_table_comments", _m161_refresh_table_comments),
     Migration(162, "drop_wallstreet_event_news", _m162_drop_wallstreet_event_news),
     Migration(164, "normalize_datasource_priority", _m164_normalize_datasource_priority),
+    Migration(165, "clean_news_relation_codes", _m165_clean_news_relation_codes),
+    Migration(166, "merge_duplicate_news", _m166_merge_duplicate_news),
+    Migration(167, "cap_relation_without_stock", _m167_cap_relation_without_stock),
+    Migration(168, "clean_delisted_and_measure_stocks", _m168_clean_delisted_and_measure_stocks),
+    Migration(169, "align_stock_code_names", _m169_align_stock_code_names),
+    Migration(170, "drop_neeq_stocks", _m170_drop_neeq_stocks),
+    Migration(171, "drop_unlisted_stocks", _m171_drop_unlisted_stocks),
+    Migration(172, "discard_exhausted_rows", _m172_discard_exhausted_rows),
 )
 
 

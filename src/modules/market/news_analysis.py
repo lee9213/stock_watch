@@ -21,18 +21,24 @@ from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import MarketNews
 from src.modules.market.news_store import (
     MAX_ANALYZE_FAILS,
+    MIN_SIGNAL_STRENGTH,
     attach_topic_tags,
     discard_news_row,
     is_weak_signal,
     merge_stocks,
 )
+from src.modules.market.stock_names import (
+    align_stocks,
+    backfill_stocks_from_text,
+    prune_measure_word_stocks,
+)
 
 logger = logging.getLogger(__name__)
 
 _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
-# 超过视为板块综述：只留最直接标的，并压低关联度，避免一串板块票进催化。
-MAX_RELATIONS_STOCKS = 3
-GENERIC_RELATION_MAX = 4
+# 关联股票上限：merge_stocks 已做去重并在 10 只封顶，这里设 8 留余量给 enrich 回填。
+# 板块综述（多只股票同事件）恰恰是高价值信号——不截断、不降级 relation_level。
+MAX_RELATIONS_STOCKS = 8
 # 分析队列 worker 数。实测新闻到达约 5 条/小时、每轮采集 0.25 条，单 worker
 # 的处理能力（约 6 条/分钟）已经远超供给；4 个 worker 只是空转，还各自持有一份
 # 60s 过期的模型客户端缓存（每分钟各重载一次 DB 会话）。留 2 个用于覆盖
@@ -166,6 +172,22 @@ def _is_item_specific_error(exc: Exception) -> bool:
     return isinstance(exc, BadRequestError)
 
 
+# 模型服务商内容安全策略的拒答文案特征。命中即「这条内容本身过不了」：
+# 重试不会变好，也不能把它留在库里，否则每轮补扫都要再撞一次，还会连累同批。
+_CONTENT_REJECT_MARKERS = (
+    "敏感", "不安全", "sensitive", "unsafe", "content policy", "content filter",
+    "safety", "moderation",
+)
+
+
+def _is_content_rejected(exc: Exception) -> bool:
+    """是否是模型侧「内容安全审核」拒绝（400/422 + 拒答文案）。"""
+    if not _is_item_specific_error(exc):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _CONTENT_REJECT_MARKERS)
+
+
 @lru_cache(maxsize=4)
 def _render_template(policy_focus: str) -> Template:
     """按「是否注入政策清单」两个版本缓存模板。"""
@@ -263,12 +285,16 @@ def _clamp(value, low: int, high: int, default: int = 0) -> int:
 
 
 def _tighten_relations(stocks: list, relation_level: int) -> tuple[list, int]:
-    """挂靠过多则截到 3 只，并把关联度压到板块综述上限。"""
+    """去重合并后，关联股票超过上限时截断但**不降级** relation_level。
+
+    板块综述（多只股票同事件）恰恰是高价值信号：保留完整股票列表，
+    relation_level 由 LLM 判断后原样返回（_clamp 已保证在 0-10 范围）。
+    截断只防止极端情况（LLM 误挂靠几十只），不丢失有交易价值的信息。
+    """
     cleaned = merge_stocks(stocks)
     level = _clamp(relation_level, 0, 10)
     if len(cleaned) > MAX_RELATIONS_STOCKS:
         cleaned = cleaned[:MAX_RELATIONS_STOCKS]
-        level = min(level, GENERIC_RELATION_MAX)
     return cleaned, level
 
 
@@ -284,14 +310,32 @@ def normalize_analysis(data: dict | None, fallback_digest: str) -> dict | None:
         if text and text not in tags:
             tags.append(text)
     stocks = merge_stocks(data.get("relations_stocks"))
+    if not stocks and fallback_digest:
+        # LLM 会漏抽正文点名的个股：实测「*ST动力 第七次终止上市风险提示」
+        # relation_level=7、bullish_level=-9，却给出空标的，信号因此不可交易。
+        # 只在名单为空时回填，避免把正文「举例提到」的股票硬挂成关联标的。
+        stocks = backfill_stocks_from_text(f"{digest} {fallback_digest}", [])
+    # 度量词当公司：正文只写「0.25 个百分点」时，股票「百分点」(875186) 会被误挂。
+    stocks = prune_measure_word_stocks(stocks, f"{digest} {fallback_digest}")
+    # 代码与名称指向同一家：LLM 给的出现实存在但属于别家的代码按名称纠正。
+    stocks = align_stocks(stocks)
     relation_level = _clamp(data.get("relation_level"), 0, 10)
     if stocks and relation_level <= 0:
         relation_level = 3
     stocks, relation_level = _tighten_relations(stocks, relation_level)
-    if relation_level <= 0:
-        stocks = []
+    if not stocks:
+        # 没有可交易标的就不该保留高关联度：rel=7 却给出空标的，等于宣称「和某只
+        # 股票高度相关但说不出是哪只」。宏观/板块级信号仍保留 rel=1，bullish 与
+        # tags 里的板块词照旧，只是不再冒充个股级结论。
+        relation_level = min(relation_level, 1)
     bullish = _clamp(data.get("bullish_level"), -10, 10)
-    if relation_level <= 0:
+    # 关键改动：不因为 relation_level=0 就强制清零 bullish
+    # LLM 给 bullish ≥ ±2 就是有信号的强证据（数据验证：从不输出 0/±1）
+    # "央行降准"、"黄金大涨" 这类宏观事件没有个股关联但 bullish 明确，
+    # 应该保留并设 relation_level=1（宏观/指数级关联），而不是丢进 discard。
+    if relation_level <= 0 and abs(bullish) >= MIN_SIGNAL_STRENGTH:
+        relation_level = 1
+    elif relation_level <= 0:
         bullish = 0
     return {
         "digest": digest,
@@ -305,17 +349,30 @@ def normalize_analysis(data: dict | None, fallback_digest: str) -> dict | None:
     }
 
 
-def _merge_known(result: dict, known: list) -> dict:
+def _merge_known(result: dict, known: list, *, text: str = "") -> dict:
     """保留来源已标注的股票，再压关联度。"""
     result["relations_stocks"] = merge_stocks(known, result["relations_stocks"])
+    if text:
+        # 来源股票不含度量词，但 LLM 结果可能带；用完整正文再筛一次。
+        result["relations_stocks"] = align_stocks(result["relations_stocks"])
+        result["relations_stocks"] = prune_measure_word_stocks(result["relations_stocks"], text)
     if result["relations_stocks"] and result["relation_level"] <= 0:
         result["relation_level"] = 3
     result["relations_stocks"], result["relation_level"] = _tighten_relations(
         result["relations_stocks"], result["relation_level"]
     )
+    # 与 normalize_analysis 保持一致：
+    # 没有标的时 rel 封顶 1（宏观/指数级），不冒充个股级关联
+    if result["relation_level"] > 0 and not result["relations_stocks"]:
+        result["relation_level"] = min(result["relation_level"], 1)
+    # relation=0 但 bullish ≥ ±2 → 宏观级关联，设 relation=1，保留 bullish
+    # relation=0 且 bullish < 2 → 真中性
     if result["relation_level"] <= 0:
-        result["bullish_level"] = 0
-        result["relations_stocks"] = []
+        if abs(int(result.get("bullish_level") or 0)) >= MIN_SIGNAL_STRENGTH:
+            result["relation_level"] = 1
+        else:
+            result["bullish_level"] = 0
+            result["relations_stocks"] = []
     return result
 
 
@@ -412,7 +469,9 @@ async def analyze_one(client, row) -> dict | None:
     result = normalize_analysis(_extract_json(raw), row.digest or "")
     if not result:
         return None
-    return _merge_known(result, known)
+    return _merge_known(
+        result, known, text=f"{row.digest or ''} {getattr(row, 'raw_text', None) or ''}"
+    )
 
 
 def _apply_analysis_result(row: MarketNews, result: dict | None) -> bool:
@@ -477,11 +536,40 @@ def _save_result(snapshot: NewsSnapshot, result: dict | None) -> bool:
         db.close()
 
 
+def _discard_snapshot(snapshot: NewsSnapshot, reason: str) -> bool:
+    """把内容侧不可分析的行移入 discard 表（留去重键），不再参与补扫。
+
+    与「分析失败」不同：模型安全策略拒答是确定性的，重试不会变好；留在
+    market_news 里会让每轮补扫重复撞同一批 400，并在批量调用中连累同批其他
+    新闻（整批 400 后只能逐条重定位，固定指令 token 白付一次）。
+    """
+    db = SessionLocal()
+    try:
+        row = db.get(MarketNews, int(snapshot.id))
+        if row is None:
+            return False
+        discard_news_row(db, row, reason)
+        db.commit()
+        return True
+    finally:
+        db.close()
+
+
 async def _analyze_snapshot(client, snapshot: NewsSnapshot) -> bool:
     """单条分析：先取快照 → 调模型（无会话）→ 新会话写回。"""
     try:
         result = await analyze_one(client, snapshot)
     except Exception as exc:
+        if _is_content_rejected(exc):
+            # 模型安全策略拒答：确定性失败，不扣重试额度，直接丢弃（留去重键），
+            # 否则每一轮补扫都会再把这条送进批量调用、连累同批其他新闻。
+            _discard_snapshot(snapshot, "model_content_rejected")
+            logger.warning(
+                "新闻内容被模型安全策略拒绝，已丢弃 id=%s（不计重试额度）: %s",
+                snapshot.id,
+                str(exc)[:200],
+            )
+            return False
         if not _is_item_specific_error(exc):
             # 超时/连接/5xx/鉴权是调用级故障，不是这条新闻的问题：**不扣它的
             # 重试额度**。否则模型侧抖动三次就把新闻永久标成失效
@@ -505,9 +593,16 @@ async def _analyze_snapshot(client, snapshot: NewsSnapshot) -> bool:
             str(exc)[:200],
         )
         return False
-    # 调用成功说明模型链是通的，清掉之前的连续失败计数（解析失败由
-    # _save_result 单独计，不在这里算调用故障）。
+    # 调用成功说明模型链是通的，清掉之前的连续失败计数。
     _reset_breaker()
+    if result is None:
+        # 调用成功但 JSON 无法解析：不扣重试额度，留待下轮补扫。
+        # 只有 BadRequestError（内容问题，重试也过不了）才扣额度。
+        logger.debug(
+            "新闻分析 JSON 无法解析，不计入重试额度、留待下轮补扫 id=%s",
+            snapshot.id,
+        )
+        return False
     return _save_result(snapshot, result)
 
 
@@ -542,7 +637,11 @@ def _parse_batch_results(raw: str, chunk: list[NewsSnapshot]) -> dict[int, dict]
         normalized = normalize_analysis(item, snapshot.digest)
         if normalized is None:
             continue
-        results[snapshot.id] = _merge_known(normalized, snapshot.relations_stocks)
+        results[snapshot.id] = _merge_known(
+            normalized,
+            snapshot.relations_stocks,
+            text=f"{snapshot.digest} {snapshot.raw_text}",
+        )
     return results
 
 
@@ -597,6 +696,26 @@ async def _recover_missing(client, missing: list[NewsSnapshot]) -> list[int]:
     return done
 
 
+async def _bisect_chunk(
+    client, chunk: list[NewsSnapshot], *, depth: int = 0
+) -> list[int]:
+    """批量被拒（400/422）时二分定位，救回同批无关条目。
+
+    逐条重打要 N 次调用；二分每次只重发一半，不含问题条的那半一次就成功，
+    含问题条的那半继续拆，拆到单条时由 ``_analyze_snapshot`` 识别内容拒答
+    并直接丢弃（见 P3），因此必然收敛。
+    """
+    if len(chunk) <= 1:
+        return [chunk[0].id] if await _analyze_snapshot(client, chunk[0]) else []
+    middle = len(chunk) // 2
+    logger.info("批量被拒，二分重发（%s 条 → %s + %s）", len(chunk), middle, len(chunk) - middle)
+    left, right = await asyncio.gather(
+        _analyze_chunk(client, chunk[:middle], depth=depth + 1),
+        _analyze_chunk(client, chunk[middle:], depth=depth + 1),
+    )
+    return [*left, *right]
+
+
 async def _analyze_chunk(
     client, chunk: list[NewsSnapshot], *, depth: int = 0
 ) -> list[int]:
@@ -610,14 +729,18 @@ async def _analyze_chunk(
         _reset_breaker()
     except Exception as exc:
         if _is_item_specific_error(exc):
-            # 400/422：可能是某一条内容触发，逐条定位能救回其余条目。
+            # 400/422：可能是某一条触发了内容审核（也可能是 5 条长文撑爆窗口）。
+            # 二分定位：不含问题条的那一半一次就能过，含问题条的一半继续拆，
+            # 拆到单条时由 _analyze_snapshot 丢弃。逐条定位要 N 次调用，
+            # 二分平均 log2(N)+1 次，同批其余新闻能更快出结果。
             logger.warning(
-                "批量分析返回参数/内容错误，改逐条定位（%s 条）：%s: %s",
+                "批量分析返回参数/内容错误，改二分定位（%s 条 depth=%s）：%s: %s",
                 len(chunk),
+                depth,
                 type(exc).__name__,
                 str(exc)[:200],
             )
-            return await _retry_per_item(client, chunk)
+            return await _bisect_chunk(client, chunk, depth=depth)
         # 整批性故障：不逐条重试、也不扣每条的重试额度，整批留待下轮补扫。
         backoff = _trip_breaker()
         logger.warning(
@@ -631,24 +754,20 @@ async def _analyze_chunk(
 
     if not batch_results:
         # 一条都没解析出来：多半是输出被截断或格式整体跑偏（批量越大越容易）。
-        # 逐条重打会把 1 次失败放大成 N 次，先对半拆再试一次；拆完仍不行就
-        # 整批留给下轮补扫，别把这批新闻的重试额度白烧掉。
-        if depth == 0 and len(chunk) <= PARSE_FALLBACK_MAX_ITEMS:
+        # 一直对半拆直到单条或达到最大深度，避免 depth=1 后整批丢弃——
+        # 量化视角：盘中信号延迟几分钟就是交易机会丢失，拆到底比留待下轮补扫更稳妥。
+        max_depth = 4  # log2(BATCH_ANALYZE_SIZE) + 2，5→4
+        if len(chunk) <= PARSE_FALLBACK_MAX_ITEMS or depth >= max_depth:
+            # 拆到足够细（≤2条）或达到深度上限 → 逐条重打
             return await _retry_per_item(client, chunk)
-        if depth == 0:
-            middle = len(chunk) // 2
-            logger.warning(
-                "批量分析结果整体不可解析（%s 条），对半拆分重试", len(chunk)
-            )
-            return [
-                *await _analyze_chunk(client, chunk[:middle], depth=1),
-                *await _analyze_chunk(client, chunk[middle:], depth=1),
-            ]
+        middle = len(chunk) // 2
         logger.warning(
-            "批量分析结果整体不可解析（%s 条），整批留待下轮补扫（不逐条重打）",
-            len(chunk),
+            "批量分析结果整体不可解析（%s 条 depth=%s），对半拆分重试", len(chunk), depth
         )
-        return []
+        return [
+            *await _analyze_chunk(client, chunk[:middle], depth=depth + 1),
+            *await _analyze_chunk(client, chunk[middle:], depth=depth + 1),
+        ]
 
     done: list[int] = []
     missing: list[NewsSnapshot] = []

@@ -287,6 +287,7 @@ def test_normalize_analysis_keeps_stocks_when_relation_level_missing():
 
 
 def test_normalize_analysis_caps_fanout_and_relation():
+    """板块级关联：多只股票保留完整列表、relation_level 不降级（截断只是防极端）。"""
     stocks = [
         {"code": "601398", "name": "工商银行"},
         {"code": "601288", "name": "农业银行"},
@@ -301,21 +302,159 @@ def test_normalize_analysis_caps_fanout_and_relation():
         "bullish_level": 5,
         "relations_stocks": stocks,
     }, "银行板块普涨")
-    assert len(result["relations_stocks"]) == 3
-    assert result["relation_level"] == 4
+    # 5 只 ≤ MAX_RELATIONS_STOCKS(8)，不截断、不降级
+    assert len(result["relations_stocks"]) == 5
+    assert result["relation_level"] == 8
     assert result["relations_stocks"][0]["code"] == "601398"
 
 
+def test_normalize_analysis_backfills_named_stock_when_llm_returns_none(monkeypatch):
+    """LLM 漏抽正文点名的个股时，用本地清单确定性回填，保住强信号的执行性。"""
+    from src.modules.market import news_analysis
+
+    monkeypatch.setattr(
+        news_analysis,
+        "backfill_stocks_from_text",
+        lambda text, stocks: [{"code": "300152", "name": "*ST动力"}],
+    )
+    result = normalize_analysis({
+        "digest": "*ST动力第七次终止上市风险提示",
+        "tags": ["退市风险"],
+        "relation_level": 7,
+        "bullish_level": -9,
+        "relations_stocks": [],
+    }, "*ST动力公告，公司股票存在被终止上市的风险，这是第七次风险提示。")
+    assert result["relations_stocks"] == [{"code": "300152", "name": "*ST动力"}]
+    assert result["relation_level"] == 7
+    assert result["bullish_level"] == -9
+
+
+def test_normalize_analysis_caps_relation_without_any_stock(monkeypatch):
+    """无标的却给 rel=7 = 宣称「和某只股票高度相关但说不出是哪只」。
+
+    宏观/海外类新闻允许 rel=1（指数/传导级），但不能保留个股级关联度；
+    bullish 与板块 tags 必须原样保住。
+    """
+    from src.modules.market import news_analysis
+
+    monkeypatch.setattr(news_analysis, "backfill_stocks_from_text", lambda text, stocks: [])
+    result = normalize_analysis({
+        "digest": "谷歌据悉洽商参与美国“金穹”导弹防御计划",
+        "tags": ["军工", "卫星"],
+        "relation_level": 7,
+        "bullish_level": 3,
+        "relations_stocks": [],
+        "relation_reason": "利好军工",
+    }, "谷歌正与美国国防部洽谈数据安全合作，支持1850亿美元的导弹防御项目。")
+    assert result["relations_stocks"] == []
+    assert result["relation_level"] == 1
+    assert result["bullish_level"] == 3
+    assert "军工" in result["tags"]
+
+
+def test_merge_known_caps_relation_without_stock():
+    from src.modules.market.news_analysis import _merge_known
+
+    result = _merge_known(
+        {"digest": "x", "tags": [], "relation_level": 6, "bullish_level": -4,
+         "relations_stocks": [], "relation_reason": "", "bullish_level_reason": ""},
+        [],
+    )
+    assert result["relation_level"] == 1
+    assert result["bullish_level"] == -4
+
+
+def test_backfill_stocks_from_text_matches_longest_name():
+    from src.modules.market.stock_names import backfill_stocks_from_text
+
+    catalog = {"中金": "601995", "中金公司": "601995", "*ST动力": "300152", "东芯股份": "688110"}
+    rows = backfill_stocks_from_text(
+        "*ST动力公告退市风险，中金公司发布研报，东芯股份拟增发", [], catalog=catalog
+    )
+    assert rows == [
+        {"code": "300152", "name": "*ST动力"},
+        {"code": "601995", "name": "中金公司"},
+        {"code": "688110", "name": "东芯股份"},
+    ]
+
+
+def test_backfill_stocks_from_text_requires_action_subject():
+    """简称必须作为动作主体出现，否则会误挂背景公司/泛称。"""
+    from src.modules.market.stock_names import backfill_stocks_from_text
+
+    catalog = {"中国银行": "601988", "百分点": "875186", "甘李药业": "603087"}
+
+    # 「中国银行间市场交易商协会发布通知」→ 中国银行只是更长机构名的前缀
+    assert backfill_stocks_from_text("中国银行间市场交易商协会发布通知", [], catalog=catalog) == []
+    # 「上涨 0.25 个百分点」→ 量词不是股票
+    assert backfill_stocks_from_text("澳联储上调利率0.25个百分点", [], catalog=catalog) == []
+    # 被投企业名单不是新闻主体
+    assert backfill_stocks_from_text("启明创投募集2亿美元，投向甘李药业等企业", [], catalog=catalog) == []
+    # 真正的主体仍然认得出来（含日期、括号代码填充）
+    assert backfill_stocks_from_text(
+        "中国银行（601988.SH）公告，拟回购股份", [], catalog=catalog
+    ) == [{"code": "601988", "name": "中国银行"}]
+
+
+def test_backfill_stocks_from_text_drops_ambiguous_names():
+    from src.modules.market.stock_names import _build_index
+
+    mapping, pattern = _build_index([
+        {"name": "东芯股份", "symbol": "688110", "market": "CN", "asset_type": "stock"},
+        {"name": "东芯股份", "symbol": "688111", "market": "CN", "asset_type": "stock"},
+        {"name": "*ST动力", "symbol": "300152", "market": "CN", "asset_type": "stock"},
+    ])
+    assert "东芯股份" not in mapping
+    assert mapping["*ST动力"] == "300152"
+    assert pattern is not None
+
+
+def test_backfill_stocks_from_text_keeps_existing_and_caps():
+    from src.modules.market.stock_names import backfill_stocks_from_text
+
+    existing = [{"code": "688110", "name": "东芯股份"}]
+    catalog = {"*ST动力": "300152"}
+    rows = backfill_stocks_from_text("东芯股份与*ST动力公告", existing, catalog=catalog)
+    assert rows == [
+        {"code": "688110", "name": "东芯股份"},
+        {"code": "300152", "name": "*ST动力"},
+    ]
+    capped = backfill_stocks_from_text(
+        "*ST动力公告", [{"code": f"3005{i:02d}", "name": ""} for i in range(3)], catalog=catalog
+    )
+    assert len(capped) == 3
+
+
 def test_normalize_analysis_zeros_bullish_without_relation():
+    """relation=0 + bullish 弱信号(<MIN_SIGNAL_STRENGTH) → 真中性清零。"""
     result = normalize_analysis({
         "digest": "纯国际政治快讯",
         "tags": ["政治"],
         "relation_level": 0,
-        "bullish_level": 5,
+        "bullish_level": 1,  # 弱信号（<MIN_SIGNAL_STRENGTH=2）
         "relations_stocks": [],
     }, "纯国际政治快讯")
     assert result["relation_level"] == 0
     assert result["bullish_level"] == 0
+    assert result["relations_stocks"] == []
+
+
+def test_normalize_analysis_preserves_bullish_for_macro_signal():
+    """relation=0 + bullish 强信号(≥MIN_SIGNAL_STRENGTH) → 宏观级关联，保留 bullish。
+
+    这是量化机构级修复：LLM 明确给了 bullish 但没关联个股的宏观/指数级信号
+    （如"央行降准"、"黄金大涨"），不应被强制清零丢进 discard。
+    """
+    result = normalize_analysis({
+        "digest": "央行宣布降准 0.5%，释放长期资金约 1 万亿元",
+        "tags": ["货币政策"],
+        "relation_level": 0,  # LLM 没关联个股（央行降准影响全市场）
+        "bullish_level": 5,    # 但明确给了利多
+        "relations_stocks": [],
+    }, "央行宣布降准 0.5%，释放长期资金约 1 万亿元")
+    # 新逻辑：relation=0 + bullish≥2 → 设 relation=1（宏观级），保留 bullish
+    assert result["relation_level"] == 1
+    assert result["bullish_level"] == 5
     assert result["relations_stocks"] == []
 
 
@@ -354,7 +493,7 @@ def test_build_analysis_prompt_embeds_alphlom_policy_and_known_stocks():
     assert "工业母机" in prompt
     assert "bullish_level_reason" in prompt
     assert "relation_reason" in prompt
-    assert "最多 3 只" in prompt
+    assert "最多 8 只" in prompt
     assert "汇川技术" in prompt
     assert "2026-10-27" in prompt
     assert "$prompt_155th" not in prompt
@@ -404,13 +543,13 @@ def test_analyze_queue_stores_news_ids_and_skips_when_full():
         ):
             worker = asyncio.create_task(sched._analyze_worker(0))
             try:
-                enqueued, skipped = sched._enqueue_news_ids(
+                enqueued, skipped, _preempted = sched._enqueue_news_ids(
                     [11, 12, 13, 14], log_label="test"
                 )
                 assert enqueued == 3
                 assert skipped == 1
                 # 重复 id 不占位
-                enqueued2, skipped2 = sched._enqueue_news_ids(
+                enqueued2, skipped2, _ = sched._enqueue_news_ids(
                     [11, 15], log_label="dup"
                 )
                 assert enqueued2 == 0
@@ -1084,6 +1223,39 @@ def test_news_entities_recognizes_st_prefix_codes_and_ignores_macro_text():
         assert news_entities(text) == frozenset(), (text, sorted(news_entities(text)))
 
 
+def test_contents_duplicate_keeps_incremental_market_snapshots():
+    """同一标的的增量行情（跌幅 3%→7%、油价涨跌反转）不是重复，合并会吞掉信息。"""
+    from src.platform.persistence.news_keys import content_signature, contents_duplicate
+
+    def judge(a: str, b: str) -> bool:
+        return contents_duplicate(content_signature(a), content_signature(b))
+
+    assert not judge(
+        "11月6日盘中，日经225指数跌幅扩大至7%，报56763.59点，亚太市场出现系统性急跌。",
+        "北京时间11月6日凌晨，日经225指数跌幅扩大至6%，现报57328.67点，显示日本股市走弱。",
+    )
+    assert not judge(
+        "11月6日财联社报道，布伦特原油期货盘中涨幅扩大至1%，报99.585美元/桶。",
+        "11月6日布伦特原油期货跌幅扩大至1%，报97.307美元/桶，油价短线走弱。",
+    )
+    assert not judge(
+        "日经225指数盘中跌幅扩大至4%，报58377.21点，显示亚太股市情绪明显走弱。",
+        "日经225指数跌幅扩大至3%，报58850.67点，显示亚太股市情绪走弱。",
+    )
+    # 数值完全一致的两条仍是同一事件（应当合并）
+    assert judge(
+        "11月6日财联社报道，布伦特原油期货盘中涨幅扩大至1%，报99.585美元/桶，油价走强。",
+        "财联社11月6日消息，布伦特原油期货盘中涨幅扩大至1%，报99.585美元/桶，油价走强。",
+    )
+    # 正文里的区间数字（4亿至6亿元）不能被当成矛盾
+    assert judge(
+        "东芯股份公告，控股股东东方恒信此前披露增持计划，拟自4亿元至6亿元首次增持公司19万股，"
+        "占总股本0.0289%，增持金额1026.75万元。",
+        "东芯股份(688110.SH)公告称，控股股东东方恒信按4亿至6亿元增持计划，于11月5日首次增持"
+        "公司A股19万股，占总股本0.0289%，金额1026.75万元。",
+    )
+
+
 def test_contents_duplicate_respects_entity_boundary():
     """正文相似度必须叠加主体约束，否则「同模板不同公司」会被误合并。"""
     from src.platform.persistence.news_keys import content_signature, contents_duplicate
@@ -1131,6 +1303,32 @@ def test_contents_duplicate_respects_entity_boundary():
     assert not judge(
         "央行、金融监管总局、证监会将于11月2日召开会议，研究支持资本市场工具使用",
         "韩国10月出口额同比增长93.7%达创纪录的1153亿美元，其中半导体出口同比激增259%",
+    )
+
+
+def test_contents_duplicate_rejects_same_template_different_subject():
+    """模板文本几乎逐字相同、但主体不同（不同公司回购、不同主题 ETF）不能合并。"""
+    from src.platform.persistence.news_keys import content_signature, contents_duplicate
+
+    def judge(a: str, b: str) -> bool:
+        return contents_duplicate(content_signature(a), content_signature(b))
+
+    # 两家不同公司的回购公告，措辞、金额、价格上限完全一样
+    assert not judge(
+        "埃泰克公告，拟以自有资金回购公司股份，回购金额不低于3000万元且不超过5000万元，"
+        "回购价格不超过每股45元，用于员工持股计划。",
+        "臻宝科技公告，拟以自有资金回购公司股份，回购金额不低于3000万元且不超过5000万元，"
+        "回购价格不超过每股45元，用于员工持股计划。",
+    )
+    # 不同主题的 ETF 快讯：数字相同、句式相同，但主体和板块不同
+    assert not judge(
+        "半导体ETF盘中成交额突破12亿元，份额增长3.2亿份，反映资金持续流入芯片板块。",
+        "军工ETF盘中成交额突破12亿元，份额增长3.2亿份，反映资金持续流入国防板块。",
+    )
+    # 同一家公司同一事件类型（回购）→ 仍应合并
+    assert judge(
+        "埃泰克11月6日披露回购方案，回购金额不低于3000万元且不超过5000万元。",
+        "埃泰克公告，拟回购公司股份，回购金额3000万元至5000万元，用于员工持股计划。",
     )
 
 
@@ -1336,4 +1534,269 @@ def test_topic_items_ignores_tags_from_irrelevant_news():
         })
     keys = [item["key"] for item in topic_items(db)]
     assert "人道主义援助" not in keys
+
+
+def _fake_catalog(monkeypatch, names: dict[str, str]) -> None:
+    from src.modules.market import stock_names
+
+    monkeypatch.setattr(stock_names, "_catalog_code_names", lambda: dict(names))
+    # 清单新鲜度由文件年龄决定：测试与机器上的缓存无关，统一按「刚刷新」处理。
+    monkeypatch.setattr(stock_names, "_catalog_age_seconds", lambda: 0.0)
+
+
+def test_catalog_available_respects_staleness(monkeypatch):
+    """清单过期 10 天后不再作为剔除依据，否则新上市股票会被误杀。"""
+    from src.modules.market import stock_names
+
+    monkeypatch.setattr(stock_names, "_catalog_code_names", lambda: {"600030": "中信证券"})
+    monkeypatch.setattr(stock_names, "_catalog_age_seconds", lambda: 0.0)
+    assert stock_names.catalog_available() is True
+
+    monkeypatch.setattr(stock_names, "_catalog_age_seconds", lambda: 86400 * 11)
+    assert stock_names.catalog_available() is False
+
+    # 读取失败按可用处理：不能因为读不到年龄就把关联标的清空
+    monkeypatch.setattr(stock_names, "_catalog_age_seconds", lambda: None)
+    assert stock_names.catalog_available() is True
+
+    monkeypatch.setattr(stock_names, "_catalog_code_names", lambda: {})
+    assert stock_names.catalog_available() is False
+
+
+def test_refresh_listener_invalidates_catalog_snapshot(monkeypatch):
+    """清单刷新后必须失效 lru_cache 快照，否则进程内一直用旧清单。"""
+    from src.modules.market import stock_names
+    from src.platform.marketdata import stock_list
+
+    calls = {"n": 0}
+
+    def fake_load(*, allow_stale=False):
+        calls["n"] += 1
+        return [{"symbol": "600030", "name": "中信证券", "market": "CN", "asset_type": "stock"}]
+
+    monkeypatch.setattr(stock_list, "_load_cache", fake_load)
+    stock_names.invalidate_catalog()
+
+    stock_names._catalog_code_names()
+    stock_names._catalog_code_names()
+    assert calls["n"] == 1  # lru_cache 生效，不重复读文件
+
+    stock_names.invalidate_catalog()  # 即刷新成功后触发的回调
+    assert stock_names._catalog_code_names() == {"600030": "中信证券"}
+    assert calls["n"] == 2  # 失效后重新加载
+
+    stock_names.invalidate_catalog()
+
+
+
+def test_merge_stocks_drops_delisted_and_fills_official_name(monkeypatch):
+    """退市股一律不挂（LLM 写退市前老名字也要拦），代码兜底名用清单补全。"""
+    from src.modules.market import news_store
+
+    _fake_catalog(monkeypatch, {"600240": "退市华业", "600030": "中信证券", "875186": "百分点"})
+
+    merged = news_store.merge_stocks([
+        {"code": "600240", "name": "华业资本"},   # LLM 用了退市前的旧名
+        {"code": "600240", "name": "退市华业"},
+        {"code": "600030", "name": "600030"},     # 采集层只有代码
+    ])
+    assert merged == [{"code": "600030", "name": "中信证券"}]
+
+
+def test_prune_measure_word_stocks_only_when_all_mentions_are_metric(monkeypatch):
+    from src.modules.market import stock_names
+
+    _fake_catalog(monkeypatch, {"875186": "百分点"})
+    prune = stock_names.prune_measure_word_stocks
+
+    stock = [{"code": "875186", "name": "875186"}]
+    assert prune(stock, "央行降准0.5个百分点") == []
+    # 真实点名（「百分点科技」）保留
+    assert prune(stock, "百分点科技公告拟回购股份") == [{"code": "875186", "name": "875186"}]
+    # 混合出现只要有一次不是度量短语就保留
+    assert prune(stock, "上涨2个百分点，百分点科技公告回购") == [{"code": "875186", "name": "875186"}]
+
+
+def test_align_stocks_remaps_wrong_code_by_name(monkeypatch):
+    """LLM 的代码来自记忆、名称来自正文：名称能唯一对上清单时以名称为准。"""
+    from src.modules.market import stock_names
+
+    monkeypatch.setattr(
+        stock_names,
+        "_catalog_code_names",
+        lambda: {"002179": "中航光电", "600760": "中航沈飞",
+                 "300571": "平治信息", "300525": "博思软件"},
+    )
+    monkeypatch.setattr(
+        stock_names,
+        "_catalog_name_index",
+        lambda: {"中航沈飞": "600760", "博思软件": "300525"},
+    )
+    monkeypatch.setattr(stock_names, "_catalog_foreign_names", lambda: frozenset())
+
+    aligned = stock_names.align_stocks([
+        {"code": "002179", "name": "中航沈飞"},            # 中航光电的代码，挂错公司
+        {"code": "300571", "name": "博思软件"},            # 平治信息的代码，挂错公司
+        {"code": "600760", "name": "中航沈飞所属板块军工龙头"},  # 描述后缀
+    ])
+
+    assert aligned == [
+        {"code": "600760", "name": "中航沈飞"},   # 改挂并去重
+        {"code": "300525", "name": "博思软件"},
+    ]
+
+
+def test_align_stocks_drops_foreign_name_but_keeps_same_named_etf(monkeypatch):
+    from src.modules.market import stock_names
+
+    monkeypatch.setattr(
+        stock_names,
+        "_catalog_code_names",
+        lambda: {"001872": "招商港口", "513130": "恒生科技ETF华泰柏瑞"},
+    )
+    monkeypatch.setattr(stock_names, "_catalog_name_index", lambda: {})
+    # 港股的「恒生科技ETF」是 ETF，已被排除在 foreign 集合外
+    monkeypatch.setattr(stock_names, "_catalog_foreign_names", lambda: frozenset({"吉利汽车"}))
+
+    aligned = stock_names.align_stocks([
+        {"code": "001872", "name": "吉利汽车"},
+        {"code": "513130", "name": "恒生科技ETF"},
+    ])
+
+    assert aligned == [{"code": "513130", "name": "恒生科技ETF华泰柏瑞"}]
+
+
+def test_is_tradable_code_rejects_neeq_and_accepts_920(monkeypatch):
+    """43/83/87 段混编新三板：只有现行北交所 920xxx 才算可交易。"""
+    from src.modules.market import news_store
+
+    assert news_store.is_tradable_code("920169") is True
+    assert news_store.is_tradable_code("830899") is False   # 新三板
+    assert news_store.is_tradable_code("430542") is False   # 新三板
+    assert news_store.is_tradable_code("873169") is False   # 北交所旧代码
+
+
+def test_bse_alias_maps_switched_legacy_code_to_920(monkeypatch):
+    """「(已切换)」旧代码按去标记后的简称映射到现行 920xxx；无对应则不改挂。"""
+    from src.modules.market import stock_names
+
+    items = (
+        # 现行代码与旧代码同名：可以配对
+        {"symbol": "920169", "name": "明阳科技", "market": "CN", "asset_type": "stock"},
+        {"symbol": "873169", "name": "明阳科技(已切换)", "market": "CN", "asset_type": "stock"},
+        # 旧代码无现行对应：不映射
+        {"symbol": "830899", "name": "粤开证券(已切换)", "market": "CN", "asset_type": "stock"},
+        # 不带「已切换」的 8xxxxx 是新三板，不参与配对
+        {"symbol": "830978", "name": "先临三维", "market": "CN", "asset_type": "stock"},
+        {"symbol": "920002", "name": "先临三维", "market": "CN", "asset_type": "stock"},
+    )
+    monkeypatch.setattr(stock_names, "_catalog_items", lambda: items)
+    stock_names._bse_alias_map.cache_clear()
+    try:
+        assert stock_names.bse_alias_code("873169") == "920169"
+        assert stock_names.bse_alias_code("830899") == ""
+        assert stock_names.bse_alias_code("830978") == ""   # 新三板不能借同名蹭到 920
+        assert stock_names.bse_alias_code("920169") == ""
+    finally:
+        stock_names._bse_alias_map.cache_clear()
+
+
+def test_merge_stocks_remaps_bse_legacy_and_drops_neeq(monkeypatch):
+    """北交所旧代码换现行 920xxx；新三板 8xxxxx 一律不挂。"""
+    from src.modules.market import news_store, stock_names
+
+    _fake_catalog(monkeypatch, {"920169": "明阳科技", "920002": "先临三维"})
+    monkeypatch.setattr(stock_names, "_bse_alias_map", lambda: {"873169": "920169"})
+
+    merged = news_store.merge_stocks([
+        {"code": "873169", "name": "明阳科技"},   # 旧代码 → 920169
+        {"code": "830899", "name": "粤开证券"},   # 新三板 → 丢弃
+        {"code": "430542", "name": "利雅得"},     # 新三板 → 丢弃
+        {"code": "920002", "name": "920002"},     # 现行代码，补官方名
+    ])
+    assert merged == [
+        {"code": "920169", "name": "明阳科技"},
+        {"code": "920002", "name": "先临三维"},
+    ]
+
+
+def test_merge_stocks_drops_code_absent_from_catalog(monkeypatch):
+    """清单里没有的代码（场外基金/未上市/幻觉）不能挂；清单缺失时不得因此删标的。"""
+    from src.modules.market import news_store
+
+    _fake_catalog(monkeypatch, {"600030": "中信证券"})
+    merged = news_store.merge_stocks([
+        {"code": "000746", "name": "000746"},   # 场外基金，不在交易所清单
+        {"code": "601986", "name": "601986"},   # 伪造/未上市
+        {"code": "600030", "name": "中信证券"},
+    ])
+    assert merged == [{"code": "600030", "name": "中信证券"}]
+
+    # 清单整体不可用时放行，避免把关联标的全部清空
+    _fake_catalog(monkeypatch, {})
+    assert news_store.merge_stocks([{"code": "600030", "name": "中信证券"}]) == [
+        {"code": "600030", "name": "中信证券"}
+    ]
+
+
+def test_normalize_analysis_repoints_wrong_code(monkeypatch):
+    from src.modules.market import stock_names
+
+    monkeypatch.setattr(
+        stock_names,
+        "_catalog_code_names",
+        lambda: {"002179": "中航光电", "600760": "中航沈飞"},
+    )
+    monkeypatch.setattr(stock_names, "_catalog_name_index", lambda: {"中航沈飞": "600760"})
+    monkeypatch.setattr(stock_names, "_catalog_foreign_names", lambda: frozenset())
+    monkeypatch.setattr(
+        "src.modules.market.news_analysis.backfill_stocks_from_text",
+        lambda text, stocks: stocks,
+    )
+
+    result = normalize_analysis({
+        "digest": "军工板块走强，中航沈飞涨停",
+        "tags": ["军工"],
+        "relation_level": 6,
+        "bullish_level": 5,
+        "relations_stocks": [{"code": "002179", "name": "中航沈飞"}],
+    }, "军工板块走强，中航沈飞涨停")
+
+    assert result["relations_stocks"] == [{"code": "600760", "name": "中航沈飞"}]
+    assert result["relation_level"] == 6
+
+def test_normalize_analysis_drops_measure_word_stock(monkeypatch):
+    """正文只有「个百分点」时，875186 不是公司；其余可交易标的与关联度保留。"""
+    _fake_catalog(monkeypatch, {"875186": "百分点", "510300": "沪深300ETF"})
+    monkeypatch.setattr(
+        "src.modules.market.news_analysis.backfill_stocks_from_text",
+        lambda text, stocks: stocks,
+    )
+
+    digest = "央行下调股票回购增持再贷款利率0.25个百分点至1%"
+    result = normalize_analysis({
+        "digest": digest,
+        "tags": ["货币政策"],
+        "relation_level": 8,
+        "bullish_level": 3,
+        "relations_stocks": [
+            {"code": "875186", "name": "875186"},
+            {"code": "510300", "name": "沪深300ETF"},
+        ],
+    }, digest)
+
+    assert [item["code"] for item in result["relations_stocks"]] == ["510300"]
+    assert result["relation_level"] == 8
+
+    only_measure = normalize_analysis({
+        "digest": digest,
+        "tags": ["货币政策"],
+        "relation_level": 8,
+        "bullish_level": 3,
+        "relations_stocks": [{"code": "875186", "name": "875186"}],
+    }, digest)
+    assert only_measure["relations_stocks"] == []
+    assert only_measure["relation_level"] == 1
+    assert only_measure["bullish_level"] == 3
+
 

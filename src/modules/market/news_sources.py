@@ -20,18 +20,26 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from src.modules.market import news_source_health
 from src.modules.market.news_prefilter import has_market_signal
-from src.modules.market.news_store import is_within_ingest_window, news_md5
+from src.modules.market.news_store import (
+    INGEST_MAX_AGE_HOURS,
+    is_within_ingest_window,
+    news_md5,
+)
 from src.modules.market.stockstar_news import (
+    STOCKSTAR_MAX_AGE_HOURS,
     fetch_stockstar_news,
     fetch_stockstar_reports,
     fetch_stockstar_roll,
 )
 from src.modules.market.ths_news import fetch_ths_flash
-from src.platform.persistence.models import DataSource
+from src.platform.persistence.models import DataSource, MarketNews
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +90,9 @@ def _flash_news_items(news, *, source_tag: str, dedup=None) -> list[dict]:
             continue
         # 抓取阶段就按标题判重：快讯不抓详情，省下的只是一次入库判重，
         # 但能让「同一事件两源同轮报到」时少一条进 prepared 列表。
-        if dedup is not None and dedup.is_duplicate_title(title or digest, moment):
+        # 口径与入库一致（news_title_key(digest)），不用 title：
+        # title in body 时 digest=body，两者首句可能不同。
+        if dedup is not None and dedup.is_duplicate_title(digest, moment):
             continue
         items.append(
             {
@@ -193,6 +203,8 @@ class NewsSourceSpec:
     description: str
     config: dict
     fetch: Callable[..., list[dict]]
+    # 该源的入库时效窗口：默认沿用全局 24h，滞后源可单独收紧。
+    max_age_hours: int = INGEST_MAX_AGE_HOURS
 
     def collect(self, dedup, config: dict | None = None) -> list[dict]:
         """按「默认 config ← 数据库 config」覆盖后采集；单源异常只影响自己。
@@ -203,12 +215,56 @@ class NewsSourceSpec:
         merged = {**self.config, **(config or {})}
         try:
             items = self.fetch(dedup, merged) or []
-        except Exception:
+        except Exception as exc:
             logger.exception("事件驱动新闻源采集失败 source=%s", self.key)
+            news_source_health.record(self.key, ok=False, fetched=0, kept=0, error=repr(exc))
             return []
+        fetched = len(items)
         if merged.get("market_only"):
             items = [item for item in items if has_market_signal(item)]
+        # 记「抓到几条」而不是「入库几条」：入库数会被别的源先报到、也会被时间窗
+        # 拦掉，用它判断源死没死必然误报。滞后单独记：抓取正常但内容很旧是另一种
+        # 退化（证券之星列表页回填旧稿），不能靠条数发现。
+        news_source_health.record(
+            self.key,
+            ok=True,
+            fetched=fetched,
+            kept=len(items),
+            lag_seconds=_median_lag_seconds(items),
+            lag_counted=_is_trading_session_now(),
+        )
         return items
+
+
+def _is_trading_session_now() -> bool:
+    """是否处于 A 股交易日盘中/午休时段：滞后告警只在这个窗口有意义。
+
+    休市日与夜间，源的列表页多以昨日稿为主，中位滞后必然超阈值，那是
+    「休市形态」而不是源退化。日历不可用时放行：宁可告警，不可静默。
+    """
+    try:
+        from src.platform.scheduling import trading_calendar
+
+        return trading_calendar.market_status("CN") in ("trading", "break")
+    except Exception:
+        return True
+
+
+def _median_lag_seconds(items: list[dict]) -> float | None:
+    """本轮条目的「发布时间→当前」中位滞后（秒）；无可用时间戳返回 None。"""
+    now = datetime.now(timezone.utc)
+    values: list[float] = []
+    for item in items:
+        moment = item.get("news_time") if isinstance(item, dict) else None
+        if not isinstance(moment, datetime):
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        values.append((now - moment).total_seconds())
+    if not values:
+        return None
+    values.sort()
+    return values[len(values) // 2]
 
 
 # 顺序 = 默认采集与入库顺序（= seed 里的 priority 顺序）：
@@ -255,6 +311,8 @@ NEWS_SOURCE_SPECS: dict[str, NewsSourceSpec] = {
         # 每条都要抓详情页且串行限速（delay 0.35s），50 条约需 40s，是本轮的耗时瓶颈。
         config={"news_limit": 40, "report_limit": 10, "include_roll": False},
         fetch=_fetch_stockstar,
+        # 列表页常回填数小时前的批量稿：只收 12h 内，避免旧稿占用分析额度。
+        max_age_hours=STOCKSTAR_MAX_AGE_HOURS,
     ),
 }
 
@@ -288,7 +346,21 @@ def load_news_sources(db: Session) -> list[tuple[NewsSourceSpec, dict]]:
 
 
 def source_summary(db: Session) -> list[dict]:
-    """给接口/前端看的所有源状态（含被关闭的），按 priority 排序。"""
+    """给接口/前端看的所有源状态（含被关闭的），按 priority 排序。
+
+    ``health`` 是进程内的本轮抓取状态（失败 / 连续 0 条 / 恢复），
+    ``last_insert_at`` 是库里这源最近一次真正带来新信息的时刻 —— 两者结合才能区分
+    「源挂了」和「源活着但一直是别人的重复稿」。
+    """
+    health = news_source_health.snapshot()
+    latest_insert = {
+        source: created_at
+        for source, created_at in db.query(
+            MarketNews.sources, func.max(MarketNews.created_at)
+        )
+        .group_by(MarketNews.sources)
+        .all()
+    }
     rows = (
         db.query(DataSource)
         .filter(DataSource.type == EVENT_NEWS_SOURCE_TYPE)
@@ -297,7 +369,14 @@ def source_summary(db: Session) -> list[dict]:
     )
     if not rows:
         return [
-            {"provider": spec.key, "name": spec.label, "enabled": True, "priority": i * 5}
+            {
+                "provider": spec.key,
+                "name": spec.label,
+                "enabled": True,
+                "priority": i * 5,
+                "health": health.get(spec.key) or _unknown_health(),
+                "last_insert_at": _iso(latest_insert.get(spec.key)),
+            }
             for i, spec in enumerate(NEWS_SOURCE_SPECS.values())
         ]
     out: list[dict] = []
@@ -311,6 +390,28 @@ def source_summary(db: Session) -> list[dict]:
                 "enabled": bool(row.enabled),
                 "priority": int(row.priority or 0),
                 "implemented": spec is not None,
+                "health": health.get(row.provider) or _unknown_health(),
+                "last_insert_at": _iso(latest_insert.get(row.provider)),
             }
         )
     return out
+
+
+def _unknown_health() -> dict:
+    """本轮还没跑过（刚启动/源被关闭）时的占位，字段与 news_source_health 一致。"""
+    return {
+        "status": "unknown",
+        "attempts": 0,
+        "last_attempt_at": None,
+        "last_ok_at": None,
+        "last_fetched": 0,
+        "last_kept": 0,
+        "last_inserted": 0,
+        "consecutive_empty": 0,
+        "consecutive_failures": 0,
+        "last_error": "",
+    }
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value else None

@@ -23,6 +23,13 @@ from src.platform.persistence.news_keys import (
     has_similar_title,
     news_title_key,
 )
+from src.modules.market.stock_names import (
+    align_stocks,
+    bse_alias_code,
+    catalog_available,
+    catalog_stock_name,
+    prune_measure_word_stocks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +274,20 @@ def _aware(moment: datetime | None) -> datetime | None:
     return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
+# 未来时间戳容忍上限（秒）：源站时钟漂移或时区误解析会让条目排到列表最前并
+# 一直霸占「最新」位，超出即按当前时刻入库，保留内容但不污染时间轴。
+FUTURE_TIME_TOLERANCE_SEC = 300
+
+
+def _ingest_moment(moment: datetime | None) -> datetime:
+    """入库时刻：缺失时间按当前时刻，明显超前的时间截到当前时刻。"""
+    aware = _aware(moment) or datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    if aware > now + timedelta(seconds=FUTURE_TIME_TOLERANCE_SEC):
+        return now
+    return aware
+
+
 def is_within_ingest_window(
     news_time: datetime | None,
     *,
@@ -292,7 +313,9 @@ def analysis_status(row: MarketNews) -> str:
 
 
 def to_view(row: MarketNews) -> dict:
-    stocks = merge_stocks(row.relations_stocks)
+    text = f"{row.digest or ''} {getattr(row, 'raw_text', None) or ''}"
+    stocks = align_stocks(merge_stocks(row.relations_stocks))
+    stocks = prune_measure_word_stocks(stocks, text)
     analyzed = int(row.analyzed or 0)
     return {
         "id": str(row.id),
@@ -315,21 +338,67 @@ def to_view(row: MarketNews) -> dict:
     }
 
 
+# 关联标的必须是可交易的 6 位代码（A 股或场内基金）。
+# 实测近 24h 的 3554 条关联里有 444 条（12.5%）不可用：LLM 会输出美股
+# (NVDA/AAPL)、港股(00700/09988)、商品合约(ag9999) 以及根本不存在的
+# 代码(302132)。这些无法做行情联动，也会把字段语义污染成"杂项列表"。
+_TRADABLE_PREFIXES = (
+    "600", "601", "603", "605", "688", "689",          # 沪市主板 / 科创板
+    "000", "001", "002", "003", "300", "301",          # 深市主板 / 创业板
+    "92",                                              # 北交所（现行代码统一为 920xxx）
+    "510", "511", "512", "513", "515", "516", "517", "518", "520",
+    "530",                                             # 沪市新增 ETF 段（530000 上证50ETF天弘 / 530100 上证580ETF）
+    "560", "561", "562", "563", "588", "589",          # 沪市场内基金
+    "501", "502", "506", "508",                        # 沪市 LOF / REITs
+    "159", "160", "161", "162", "163", "164", "165",
+    "166", "167", "168", "169",                        # 深市场内基金
+)
+# 说明：43/83/87 段同时混编北交所旧代码与新三板（8xxxxx 不可交易、无法行情联动），
+# 不能按前缀放行。北交所旧代码在 merge_stocks 里通过 bse_alias_code 换成 920xxx。
+
+
+def is_tradable_code(code: str) -> bool:
+    return bool(code) and code.isdigit() and len(code) == 6 and code.startswith(_TRADABLE_PREFIXES)
+
+
 def merge_stocks(*groups: list | None) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
-    seen: set[str] = set()
+    index: dict[str, int] = {}
     for group in groups:
         for item in group or []:
             if not isinstance(item, dict):
                 continue
             code = str(item.get("code") or "").strip()
-            name = str(item.get("name") or code).strip()
-            if not code or code in seen:
+            name = str(item.get("name") or "").strip() or code
+            if not is_tradable_code(code):
+                # 北交所旧代码（8xxxxx 且清单标「已切换」）换成现行 920xxx；
+                # 其余 8xxxxx 是新三板，不可交易，直接丢弃。
+                code = bse_alias_code(code) or code
+            if not is_tradable_code(code):
                 continue
-            seen.add(code)
-            rows.append({"code": code, "name": name})
+            # 退市股不可交易：清单里的官方简称带「退市」前缀（600240「退市华业」），
+            # 而 LLM 常写成退市前的老名字（「华业资本」），两边都要查。
+            catalog_name = catalog_stock_name(code)
+            # 代码必须存在于当前交易所清单：LLM 会给出「像真的」但未上市的代码
+            # （601986/603438），或把场外基金当股票（000746）。清单缺失时放行。
+            if not catalog_name and catalog_available():
+                continue
+            if "退市" in name or "退市" in catalog_name:
+                continue
+            if name == code and catalog_name:
+                # 采集层接口只给代码，name 被迫用代码兜底；用清单简称补上，
+                # 避免界面把关联个股显示成一串数字。
+                name = catalog_name
+            if code in index:
+                # 后到的中文名补上先到的 code 兜底名，但首见的中文名不覆盖。
+                pos = index[code]
+                if rows[pos]["name"] == rows[pos]["code"] and name != code:
+                    rows[pos]["name"] = name
+                continue
             if len(rows) >= 10:
-                return rows
+                continue
+            index[code] = len(rows)
+            rows.append({"code": code, "name": name})
     return rows
 
 
@@ -436,8 +505,8 @@ def is_title_duplicate(db: Session, key: str, news_time: datetime | None) -> boo
     return has_similar_title(key, (row[0] for row in [*kept, *dropped]))
 
 
-def discard_news_row(db: Session, row: MarketNews) -> None:
-    """删除中性新闻并留去重键（md5 / 链接 / 标题）；由调用方 commit。"""
+def discard_news_row(db: Session, row: MarketNews, reason: str = "weak_signal") -> None:
+    """删除中性新闻并留去重键（md5 / 链接 / 标题 / 正文 / 原因）；由调用方 commit。"""
     exists = (
         db.query(MarketNewsDiscard.id)
         .filter(MarketNewsDiscard.news_md5 == row.news_md5)
@@ -449,6 +518,8 @@ def discard_news_row(db: Session, row: MarketNews) -> None:
             url=row.url or "",
             title_key=row.title_key or news_title_key(row.raw_text or row.digest),
             news_time=row.news_time,
+            digest=(row.digest or "")[:2000],
+            reason=reason,
         ))
     db.delete(row)
 
@@ -498,7 +569,7 @@ def insert_news(db: Session, item: dict) -> MarketNews | None:
         return None
     if is_discarded(db, digest_hash, url):
         return None
-    news_time = _aware(item.get("news_time")) or datetime.now(timezone.utc)
+    news_time = _ingest_moment(item.get("news_time"))
     title_key = news_title_key(digest)
     if is_title_duplicate(db, title_key, news_time):
         return None
@@ -642,24 +713,29 @@ def load_news_dedup_snapshot(
     )
     # 正文只取前 CONTENT_SIGNATURE_LENGTH 字：事件要素都在开头，全取会白读
     # 几十 KB 文本、也会稀释相似度。
+    # 优先取 raw_text：digest 在分析完成后会被 LLM 改写成摘要，拿改写文本做指纹，
+    # 会让「已分析的旧新闻」挡不住后到的转载（实测同一事件 cls 02:06 收、eastmoney
+    # 02:12 收，改前判 False、改后判 True）。
     rows = (
         db.query(
             MarketNews.title_key,
             MarketNews.news_time,
             MarketNews.created_at,
+            func.substr(MarketNews.raw_text, 1, CONTENT_SIGNATURE_LENGTH),
             func.substr(MarketNews.digest, 1, CONTENT_SIGNATURE_LENGTH),
         )
         .filter(MarketNews.title_key != "", MarketNews.news_time.isnot(None), in_window)
         .all()
     )
-    for key, moment, ingested_at, digest in rows:
+    for key, moment, ingested_at, raw, digest in rows:
         aware = _aware(moment)
         if aware is None:
             continue
         if key:
             snapshot.titles.add_anchors(str(key), aware, _aware(ingested_at) or now)
-        if digest:
-            snapshot.add_content(str(digest), aware)
+        body = str(raw or digest or "")
+        if body:
+            snapshot.add_content(body, aware)
 
     # 已丢弃的记录没有 digest 列，只能按标题键参与判重（同名标题不会再进来）。
     discarded = (
@@ -704,7 +780,7 @@ def prepare_news_items(
                 digest,
                 item.get("news_md5") or news_md5(digest),
                 (item.get("url") or "").strip(),
-                _aware(item.get("news_time")) or datetime.now(timezone.utc),
+                _ingest_moment(item.get("news_time")),
             )
         )
     return prepared

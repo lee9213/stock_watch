@@ -219,6 +219,52 @@ def test_eastmoney_parses_title_summary_time(monkeypatch):
     assert second.publish_time == fn._EPOCH  # 不可解析时间的防御回退
 
 
+def test_eastmoney_stock_list_keeps_only_a_shares():
+    """stockList 的 "前缀.代码" 只有 0(深市)/1(沪市) 是 A 股个股，其余全部丢弃。"""
+    item = {
+        "stockList": (
+            "['0.300476', '1.600276', '116.02476', "
+            "'105.AAPL', '90.BK1550', '150.161027', '999.412236', '0.300476']"
+        )
+    }
+    # 0.300476 / 1.600276 保留并按首次出现去重；港股、美股、板块、基金、
+    # 内部 ID(999.412236 剥前缀后会骗过 A 股正则)一律丢弃。
+    assert fn._em_stock_codes(item) == ["300476", "600276"]
+
+
+def test_eastmoney_stock_list_defensive_parsing():
+    for raw in ["", None, "[]", "not-a-list", "{}", "['broken"]:
+        assert fn._em_stock_codes({"stockList": raw}) == []
+    # JSON 风格(双引号)也应能解析
+    assert fn._em_stock_codes({"stockList": '["1.688361"]'}) == ["688361"]
+    # 已是 list 的形态
+    assert fn._em_stock_codes({"stockList": ["0.002825"]}) == ["002825"]
+
+
+def test_eastmoney_fills_symbols_and_detail_url(monkeypatch):
+    payload = {
+        "data": {
+            "fastNewsList": [
+                {
+                    "code": "202611033920311662",
+                    "title": "贝莱德在胜宏科技H股的持股比例上升",
+                    "summary": "香港交易所信息显示...",
+                    "showTime": "2026-11-03 17:04:59",
+                    "stockList": "['0.300476', '116.02476']",
+                }
+            ]
+        }
+    }
+    monkeypatch.setattr(fn, "market_get", lambda *a, **k: payload)
+
+    out = fn.EastmoneyFlashNewsVendor().fetch([], {"days": 30})
+    assert len(out) == 1
+    assert out[0].symbols == ["300476"]
+    # 详情页实测可用格式，不是 item 里并不存在的 url 字段
+    assert out[0].url == "https://finance.eastmoney.com/a/202611033920311662.html"
+    assert out[0].external_id == "202611033920311662"
+
+
 def test_eastmoney_empty_response(monkeypatch):
     monkeypatch.setattr(fn, "market_get", lambda *a, **k: None)
     assert fn.EastmoneyFlashNewsVendor().fetch([], {}) == []

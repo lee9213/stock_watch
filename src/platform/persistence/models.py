@@ -333,6 +333,8 @@ class MarketNewsDiscard(Base):
     url = Column(String, default="", index=True)
     title_key = Column(String, default="", index=True)
     news_time = Column(DateTime, nullable=True)
+    digest = Column(Text, default="")
+    reason = Column(String, default="")
     discarded_at = Column(DateTime, server_default=func.now(), index=True)
 
 

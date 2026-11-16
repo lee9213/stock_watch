@@ -1709,17 +1709,21 @@ async def lifespan(app):
     except Exception as e:
         logger.warning(f"TradingAgents 建议回填失败,跳过: {e}")
 
-    # 后台刷新股票列表缓存
+    # 后台刷新股票列表缓存：启动即刷，避免沿用上次进程留下的过期清单。
+    # 清单是「代码是否可交易」「名称↔代码对齐」的唯一事实来源，过期会让
+    # 新股/新 ETF 因「不在清单」被剔除。
     import threading
-    from src.platform.marketdata.stock_list import get_stock_list, refresh_stock_list
+    from src.platform.marketdata.stock_list import refresh_stock_list
 
     def refresh_stock_cache():
-        stocks = get_stock_list()
-        if not stocks or len([s for s in stocks if s["market"] == "CN"]) == 0:
-            logger.info("股票列表缓存为空或缺少 A 股，后台刷新中...")
-            refresh_stock_list()
+        try:
+            stocks = refresh_stock_list()
+            cn = len([s for s in stocks if s.get("market") == "CN"])
+            logger.info("股票列表启动刷新完成：%d 条（A 股 %d）", len(stocks), cn)
+        except Exception as e:
+            logger.warning(f"股票列表启动刷新失败,沿用现有缓存: {e}")
 
-    threading.Thread(target=refresh_stock_cache, daemon=True).start()
+    threading.Thread(target=refresh_stock_cache, name="stock-list-startup", daemon=True).start()
 
     # 预热本地近期交易日历,不请求全历史数据;未公布年度不会授权自动交易。
     try:

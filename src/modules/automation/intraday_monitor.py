@@ -112,7 +112,9 @@ class IntradayMonitorAgent(SessionResearchAgent):
             extended_hours=24,
             history_days=7,
             kline_days=60,
-            persist_snapshot=not getattr(context, "_research_collect", False),
+            # 盘中监测 5 分钟一轮：快照按日去重，高频持久化没有增量价值，
+            # 且证据编排恒置 _research_collect，恒为 False，写死更直白。
+            persist_snapshot=False,
         )
         symbol_context = (context_pack.get("symbols", {}) or {}).get(symbol, {})
         quality_overview = context_pack.get("quality_overview", {}) or {}

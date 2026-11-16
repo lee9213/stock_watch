@@ -58,6 +58,31 @@ def test_normalize_stockstar_report():
     assert item["digest"].startswith("半导体")
 
 
+def test_stockstar_keeps_full_article_body():
+    """证券之星详情页正文常在 3,000–5,200 字，不能按快讯口径截到 1,200。
+
+    分析层读的是 raw_text（=digest），截断等于让模型看不到后半篇的
+    业绩指引、项目进度与合同金额。
+    """
+    body = "公司公告称项目进度正常。" * 120  # 约 1,300 字，超过原上限 1,200
+    item = normalize_stockstar_item(
+        {"title": "某公司公告", "url": "https://stock.stockstar.com/IG2026110700000001.shtml",
+         "publish_date": "11-07 09:30"},
+        {"title": "某公司公告", "content": body, "publish_time": "2026-11-07 09:30:00",
+         "url": "https://stock.stockstar.com/IG2026110700000001.shtml"},
+    )
+    assert len(item["digest"]) > 1200
+    assert not item["digest"].endswith("…")
+    # 上限仍在（防止单篇超长页把提示词撑爆）
+    huge = normalize_stockstar_item(
+        {"title": "超长", "url": "https://stock.stockstar.com/IG2026110700000002.shtml"},
+        {"title": "超长", "content": "字" * 8000, "publish_time": "2026-11-07 09:30:00",
+         "url": "https://stock.stockstar.com/IG2026110700000002.shtml"},
+    )
+    assert len(huge["digest"]) <= 6000
+    assert huge["digest"].endswith("…")
+
+
 def test_stockstar_article_href_filter():
     assert _is_article_href("https://stock.stockstar.com/IG2026102700023506.shtml")
     assert _is_article_href("/SS2026102200029046.shtml")

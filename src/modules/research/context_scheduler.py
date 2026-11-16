@@ -24,8 +24,11 @@ from src.platform.scheduling.job_runs import cleanup_job_runs, track_job_run
 
 logger = logging.getLogger(__name__)
 
-# 机会自动刷新时点（调度器时区）：盘前 / 盘中（接新闻催化）/ 午盘 / 午后 / 晚间
-REFRESH_SLOTS = ((9, 15), (10, 30), (13, 30), (14, 30), (22, 0))
+# 机会自动刷新：交易日盘中每 3 分钟 + 盘后 22:00 汇总
+# APScheduler CronTrigger 直接接受 "mon-fri" 作为 day_of_week
+REFRESH_JOB_ID_INTRADAY = "context_maintenance_refresh_opportunities_intraday"
+REFRESH_JOB_ID_AFTER_HOURS = "context_maintenance_refresh_opportunities_after_hours"
+REFRESH_LEGACY_SLOTS = ((9, 15), (10, 30), (13, 30), (14, 30), (22, 0))  # 旧时点,启动时清理
 # 启动后延迟多久检查是否需要补跑，避开启动期的新闻采集写库
 STARTUP_CATCHUP_DELAY_SECONDS = 90
 
@@ -43,8 +46,8 @@ def _latest_candidate_snapshot() -> str:
 
 
 def needs_startup_catchup(now: datetime, latest_snapshot: str) -> bool:
-    """首个刷新时点之后启动、且今天还没有快照时需要补跑。"""
-    if (now.hour, now.minute) < REFRESH_SLOTS[0]:
+    """进入盘中刷新窗口后启动、且今天还没有快照时需要补跑。"""
+    if now.hour < 9:
         return False
     return (latest_snapshot or "") < now.date().isoformat()
 
@@ -334,8 +337,8 @@ class ContextMaintenanceScheduler:
     async def _startup_catchup_refresh_job(self):
         """服务停机错过定时刷新时，启动后补跑一次（休市日由刷新任务自身跳过）。"""
         slot_jobs = [
-            self.scheduler.get_job(f"context_maintenance_refresh_opportunities_{h:02d}{m:02d}")
-            for h, m in REFRESH_SLOTS
+            self.scheduler.get_job(REFRESH_JOB_ID_INTRADAY),
+            self.scheduler.get_job(REFRESH_JOB_ID_AFTER_HOURS),
         ]
         if not any(job is not None and job.next_run_time is not None for job in slot_jobs):
             return  # 定时刷新已全部暂停，尊重配置不补跑
@@ -390,6 +393,20 @@ class ContextMaintenanceScheduler:
         except Exception as e:  # refresh 内部已兜异常,这里只防意外
             logger.exception(f"[上下文维护] 交易日历刷新异常: {e}")
 
+    async def _refresh_stock_list_job(self):
+        """交易日盘前刷新证券清单：新股/新 ETF/北交所改号都要当天进表。
+
+        清单是「代码是否可交易」与「名称↔代码对齐」的唯一事实来源，
+        长时间不刷新会让新标的因「不在清单」被关联层剔除。
+        """
+        from src.platform.marketdata.stock_list import refresh_stock_list
+
+        try:
+            stocks = await asyncio.to_thread(refresh_stock_list)
+            logger.info("[上下文维护] 证券清单刷新完成：%d 条", len(stocks))
+        except Exception as e:
+            logger.warning(f"[上下文维护] 证券清单刷新失败,沿用现有缓存: {e}")
+
     def start(self):
         # 夜间全量后验（含多日到期样本）
         self.scheduler.add_job(
@@ -438,19 +455,51 @@ class ContextMaintenanceScheduler:
             coalesce=True,
             max_instances=1,
         )
-        # 时间点按调度器时区(app_timezone,默认 Asia/Shanghai)解释,与 Agent cron 语义一致。
-        for job_hour, job_minute in REFRESH_SLOTS:
-            self.scheduler.add_job(
-                self._refresh_opportunities_job,
-                "cron",
-                hour=job_hour,
-                minute=job_minute,
-                jitter=120,  # 错峰,避免与其它调度同刻写 SQLite
-                id=f"context_maintenance_refresh_opportunities_{job_hour:02d}{job_minute:02d}",
-                replace_existing=True,
-                coalesce=True,
-                max_instances=1,
-            )
+        # 证券清单交易日盘前刷新 —— 08:30,早于 09:00 盘前分析与当日采集
+        self.scheduler.add_job(
+            self._refresh_stock_list_job,
+            "cron",
+            day_of_week="mon-fri",
+            hour=8,
+            minute=30,
+            jitter=120,
+            id="context_maintenance_stock_list",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        # 清理旧时点 job（升级兼容：旧版本用固定 5 时点，新版本合并为 2 个）
+        for h, m in REFRESH_LEGACY_SLOTS:
+            try:
+                self.scheduler.remove_job(f"context_maintenance_refresh_opportunities_{h:02d}{m:02d}")
+            except Exception:
+                pass
+        # 交易日盘中每 3 分钟刷新（避开午休 11:30-13:00）
+        self.scheduler.add_job(
+            self._refresh_opportunities_job,
+            "cron",
+            minute="*/3",
+            hour="9-11,13-15",
+            day_of_week="mon-fri",
+            jitter=120,  # 错峰,避免与其它调度同刻写 SQLite
+            id=REFRESH_JOB_ID_INTRADAY,
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
+        # 盘后汇总 22:00
+        self.scheduler.add_job(
+            self._refresh_opportunities_job,
+            "cron",
+            hour=22,
+            minute=0,
+            day_of_week="mon-fri",
+            jitter=120,
+            id=REFRESH_JOB_ID_AFTER_HOURS,
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+        )
         self.scheduler.add_job(
             self._startup_catchup_refresh_job,
             "date",
@@ -464,7 +513,7 @@ class ContextMaintenanceScheduler:
         register("context", self.scheduler)
         apply_configs_to_scheduler("context", self.scheduler, timezone=str(self.scheduler.timezone))
         logger.info(
-            "上下文维护调度器已启动（后验评估 %02d:%02d + 15:45，快照保留 %s 天，后验保留 %s 天，机会自动刷新 09:15/10:30/13:30/14:30/22:00，交易日历刷新 03:00）",
+            "上下文维护调度器已启动（后验评估 %02d:%02d + 15:45，快照保留 %s 天，后验保留 %s 天，机会自动刷新 交易日盘中每3分钟 + 盘后22:00，交易日历刷新 03:00，证券清单刷新交易日 08:30）",
             self.evaluation_hour,
             self.evaluation_minute,
             self.snapshot_retention_days,

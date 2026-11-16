@@ -242,11 +242,169 @@ def news_entities(text: str | None) -> frozenset[str]:
 
 @dataclass(frozen=True)
 class ContentSignature:
-    """一条新闻的正文指纹：2-gram 集合 + 主体 + 事件类型。"""
+    """一条新闻的正文指纹：2-gram 集合 + 主体 + 事件类型 + 量化事实。"""
 
     grams: frozenset[str]
     entities: frozenset[str]
     event: str | None = None
+    # 量化事实 (方向, 数值, 单位)。用来区分「同一事件」与「同一标的的增量行情快照」：
+    # 日经跌 3% 与跌 7% 的文本模板几乎一样，但它们是两次独立更新，合并会丢信息。
+    quantities: frozenset[tuple[str, str, str]] = frozenset()
+    # 开头的主体（去掉媒体名、日期后的前几个字）。主体名单认不全时，
+    # 用它兜底判断「是不是同一家公司在说同一件事」。
+    subject: str = ""
+
+
+# 正文开头常带媒体名 / 日期 / 电讯头，先剥掉再取主体。
+_LEAD_NOISE_RE = re.compile(r"^[【\[（(\s\u3000“\"'']+")
+_LEAD_DATE_RE = re.compile(
+    r"(?:20\d{2}年)?\d{1,2}月\d{1,2}日"
+    r"(?:上午|下午|晚间|早间|盘前|盘中|盘后|收盘后|今晨|今日)?"
+)
+_LEAD_MEDIA = (
+    "证券时报", "上海证券报", "中国证券报", "新华财经", "每日经济新闻",
+    "华尔街见闻", "智通财经", "东方财富网", "第一财经", "经济观察报",
+    "21世纪经济报道", "中国基金报", "券商中国", "澎湃新闻", "格隆汇",
+    "同花顺", "财联社", "财新",
+)
+# 媒体名后面常见的电讯尾词。只在后面紧跟标点时剥离，避免把「电讯股」这类
+# 正常主体吃成空串。
+_LEAD_NOISE_WORDS = ("报道", "获悉", "消息", "发布", "表示", "称", "讯", "电")
+_LEAD_PUNCT = "：:，, 、"
+_SUBJECT_RE = re.compile(r"[\u4e00-\u9fa5A-Za-z0-9*]{1,10}")
+# 宏观类新闻的开头主体常写成不同别名，不归一化会把同一件事判成两件。
+_SUBJECT_ALIASES = (
+    ("中国人民银行", "央行"),
+    ("人民银行", "央行"),
+    ("证券监督管理委员会", "证监会"),
+    ("券商", "证券公司"),
+)
+_SUBJECT_COUNT = re.compile(r"^(?:\d{1,3}\s*[只家个位名款]|共有|共计)")
+
+
+def leading_subject(text: str | None) -> str:
+    """取正文开头的主体串：剥掉媒体名、日期、电讯头后的前 10 个字。"""
+    body = _LEAD_NOISE_RE.sub("", (text or "").strip())
+    for _ in range(6):
+        changed = False
+        for media in _LEAD_MEDIA:
+            if body.startswith(media):
+                body = body[len(media):].lstrip(_LEAD_PUNCT + " ")
+                changed = True
+        matched = _LEAD_DATE_RE.match(body)
+        if matched:
+            body = body[matched.end():].lstrip(_LEAD_PUNCT + " ")
+            changed = True
+        for word in _LEAD_NOISE_WORDS:
+            if not body.startswith(word):
+                continue
+            rest = body[len(word):]
+            if rest and rest[0] not in _LEAD_PUNCT:
+                continue
+            body = rest.lstrip(_LEAD_PUNCT + " ")
+            changed = True
+            break
+        if not changed:
+            break
+    matched = _SUBJECT_RE.match(body)
+    return matched.group(0) if matched else ""
+
+
+def _normalize_subject(value: str) -> str:
+    # 「3只中证动漫游戏指数ETF」这类开头是计数，不是主体；不剥掉会让
+    # 「3只中证…」与「3只中证…」共享 4 字前缀而误判成同一件事。
+    value = _SUBJECT_COUNT.sub("", value or "")
+    for alias, canonical in _SUBJECT_ALIASES:
+        if value.startswith(alias):
+            return canonical + value[len(alias):]
+    return value
+
+
+def subjects_compatible(a: str, b: str) -> bool:
+    """两个开头主体是否指向同一个对象。
+
+    公共前缀 ≥4 字视为同一主体（「埃泰克 / 臻宝科技」这类同模板不同公司在这里
+    被挡掉）；较短一方被对方完整覆盖且至少 2 字时也视为同一主体——这样
+    「央行 / 央行、证监会将召集」「海洋王 / 海洋王公告」能合并，
+    而「日本央行 / 日本政府」不会。
+    """
+    a = _normalize_subject(a or "")
+    b = _normalize_subject(b or "")
+    if not a or not b:
+        return False
+    shared = 0
+    for left, right in zip(a, b):
+        if left != right:
+            break
+        shared += 1
+    if shared >= 4:
+        return True
+    return shared >= 2 and shared == min(len(a), len(b))
+
+
+# 只收有明确量纲的数字：裸「元」「股」会被「10个交易日」「27万股」这类表述误伤。
+_MAGNITUDE_RE = re.compile(
+    r"(?P<sign>[+\-＋－])?"
+    r"(?P<dir>上涨|下跌|大涨|大跌|飙升|重挫|涨|跌|升|降|增|减)?"
+    r"\s*(?P<value>\d+(?:\.\d+)?)\s*"
+    r"(?P<unit>美元/桶|美元/盎司|元/吨|元/桶|元/股|亿美元|亿港元|万美元|万亿元|亿元|万元"
+    r"|港元|美元|%|％|点)"
+)
+
+_UP_WORDS = frozenset({"涨", "上涨", "大涨", "升", "增", "飙升"})
+_DOWN_WORDS = frozenset({"跌", "下跌", "大跌", "降", "减", "重挫"})
+
+
+def news_quantities(text: str | None) -> frozenset[tuple[str, str, str]]:
+    """抽取可比较的量化事实：(方向, 数值, 单位)。
+
+    方向归并成 up/down/空，数值归一成最简小数串（1% 与 1.0% 视为同一事实）。
+    """
+    facts: set[tuple[str, str, str]] = set()
+    for match in _MAGNITUDE_RE.finditer(text or ""):
+        try:
+            value = f"{float(match.group('value')):g}"
+        except ValueError:
+            continue
+        unit = match.group("unit").replace("％", "%")
+        direction = match.group("dir") or ""
+        if direction in _UP_WORDS:
+            direction = "up"
+        elif direction in _DOWN_WORDS:
+            direction = "down"
+        elif match.group("sign") in ("+", "＋"):
+            direction = "up"
+        elif match.group("sign") in ("-", "－"):
+            direction = "down"
+        else:
+            direction = ""
+        facts.add((direction, value, unit))
+    return frozenset(facts)
+
+
+def quantities_conflict(
+    a: frozenset[tuple[str, str, str]],
+    b: frozenset[tuple[str, str, str]],
+) -> bool:
+    """同一单位上给出**完全不相交**的量化事实 → 是同一标的的两次快照，不是同一事件。
+
+    按单位分组再比交集，不能逐对比较：一段正文里本来就可能同时出现
+    「4亿至6亿元增持计划」，逐对比较会把同一条新闻的两个数字判成矛盾。
+    日经跌 3% 与跌 7%、原油涨 1% 与跌 1% 则是彻底的量纲内冲突。
+    """
+    if not a or not b:
+        return False
+    by_unit_a: dict[str, set[tuple[str, str]]] = {}
+    for direction, value, unit in a:
+        by_unit_a.setdefault(unit, set()).add((direction, value))
+    by_unit_b: dict[str, set[tuple[str, str]]] = {}
+    for direction, value, unit in b:
+        by_unit_b.setdefault(unit, set()).add((direction, value))
+    for unit, facts_a in by_unit_a.items():
+        facts_b = by_unit_b.get(unit)
+        if facts_b and not (facts_a & facts_b):
+            return True
+    return False
 
 
 def contents_duplicate(
@@ -257,6 +415,7 @@ def contents_duplicate(
 
     判定顺序（每一层都在实测样本上标定过）：
 
+    0. 同一单位的量化事实互相矛盾 → 直接放行（增量行情快照不是重复）。
     1. 两条都认出了主体且主体**不同** → 直接放行。这一步挡掉「赛力斯 / 上汽集团
        都发『10月销量同比下降X%』」这类同模板不同公司的误合并。
     2. 主体相同且事件类型相同（都是「异常波动」「回购」…）→ 同一件事，合并。
@@ -268,6 +427,10 @@ def contents_duplicate(
     overlap = len(a.grams & b.grams)
     if not overlap:
         return False
+    # 「指数/商品跌 3% → 5% → 7%」是同一标的的连续更新，文本几乎逐字相同。
+    # 若只按相似度合并，行情推进幅度会被整段吞掉——对量化是数据丢失事故。
+    if quantities_conflict(a.quantities, b.quantities):
+        return False
     if a.entities and b.entities:
         if not (a.entities & b.entities):
             return False
@@ -275,8 +438,49 @@ def contents_duplicate(
             return True
         jaccard = overlap / (len(a.grams) + len(b.grams) - overlap)
         return jaccard >= CONTENT_JACCARD_SAME_ENTITY
+    # 认不出主体时（两家公司同一模板的回购公告、不同主题的 ETF 快讯），
+    # 仅靠文本相似度必然误合并：批量「XX 公告回购 3000 万至 5000 万」的
+    # 文本几乎逐字相同。必须先确认**开头的主体是同一个**，再比相似度。
+    if a.event and b.event and a.event != b.event:
+        return False
+    if not subjects_compatible(a.subject, b.subject):
+        return False
     jaccard = overlap / (len(a.grams) + len(b.grams) - overlap)
     return jaccard >= CONTENT_JACCARD_NO_ENTITY
+
+
+# ---------------------------------------------------------------------------
+# 预判重口径：抓详情前只有列表页标题，没有正文
+#
+# 标题只有 20~40 字，2-gram 数量远少于正文（400 字），Jaccard 天然偏低。
+# 而这里判错的代价是**永久漏抓一条真新闻**（该 URL 直接被跳过，匿名无标记），
+# 远比入库层误合并严重。所以只在三重条件全部满足时才判为同一事件：
+#   1. 双方都认出主体且有交集（同一只股票 / 同一家机构）
+#   2. 事件类型相同（都是「异常波动」「回购」…）
+#   3. 标题指纹与正文指纹的 Jaccard ≥ 0.30
+# 任一方认不出主体时一律放行——宏观/政策类标题太泛，没有主体兜底必然误判。
+# ---------------------------------------------------------------------------
+PRECHECK_JACCARD_SAME_ENTITY = 0.30
+
+
+def title_duplicates_digest(
+    title_sig: "ContentSignature",
+    digest_sig: "ContentSignature",
+) -> bool:
+    """列表页标题指纹 vs 已入库正文指纹，是否高置信同一事件。"""
+    if not title_sig.grams or not digest_sig.grams:
+        return False
+    if not title_sig.entities or not digest_sig.entities:
+        return False
+    if not (title_sig.entities & digest_sig.entities):
+        return False
+    if not title_sig.event or title_sig.event != digest_sig.event:
+        return False
+    overlap = len(title_sig.grams & digest_sig.grams)
+    if not overlap:
+        return False
+    jaccard = overlap / (len(title_sig.grams) + len(digest_sig.grams) - overlap)
+    return jaccard >= PRECHECK_JACCARD_SAME_ENTITY
 
 
 def news_event_type(text: str | None) -> str | None:
@@ -294,4 +498,6 @@ def content_signature(text: str | None) -> "ContentSignature":
         grams=content_grams(text),
         entities=news_entities(text),
         event=news_event_type(text),
+        quantities=news_quantities(text),
+        subject=leading_subject(text),
     )

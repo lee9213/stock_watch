@@ -94,6 +94,7 @@ def test_refresh_retains_failed_etf_catalog_but_removes_delisted_stocks(catalog,
         monkeypatch.setattr(stock_list, fn, lambda item=item: [item])
     monkeypatch.setattr(stock_list, "_fetch_etf_from_eastmoney", lambda: [])
     monkeypatch.setattr(stock_list, "_fetch_etf_from_sina", lambda: [])
+    monkeypatch.setattr(stock_list, "_fetch_lof_from_sina", lambda: [])
     result = stock_list.refresh_stock_list()
     assert {r["symbol"] for r in result} == {"600519", "00700", "SPY", "920001", "510300"}
     assert json.loads(catalog.read_text())["ttl"] == 300
@@ -135,6 +136,33 @@ def test_sina_etf_fallback_fetches_all_pages(monkeypatch):
     result = stock_list._fetch_etf_from_sina()
     assert {row["symbol"] for row in result} == {"510300", "159915"}
     assert all(row["asset_type"] == "etf" for row in result)
+
+
+def test_sina_lof_catalog_uses_plain_codes(monkeypatch):
+    def handler(request):
+        if request.url.path.endswith("getHQNodeStockCount"):
+            return httpx.Response(200, json="101")
+        assert request.url.params["node"] == "lof_hq_fund"
+        symbol = "sh501018" if request.url.params["page"] == "1" else "sz162411"
+        return httpx.Response(200, json=[{"symbol": symbol, "code": symbol[2:], "name": "LOF"}])
+    client_class = httpx.Client
+    monkeypatch.setattr(stock_list.httpx, "Client", lambda **kwargs: client_class(transport=httpx.MockTransport(handler), **kwargs))
+    result = stock_list._fetch_lof_from_sina()
+    assert {row["symbol"] for row in result} == {"501018", "162411"}
+    # LOF 按场内基金口径归类，不参与个股名称索引
+    assert all(row["asset_type"] == "etf" for row in result)
+
+
+def test_bse_catalog_keeps_only_920_and_switched_legacy():
+    """东财北交所接口混入全部新三板：只留现行 920xxx 与「(已切换)」旧代码。"""
+    items = [
+        {"symbol": "920169", "name": "明阳科技", "market": "CN"},
+        {"symbol": "873169", "name": "明阳科技(已切换)", "market": "CN"},
+        {"symbol": "830899", "name": "粤开证券", "market": "CN"},
+        {"symbol": "430542", "name": "利雅得", "market": "CN"},
+    ]
+    kept = stock_list._keep_bse_only(items)
+    assert [row["symbol"] for row in kept] == ["920169", "873169"]
 
 
 @pytest.fixture

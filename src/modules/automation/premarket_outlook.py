@@ -96,7 +96,9 @@ class PremarketOutlookAgent(SessionResearchAgent):
             extended_hours=72,
             history_days=30,
             kline_days=120,
-            persist_snapshot=not getattr(context, "_research_collect", False),
+            # 同 daily_report：盘前分析一天一次，快照落库；_research_collect 只表示
+            # 本轮走证据编排管线，不是「跳过持久化」的意思。
+            persist_snapshot=True,
         )
         symbol_contexts = context_pack.get("symbols", {}) or {}
         quality_overview = context_pack.get("quality_overview", {}) or {}

@@ -88,7 +88,10 @@ class DailyReportAgent(SessionResearchAgent):
             extended_hours=72,
             history_days=30,
             kline_days=120,
-            persist_snapshot=not getattr(context, "_research_collect", False),
+            # 收盘复盘每天只跑一次：快照必须落库。_research_collect 是证据编排层
+            # 给所有 agent collect 打的标记（表示「本轮走新编排管线」），按它跳过
+            # 持久化会让快照永远写不进——实测两张快照表一直为空。
+            persist_snapshot=True,
         )
 
         if not all_indices and not any(p.quote for p in packs.values()):

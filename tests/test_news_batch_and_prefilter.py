@@ -465,6 +465,112 @@ def test_bad_request_still_falls_back_to_single_rows():
     factory().close()
 
 
+def test_bad_request_bisects_to_isolate_offending_row():
+    """批量 400 时二分定位：只丢弃触发审核的那条，其余四条照常出结果。"""
+    from openai import BadRequestError
+
+    factory = _factory()
+    ids = _seed(factory, 5)  # digest 依次为 测试新闻0..4，0 号触发审核
+    calls: list[str] = []
+
+    async def fake_complete(_client, prompt):
+        calls.append(prompt)
+        if "测试新闻0" in prompt:
+            raise BadRequestError(
+                "系统检测到输入或生成内容可能包含不安全或敏感内容",
+                response=_fake_response(),
+                body=None,
+            )
+        count = prompt.count("测试新闻")
+        if "## 待分析新闻" not in prompt:
+            return json.dumps(
+                {
+                    "digest": "单条摘要",
+                    "tags": [],
+                    "relation_level": 4,
+                    "bullish_level": 2,
+                    "relations_stocks": [],
+                },
+                ensure_ascii=False,
+            )
+        return _batch_payload(count)
+
+    with patch.object(news_analysis, "SessionLocal", factory), patch.object(
+        news_analysis, "_complete_analysis", side_effect=fake_complete
+    ):
+        done = asyncio.run(analyze_many(_client(), ids, batch_size=5))
+
+    assert set(done) == set(ids[1:])  # 四条正常新闻全部救回
+    # 逐条定位要 1 次批量 + 5 次单条 = 6 次；二分只重发受影响的一半
+    assert len(calls) <= 6
+    db = factory()
+    assert db.query(MarketNews).count() == 4
+    discard = db.query(MarketNewsDiscard).one()
+    assert discard.reason == "model_content_rejected"
+    db.close()
+
+
+def test_content_rejected_row_is_discarded_without_retry_quota():
+    """模型安全策略拒答 → 直接丢弃并留判重键，不扣重试额度，下一轮不再调用。"""
+    from openai import BadRequestError
+
+    factory = _factory()
+    ids = _seed(factory, 1)
+
+    async def fake_complete(_client, _prompt):
+        raise BadRequestError(
+            "系统检测到输入或生成内容可能包含不安全或敏感内容",
+            response=_fake_response(),
+            body=None,
+        )
+
+    with patch.object(news_analysis, "SessionLocal", factory), patch.object(
+        news_analysis, "_complete_analysis", side_effect=fake_complete
+    ):
+        assert asyncio.run(analyze_many(_client(), ids, batch_size=5)) == []
+
+    db = factory()
+    assert db.query(MarketNews).count() == 0
+    discard = db.query(MarketNewsDiscard).one()
+    assert discard.reason == "model_content_rejected"
+    db.close()
+
+    calls: list[str] = []
+
+    async def counting(_client, prompt):
+        calls.append(prompt)
+        return "{}"
+
+    with patch.object(news_analysis, "SessionLocal", factory), patch.object(
+        news_analysis, "_complete_analysis", side_effect=counting
+    ):
+        assert asyncio.run(analyze_many(_client(), ids, batch_size=5)) == []
+    assert calls == [], "已丢弃的新闻不应再进入下一轮调用"
+
+
+def test_plain_bad_request_still_counts_failure():
+    """非内容性 400（参数错误）不能当敏感内容丢弃：仍按重试额度处理。"""
+    from openai import BadRequestError
+
+    factory = _factory()
+    ids = _seed(factory, 1)
+
+    async def fake_complete(_client, _prompt):
+        raise BadRequestError(
+            "invalid parameter: temperature", response=_fake_response(), body=None
+        )
+
+    with patch.object(news_analysis, "SessionLocal", factory), patch.object(
+        news_analysis, "_complete_analysis", side_effect=fake_complete
+    ):
+        assert asyncio.run(analyze_many(_client(), ids, batch_size=5)) == []
+
+    db = factory()
+    assert int(db.query(MarketNews).one().analyze_fail_count) == 1
+    assert db.query(MarketNewsDiscard).count() == 0
+    db.close()
+
+
 def _fake_response():
     import httpx
 
@@ -562,7 +668,7 @@ def test_unparsable_batch_splits_instead_of_replaying_each_row():
 
 
 def test_split_failure_leaves_rows_pending_without_burning_quota():
-    """拆小后仍不可解析：整批留给下轮补扫，不计失败次数、不逐条重打。"""
+    """对半拆到底仍不可解析：逐条重打也失败，留待下轮补扫，不计失败次数。"""
     factory = _factory()
     ids = _seed(factory, 4)
     calls: list[int] = []
@@ -577,7 +683,8 @@ def test_split_failure_leaves_rows_pending_without_burning_quota():
         done = asyncio.run(analyze_many(_client(), ids, batch_size=5))
 
     assert done == []
-    assert len(calls) == 3, "1 次整批 + 2 次半批，不应再逐条打 4 次"
+    # 1 次整批 → 对半拆 2+2（2 次半批）→ 每次 len=2 ≤ 2 走逐条（4 次）= 7 次调用
+    assert len(calls) == 7
     db = factory()
     rows = db.query(MarketNews).all()
     assert [int(row.analyzed or 0) for row in rows] == [0, 0, 0, 0]

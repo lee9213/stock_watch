@@ -16,15 +16,17 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from src.modules.market import news_source_health
 from src.modules.market.news_prefilter import should_ingest_news
 from src.modules.market.news_sources import (
     NewsSourceSpec,
     load_news_sources,
 )
 from src.modules.market.news_store import (
+    INGEST_MAX_AGE_HOURS,
     TITLE_DUPLICATE_WINDOW_HOURS,
     NewsDedupSnapshot,
     build_dedup_snapshot,
@@ -35,32 +37,61 @@ from src.modules.market.news_store import (
 )
 from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import MarketNews, MarketNewsDiscard
-from src.platform.persistence.news_keys import TitleIndex, news_title_key
+from src.platform.persistence.news_keys import (
+    CONTENT_SIGNATURE_LENGTH,
+    ContentSignature,
+    TitleIndex,
+    content_signature,
+    news_title_key,
+    title_duplicates_digest,
+)
 
 logger = logging.getLogger(__name__)
 
 # 判重索引的时间跨度：比入库判重的 ±12h 再宽一档，留出时钟/时区误差。
 TITLE_INDEX_WINDOW_HOURS = TITLE_DUPLICATE_WINDOW_HOURS + 12
+# 已入库 URL 缓存的时间窗：比 INGEST_MAX_AGE_HOURS(24h) 宽一档，覆盖转载窗口。
+# 旧新闻 URL 出了这个窗口不会被再次采到，占缓存槽位反而降低命中率。
+EXISTING_URLS_WINDOW_HOURS = 48
 # 各源抓取并行度（纯网络 IO，不含写库）。默认源数是 6，按 3 会让后半批排队等。
 SOURCE_FETCH_WORKERS = 6
 # 判重索引的复用时长：同一进程内多轮采集（如手动「立即采集」与定时任务撞上）
 # 不必重复读两张 4000 行的表。过期只是多读一次库，不会漏判重（写入侧仍会判重）。
 DEDUP_INDEX_TTL_SEC = 60
+# 正文预判重取多少条已入库 digest 建指纹。按时间窗过滤后通常远小于此值。
+PRECHECK_CONTENT_ROWS = 2000
 
-# engine -> (构建时刻, 已入库链接, 标题索引)；Engine 回收后自动失效，测试各用各的库。
-_dedup_cache: weakref.WeakKeyDictionary[object, tuple[float, frozenset[str], TitleIndex]] = (
-    weakref.WeakKeyDictionary()
-)
+# 正文预判重条目：(正文指纹, 发布时间, 入库时间)
+ContentEntry = tuple[ContentSignature, datetime, datetime]
+
+# engine -> (构建时刻, 已入库链接, 标题索引, 正文指纹)；Engine 回收后自动失效，测试各用各的库。
+_dedup_cache: weakref.WeakKeyDictionary[
+    object, tuple[float, frozenset[str], TitleIndex, list[ContentEntry]]
+] = weakref.WeakKeyDictionary()
 _dedup_lock = threading.Lock()
 
 
 def _existing_urls(db: Session, limit: int = 4000) -> set[str]:
-    """已入库或已丢弃的链接，抓详情前跳过，省掉无效请求。"""
+    """已入库或已丢弃的链接，抓详情前跳过，省掉无效请求。
+
+    加时间窗（最近 EXISTING_URLS_WINDOW_HOURS=48h）过滤：
+    旧新闻 URL 出了这个窗口不会被再次采到，占缓存槽位反而降低命中率。
+    转载 / 换源采集的最大窗口一般在 24h 内，48h 足够覆盖。
+    """
     urls: set[str] = set()
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=EXISTING_URLS_WINDOW_HOURS)
     for model in (MarketNews, MarketNewsDiscard):
+        # 丢弃记录的 news_time 可能为 None（历史数据），此时用 discarded_at 兜底
+        if model is MarketNewsDiscard:
+            time_clause = or_(
+                model.news_time >= cutoff,
+                model.news_time.is_(None),
+            )
+        else:
+            time_clause = model.news_time >= cutoff
         rows = (
             db.query(model.url)
-            .filter(model.url.isnot(None), model.url != "")
+            .filter(model.url.isnot(None), model.url != "", time_clause)
             .order_by(model.id.desc())
             .limit(limit)
             .all()
@@ -77,36 +108,74 @@ def _as_aware(moment: datetime | None) -> datetime | None:
 
 def _recent_title_index(
     db: Session, window_hours: int = TITLE_INDEX_WINDOW_HOURS
-) -> TitleIndex:
-    """最近窗口内已入库/已丢弃的标题键（按小时分桶），供采集前判重。
+) -> tuple[TitleIndex, list[ContentEntry]]:
+    """最近窗口内已入库/已丢弃的标题键 + 已入库正文指纹，供采集前判重。
 
     发布时间与入库时间各入一次桶：转载文章两者的差可以到十几小时，只按发布
     时间开窗会让同一事件在换来源后逃过预判重，白抓一次详情页。
+
+    正文指纹只取 ``CONTENT_SIGNATURE_LENGTH`` 字：事件要素都在开头。
+    ``MarketNewsDiscard`` 没有 digest 列，只能按标题参与判重。
     """
     cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, int(window_hours)))
     index = TitleIndex(TITLE_DUPLICATE_WINDOW_HOURS)
-    for model, ingested_col in (
-        (MarketNews, MarketNews.created_at),
-        (MarketNewsDiscard, MarketNewsDiscard.discarded_at),
-    ):
-        query = (
-            db.query(model.title_key, model.news_time, ingested_col)
-            .filter(
-                model.title_key != "",
-                model.news_time.isnot(None),
-                or_(
-                    model.news_time >= cutoff,
-                    ingested_col >= cutoff,
-                ),
-            )
-            .limit(4000)
+    contents: list[ContentEntry] = []
+
+    query = (
+        db.query(
+            MarketNews.title_key,
+            MarketNews.news_time,
+            MarketNews.created_at,
+            # 与入库判重同一口径：优先原文，digest 会被 LLM 改写成摘要。
+            func.substr(MarketNews.raw_text, 1, CONTENT_SIGNATURE_LENGTH),
+            func.substr(MarketNews.digest, 1, CONTENT_SIGNATURE_LENGTH),
         )
-        for key, moment, ingested_at in query.all():
-            aware = _as_aware(moment)
-            ingested = _as_aware(ingested_at)
-            if key and aware is not None:
-                index.add_anchors(str(key), aware, ingested or aware)
-    return index
+        .filter(
+            MarketNews.news_time.isnot(None),
+            or_(
+                MarketNews.news_time >= cutoff,
+                MarketNews.created_at >= cutoff,
+            ),
+        )
+        .order_by(MarketNews.id.desc())
+        .limit(PRECHECK_CONTENT_ROWS)
+    )
+    for key, moment, ingested_at, raw, digest in query.all():
+        aware = _as_aware(moment)
+        if aware is None:
+            continue
+        ingested = _as_aware(ingested_at) or aware
+        # 标题过短（<8 字）时 title_key 为空，不参与标题判重；但正文指纹仍可用，
+        # 「快讯：某公司回购」这类短标题恰恰最容易被改写成不同标题。
+        if key:
+            index.add_anchors(str(key), aware, ingested)
+        signature = content_signature(str(raw or digest or ""))
+        if signature.grams:
+            contents.append((signature, aware, ingested))
+
+    discard_query = (
+        db.query(
+            MarketNewsDiscard.title_key,
+            MarketNewsDiscard.news_time,
+            MarketNewsDiscard.discarded_at,
+        )
+        .filter(
+            MarketNewsDiscard.title_key != "",
+            MarketNewsDiscard.news_time.isnot(None),
+            or_(
+                MarketNewsDiscard.news_time >= cutoff,
+                MarketNewsDiscard.discarded_at >= cutoff,
+            ),
+        )
+        .order_by(MarketNewsDiscard.id.desc())
+        .limit(PRECHECK_CONTENT_ROWS)
+    )
+    for key, moment, ingested_at in discard_query.all():
+        aware = _as_aware(moment)
+        if not key or aware is None:
+            continue
+        index.add_anchors(str(key), aware, _as_aware(ingested_at) or aware)
+    return index, contents
 
 
 def invalidate_dedup_index(db: Session | None = None) -> None:
@@ -125,33 +194,37 @@ def _dedup_cache_key(db: Session):
     return db.get_bind()
 
 
-def load_dedup_index(db: Session) -> tuple[frozenset[str], TitleIndex]:
-    """读判重索引（带 TTL 缓存）：(已入库链接, 标题索引)。"""
+def load_dedup_index(
+    db: Session,
+) -> tuple[frozenset[str], TitleIndex, list[ContentEntry]]:
+    """读判重索引（带 TTL 缓存）：(已入库链接, 标题索引, 正文指纹)。"""
     engine = _dedup_cache_key(db)
     now = time.monotonic()
     if engine is not None:
         with _dedup_lock:
             entry = _dedup_cache.get(engine)
         if entry is not None and now - entry[0] < DEDUP_INDEX_TTL_SEC:
-            return entry[1], entry[2]
+            return entry[1], entry[2], entry[3]
     urls = frozenset(_existing_urls(db))
-    titles = _recent_title_index(db)
+    titles, contents = _recent_title_index(db)
     if engine is not None:
         with _dedup_lock:
-            _dedup_cache[engine] = (now, urls, titles)
-    return urls, titles
+            _dedup_cache[engine] = (now, urls, titles, contents)
+    return urls, titles, contents
 
 
 class IngestDedupIndex:
-    """采集前的本地判重索引：已入库链接 + 最近标题键。
+    """采集前的本地判重索引：已入库链接 + 最近标题键 + 已入库正文指纹。
 
     抓正文前就能判断「这条注定会被入库去重丢掉」，避免白抓详情页
     （实测一轮三源 12 次详情请求里，有 11 次抓回来直接被丢掉）。
-    判定口径与 ``insert_news`` 完全一致：news_title_key + ±12h 窗口 + 相似度阈值。
+    标题判定口径与 ``insert_news`` 完全一致：news_title_key + ±12h 窗口 + 相似度阈值。
+    正文判定（``is_duplicate_content``）只在高置信条件下生效，见
+    ``news_keys.title_duplicates_digest`` 的说明——列表页只有标题，判错代价是永久漏抓。
     """
 
     def __init__(self, db: Session):
-        self.urls, self._titles = load_dedup_index(db)
+        self.urls, self._titles, self._contents = load_dedup_index(db)
 
     def has_url(self, url: str) -> bool:
         return bool(url) and url in self.urls
@@ -170,9 +243,35 @@ class IngestDedupIndex:
         window = timedelta(seconds=self._titles.window_seconds)
         return moment < now - window and self._titles.has_similar(key, now)
 
+    def is_duplicate_content(self, title: str, news_time: datetime | None) -> bool:
+        """标题被改写时，用正文指纹拦同一事件（抓详情前的高置信预判）。
+
+        「海洋王(002724.SZ)公告股价10个交易日涨幅偏离值累计超100%」与
+        「海洋王11月1日披露股票严重异常波动公告」首句完全不同，标题判重必然漏。
+        正文层能在入库时拦住，但此时详情页已经抓回来了。这一层把它提前到抓取前。
+        """
+        moment = _as_aware(news_time)
+        if moment is None or not self._contents:
+            return False
+        signature = content_signature(title)
+        if not signature.grams or not signature.entities:
+            return False
+        window = timedelta(seconds=self._titles.window_seconds)
+        for other, other_moment, ingested_at in self._contents:
+            # 时间窗：转载/改写常常隔十几小时才被另一来源收进来，两个时间锚都看。
+            if abs((other_moment - moment).total_seconds()) > window.total_seconds() and (
+                abs((ingested_at - moment).total_seconds()) > window.total_seconds()
+            ):
+                continue
+            if title_duplicates_digest(signature, other):
+                return True
+        return False
+
     def precheck(self, title: str, news_time: datetime | None) -> bool:
         """抓取层回调：返回 True 表示已有同一事件，可跳过详情请求。"""
-        return self.is_duplicate_title(title, news_time)
+        return self.is_duplicate_title(title, news_time) or self.is_duplicate_content(
+            title, news_time
+        )
 
 
 def _insert_batch(
@@ -180,12 +279,17 @@ def _insert_batch(
     items: list[dict],
     *,
     snapshot: NewsDedupSnapshot | None = None,
+    max_age_hours: int = INGEST_MAX_AGE_HOURS,
 ) -> tuple[list[tuple[int, datetime]], int]:
-    """批量入库；返回 (新入库的 (id, news_time) 列表, 回填条数)。"""
+    """批量入库；返回 (新入库的 (id, news_time) 列表, 回填条数)。
+
+    ``max_age_hours`` 由源规格决定：滞后源（证券之星）单独收紧，其余沿用 24h。
+    """
     accepted = [
         item
         for item in items
-        if is_within_ingest_window(item.get("news_time")) and should_ingest_news(item)
+        if is_within_ingest_window(item.get("news_time"), max_age_hours=max_age_hours)
+        and should_ingest_news(item)
     ]
     if not accepted:
         return [], 0
@@ -263,6 +367,7 @@ def ingest_news_sources(
             return {"sources": {}, "enabled": [], "created_ids": []}
 
         order = [spec.key for spec, _ in plan]
+        windows = {spec.key: spec.max_age_hours for spec, _ in plan}
         dedup = IngestDedupIndex(session)
         groups = _run_collectors(
             {
@@ -277,7 +382,10 @@ def ingest_news_sources(
                 [
                     item
                     for item in (groups.get(key) or [])
-                    if is_within_ingest_window(item.get("news_time"))
+                    if is_within_ingest_window(
+                        item.get("news_time"),
+                        max_age_hours=windows.get(key, INGEST_MAX_AGE_HOURS),
+                    )
                     and should_ingest_news(item)
                 ]
             )
@@ -289,18 +397,29 @@ def ingest_news_sources(
         counts: dict[str, int] = {}
         created: list[tuple[int, datetime]] = []
         for key in order:
-            rows, _ = _insert_batch(session, groups.get(key) or [], snapshot=snapshot)
+            rows, _ = _insert_batch(
+                session,
+                groups.get(key) or [],
+                snapshot=snapshot,
+                max_age_hours=windows.get(key, INGEST_MAX_AGE_HOURS),
+            )
             counts[key] = len(rows)
+            news_source_health.record_inserted(key, len(rows))
             created.extend(rows)
         created.sort(key=lambda pair: pair[1], reverse=True)
 
         total = len(created)
-        if total:
-            logger.info(
-                "事件驱动采集完成 %s 条：%s",
-                total,
-                " / ".join(f"{key}={counts[key]}" for key in order),
-            )
+        # 「抓 38 / 入 23」要分开打印：入库数被别的源先报到压低是常态，
+        # 只看得数是 0 时无法判断源是真死了还是全是重复稿。
+        health = news_source_health.snapshot()
+        logger.info(
+            "事件驱动采集完成 %s 条：%s",
+            total,
+            " / ".join(
+                f"{key}=入{counts[key]}/抓{health.get(key, {}).get('last_fetched', 0)}"
+                for key in order
+            ),
+        )
         return {
             "sources": counts,
             "enabled": order,

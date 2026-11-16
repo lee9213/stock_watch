@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -244,7 +245,7 @@ class SinaFlashNewsVendor(_FlashNewsVendorBase):
                         publish_time=publish_time,
                         symbols=_sina_symbols(item),
                         importance=0,
-                        url="",
+                        url=item.get("docurl", "") or "",
                     )
                 )
             except Exception:
@@ -258,6 +259,54 @@ class SinaFlashNewsVendor(_FlashNewsVendorBase):
 
 _EM_URL = "https://np-weblist.eastmoney.com/comm/web/getFastNewsList"
 _EM_HOST = "np-weblist.eastmoney.com"
+
+# 详情页实测格式（kuaixun.eastmoney.com/a/ 与 /detail/ 均 404，仅 finance 域名可用）。
+_EM_ARTICLE_URL = "https://finance.eastmoney.com/a/{code}.html"
+
+# stockList 的 "市场前缀.代码" 里只有 0(深市)/1(沪市) 是 A 股个股。
+# 其余前缀实测含义：90/1007=板块(BKxxxx)、105/106=美股、116=港股、150=基金。
+# 必须白名单过滤而非只剥前缀：999.412236 剥完是合法形态的 6 位数字，
+# 会被下游 A 股正则当成北交所代码，产生假的关联个股。
+_EM_A_SHARE_PREFIX = {"0", "1"}
+
+
+def _em_stock_codes(item: dict) -> list[str]:
+    """东财 stockList(`"['0.300476', '116.02476']"`) → A 股代码列表。
+
+    上游给的是 Python repr 风格的字符串（单引号），个别版本可能返回 JSON，
+    两种都试；解析失败一律当空，不让脏字段打断整批采集。
+    """
+    raw = item.get("stockList")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            try:
+                parsed = json.loads(text)
+            except (ValueError, TypeError):
+                return []
+    else:
+        parsed = raw
+    if not isinstance(parsed, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in parsed:
+        if not isinstance(entry, str):
+            continue
+        prefix, sep, code = entry.strip().partition(".")
+        if not sep or not code or prefix not in _EM_A_SHARE_PREFIX:
+            continue
+        if code not in seen:
+            seen.add(code)
+            out.append(code)
+    return out
+
 
 
 class EastmoneyFlashNewsVendor(_FlashNewsVendorBase):
@@ -299,16 +348,17 @@ class EastmoneyFlashNewsVendor(_FlashNewsVendorBase):
                 if not title and not content:
                     continue
                 publish_time = _parse_datetime_str(item.get("showTime"))
+                code = str(item.get("code") or "").strip()
                 result.append(
                     FlashNews(
                         source="eastmoney",
-                        external_id=str(item.get("id", "")),
+                        external_id=code or str(item.get("id", "")),
                         title=title,
                         content=content,
                         publish_time=publish_time,
-                        symbols=[],
+                        symbols=_em_stock_codes(item),
                         importance=0,
-                        url="",
+                        url=_EM_ARTICLE_URL.format(code=code) if code else "",
                     )
                 )
             except Exception:

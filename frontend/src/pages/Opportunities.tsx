@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useIntradayAutoRefresh } from '@/hooks/use-intraday-auto-refresh'
 import { AlertTriangle, RefreshCw, Share2, Sparkles } from 'lucide-react'
 import {
   recommendationsApi,
@@ -16,7 +17,7 @@ import StockInsightModal from '@panwatch/biz-ui/components/stock-insight-modal'
 import FactorWeightsPanel from '@/components/FactorWeightsPanel'
 import SignalScoreShareCard from '@/components/SignalScoreShareCard'
 
-type SourceFilter = 'all' | 'market_scan' | 'watchlist' | 'mixed'
+type SourceFilter = 'all' | 'market_scan' | 'event_driven' | 'watchlist' | 'mixed'
 type HoldingFilter = 'all' | 'held' | 'unheld'
 type RiskFilter = 'all' | 'low' | 'medium' | 'high'
 
@@ -284,9 +285,11 @@ export default function OpportunitiesPage() {
     }
   }, [])
 
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError('')
+  const load = useCallback(async (silent = false) => {
+    if (!silent) {
+      setLoading(true)
+      setError('')
+    }
     try {
       const pageSize = 200
       const req = {
@@ -370,11 +373,13 @@ export default function OpportunitiesPage() {
         setError(oppT('opportunities.errors.noSnapshot'))
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : oppT('opportunities.errors.loadFailed'))
-      setItems([])
-      setTruncated(false)
+      if (!silent) {
+        setError(e instanceof Error ? e.message : oppT('opportunities.errors.loadFailed'))
+        setItems([])
+        setTruncated(false)
+      }
     } finally {
-      setLoading(false)
+      if (!silent) setLoading(false)
     }
   }, [holding, market, minScore, risk, source, strategy, view])
 
@@ -384,6 +389,15 @@ export default function OpportunitiesPage() {
     loadCatalog()
     loadWatchlist()
   }, [load, loadCatalog, loadStats, loadWatchlist])
+
+  // 盘中每 30 秒静默拉取最新策略信号与统计（不闪烁骨架屏，及时呈现单票快车道新信号）
+  useIntradayAutoRefresh(
+    () => {
+      if (loading || refreshing) return
+      void Promise.all([load(true), loadStats()])
+    },
+    { intervalMs: 30_000 },
+  )
 
   const pollRefreshCompletion = useCallback(async () => {
     const maxPolls = 20
@@ -416,7 +430,7 @@ export default function OpportunitiesPage() {
         rebuild_candidates: true,
         max_inputs: 500,
         market_scan_limit: 80,
-        max_kline_symbols: 60,
+        max_kline_symbols: 100,
         limit_candidates: 2000,
         wait: false,
       })
@@ -471,7 +485,7 @@ export default function OpportunitiesPage() {
     for (const [key, val] of grouped.entries()) {
       const strategyNames = Array.from(new Set(val.members.map((x) => oppT(`opportunities.strategies.${x.strategy_code}`, { defaultValue: x.strategy_name || x.strategy_code })).filter(Boolean)))
       const sourceAgents = Array.from(new Set(val.members.map((x) => sourceAgentLabel(x.source_agent, oppT)).filter((x) => x && x !== '--')))
-      const hasMarketScan = val.members.some((x) => x.source_pool === 'market_scan' || x.source_pool === 'mixed')
+      const hasMarketScan = val.members.some((x) => x.source_pool === 'market_scan' || x.source_pool === 'event_driven' || x.source_pool === 'mixed')
       const topScore = Math.max(...val.members.map(scoreOf))
       out.push({
         key,
@@ -666,6 +680,7 @@ export default function OpportunitiesPage() {
             <SelectContent>
               <SelectItem value="all">{oppT('opportunities.filters.allSources')}</SelectItem>
               <SelectItem value="market_scan">{oppT('opportunities.filters.marketScan')}</SelectItem>
+              <SelectItem value="event_driven">{oppT('opportunities.filters.eventDriven')}</SelectItem>
               <SelectItem value="mixed">{oppT('opportunities.filters.mixed')}</SelectItem>
               <SelectItem value="watchlist">{oppT('opportunities.filters.watchlist')}</SelectItem>
             </SelectContent>
@@ -707,7 +722,7 @@ export default function OpportunitiesPage() {
               <SelectItem value="0">{oppT('opportunities.filters.scoreAny')}</SelectItem>
             </SelectContent>
           </Select>
-          <Button size="sm" className="h-8 text-[12px]" onClick={load} disabled={loading}>
+          <Button size="sm" className="h-8 text-[12px]" onClick={() => void load()} disabled={loading}>
             {loading ? oppT('opportunities.loading') : oppT('opportunities.apply')}
           </Button>
           <Button variant="ghost" size="sm" className="h-8 text-[12px]" onClick={resetFilters}>
@@ -757,7 +772,11 @@ export default function OpportunitiesPage() {
           if (inWatchlist) sourceFlags.push(oppT('opportunities.watchedStock'))
           if (sourceFlags.length <= 0) sourceFlags.push(oppT('opportunities.watchPoolShort'))
           const sourcePoolLabel = group.hasMarketScan
-            ? (group.members.some((x) => x.source_pool === 'mixed') ? oppT('opportunities.marketPlusWatch') : oppT('opportunities.marketPoolShort'))
+            ? (group.members.some((x) => x.source_pool === 'mixed')
+              ? oppT('opportunities.marketPlusWatch')
+              : group.members.some((x) => x.source_pool === 'event_driven')
+                ? oppT('opportunities.sourcePools.event_driven')
+                : oppT('opportunities.marketPoolShort'))
             : oppT(`opportunities.sourcePools.${item.source_pool || 'watchlist'}`, { defaultValue: oppT('opportunities.watchPoolShort') })
           return (
             <div key={stateKey} className={`card p-4 transition-colors ${toneClass(item)}`}>

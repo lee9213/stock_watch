@@ -992,6 +992,25 @@ export default function SettingsPage() {
                             ))}
                           </SelectContent>
                         </Select>
+                      ) : setting.key === 'news_analysis_model_id' ? (
+                        <Select
+                          value={currentValue || '__default__'}
+                          onValueChange={v => setEdited({ ...edited, [setting.key]: v === '__default__' ? '' : v })}
+                        >
+                          <SelectTrigger className={`${isChanged ? 'ring-2 ring-primary/20 border-primary/30' : ''}`}>
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="__default__">{configT('configuration:settingsPage.system.followDefaultModel')}</SelectItem>
+                            {services.flatMap(svc =>
+                              (svc.models || []).map(m => (
+                                <SelectItem key={m.id} value={String(m.id)}>
+                                  {m.name} ({svc.name} · {m.model})
+                                </SelectItem>
+                              ))
+                            )}
+                          </SelectContent>
+                        </Select>
                       ) : (
                       <Input
                         value={currentValue}

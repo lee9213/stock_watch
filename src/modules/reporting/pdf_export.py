@@ -14,8 +14,56 @@ import logging
 from html import escape
 
 import markdown as _markdown
+from markdown.extensions import Extension as _MarkdownExtension
 
 logger = logging.getLogger(__name__)
+
+
+class _SafePdfMarkdownExtension(_MarkdownExtension):
+    """禁用原始 HTML 与外链图片语法，防止外部文本向 PDF 渲染器注入文件读取或 SSRF。"""
+
+    def extendMarkdown(self, md) -> None:
+        if "html_block" in md.preprocessors:
+            md.preprocessors.deregister("html_block")
+        for name in ("html", "image_link", "image_reference"):
+            if name in md.inlinePatterns:
+                md.inlinePatterns.deregister(name)
+
+
+def _weasyprint_blocked_url_fetcher():
+    """返回拒绝所有协议的 WeasyPrint url_fetcher（兼容 60–62 与 63+）。"""
+    try:
+        from weasyprint.urls import URLFetcher
+
+        return URLFetcher(allowed_protocols=())
+    except ImportError:
+        def _deny(url: str, *args, **kwargs):
+            raise ValueError(f"Blocked external resource in PDF export: {url}")
+
+        return _deny
+
+
+def _xhtml2pdf_resource_kwargs() -> dict:
+    """拒绝 xhtml2pdf 访问任何本地或远程资源。"""
+    try:
+        from xhtml2pdf.files import ResourceAccessPolicy
+
+        return {
+            "resource_policy": ResourceAccessPolicy(
+                allow_remote=False,
+                allow_private_networks=False,
+                allow_local_outside_base=False,
+                allow_remote_pdf_backgrounds=False,
+                base_dir=None,
+                max_resources=0,
+                max_local_bytes=0,
+            )
+        }
+    except Exception:
+        def _deny_link(uri: str, rel: str):
+            raise ValueError(f"Blocked external resource in PDF export: {uri}")
+
+        return {"link_callback": _deny_link}
 
 
 # ---- WeasyPrint(主)----
@@ -51,7 +99,8 @@ a { color: #2563eb; text-decoration: none; }
 
 def _md_to_html(markdown_text: str) -> str:
     return _markdown.markdown(
-        markdown_text or "", extensions=["tables", "fenced_code", "sane_lists"]
+        markdown_text or "",
+        extensions=["tables", "fenced_code", "sane_lists", _SafePdfMarkdownExtension()],
     )
 
 
@@ -70,7 +119,7 @@ def _render_weasyprint(title: str, body_html: str, english: bool = False) -> byt
         + body_html
         + "</body></html>"
     )
-    return HTML(string=doc).write_pdf()
+    return HTML(string=doc, url_fetcher=_weasyprint_blocked_url_fetcher()).write_pdf()
 
 
 # ---- xhtml2pdf(回退,纯库无系统依赖)----
@@ -105,7 +154,7 @@ def _render_xhtml2pdf(title: str, body_html: str, english: bool = False) -> byte
         + "</div></body></html>"
     )
     buf = io.BytesIO()
-    pisa.CreatePDF(src=doc, dest=buf, encoding="utf-8")
+    pisa.CreatePDF(src=doc, dest=buf, encoding="utf-8", **_xhtml2pdf_resource_kwargs())
     return buf.getvalue()
 
 
@@ -122,8 +171,11 @@ def assemble_report_markdown(raw_data: dict, language: str = "zh-CN") -> str:
 
     顺序对齐详情页:决策摘要 → PM 决策书(+交易员)→ 4 分析师全文 → 看多看空辩论全文(+研究主管裁决)
     → 风控辩论全文(+风控裁决)。比 `content` 字段更全(content 省略了 4 分析师与辩论全文)。
+    raw_data 缺失有效结构化分节时返回空字符串，以便调用方回退到 record.content。
     """
-    rd = raw_data or {}
+    if not isinstance(raw_data, dict) or not raw_data:
+        return ""
+    rd = raw_data
     english = language == "en-US"
     sug = rd.get("suggestion") or {}
     reports = rd.get("analyst_reports") or {}
@@ -131,20 +183,24 @@ def assemble_report_markdown(raw_data: dict, language: str = "zh-CN") -> str:
     risk = rd.get("risk_debate") or {}
     parts: list[str] = []
 
-    label = sug.get("action_label") or "持有"
-    if english:
-        label = {
-            "买入": "Buy", "增持": "Add", "持有": "Hold", "减持": "Reduce", "卖出": "Sell",
-            "观望": "Watch", "待人工复核": "Review required",
-        }.get(label, label)
-    head = f"**{label}**"
+    raw_label = str(sug.get("action_label") or "").strip()
     conf = sug.get("confidence")
+    conf_text = ""
     if conf is not None:
         try:
-            head += f" · {'Confidence' if english else '置信度'} {float(conf):.1f}/10"
+            conf_text = f"{'Confidence' if english else '置信度'} {float(conf):.1f}/10"
         except (TypeError, ValueError):
-            pass
-    parts.append(f"## {'Final decision' if english else '最终决策'}\n\n{head}\n")
+            conf_text = ""
+
+    if raw_label or conf_text:
+        label = raw_label
+        if english and label:
+            label = {
+                "买入": "Buy", "增持": "Add", "持有": "Hold", "减持": "Reduce", "卖出": "Sell",
+                "观望": "Watch", "待人工复核": "Review required",
+            }.get(label, label)
+        head_pieces = ([f"**{label}**"] if label else []) + ([conf_text] if conf_text else [])
+        parts.append(f"## {'Final decision' if english else '最终决策'}\n\n{' · '.join(head_pieces)}\n")
 
     final_decision = (rd.get("final_decision") or "").strip()
     trader = (rd.get("trader_plan") or "").strip()

@@ -724,7 +724,8 @@ def load_news_dedup_snapshot(
             func.substr(MarketNews.raw_text, 1, CONTENT_SIGNATURE_LENGTH),
             func.substr(MarketNews.digest, 1, CONTENT_SIGNATURE_LENGTH),
         )
-        .filter(MarketNews.title_key != "", MarketNews.news_time.isnot(None), in_window)
+        # 不按 title_key 过滤：短标题快讯没有标题键，但正文指纹仍要进快照，否则换标题转载会漏判。
+        .filter(MarketNews.news_time.isnot(None), in_window)
         .all()
     )
     for key, moment, ingested_at, raw, digest in rows:
@@ -837,13 +838,17 @@ def insert_prepared_news(
         return created, skipped
     except IntegrityError:
         # 并发写入撞唯一索引（另一进程刚插入同一条）：整批回滚后逐条重试。
+        # 逐条判重落空的条目仍要交回调用方，让它们走 enrich_existing_news 回填关联股票。
         db.rollback()
         created: list[tuple[int, datetime]] = []
+        skipped = []
         for item in [row[0] for row in prepared]:
             row = insert_news(db, item)
             if row is not None and row.id is not None:
                 created.append((int(row.id), _aware(row.news_time) or datetime.now(timezone.utc)))
-        return created, []
+            else:
+                skipped.append(item)
+        return created, skipped
 
 
 def insert_news_batch(

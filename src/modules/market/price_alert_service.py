@@ -235,6 +235,7 @@ def update_alert_rule(
 
     if "condition_group" in updates and ({"direction", "target_price"} & set(updates)):
         raise ValueError("组合条件与旧式价格参数不能同时提供")
+    was_enabled = bool(rule.enabled)
     for key in ("cooldown_minutes", "max_triggers_per_day"):
         if key in updates:
             nonnegative_integer(updates[key])
@@ -321,6 +322,11 @@ def update_alert_rule(
         price_item["value"] = target_price
         condition_group["items"] = items
         rule.condition_group = validate_condition_group(condition_group)
+
+    conditions_changed = bool({"condition_group", "direction", "target_price"} & set(updates))
+    reenabled = updates.get("enabled") is True and not was_enabled
+    if conditions_changed or (rule.repeat_mode == "once" and (reenabled or "repeat_mode" in updates)):
+        rule.last_trigger_at = None
 
     rule.trigger_count_today = 0
     rule.trigger_date = ""

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useIntradayAutoRefresh } from '@/hooks/use-intraday-auto-refresh'
 import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, RefreshCw } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
@@ -159,6 +160,8 @@ export default function NewsFlowPage() {
   const requestSeq = useRef(0)
   const alive = useRef(true)
   const digestTimer = useRef<ReturnType<typeof setTimeout>>()
+  // 轮询定时器回调会长期持有旧闭包，下次刷新时刻必须从 ref 读最新值。
+  const digestSchedule = useRef({ nextAt: '', timezone: '' })
 
   const allTopic = topics[0]?.key || ''
   const topicKeys = useMemo(() => new Set(topics.map((topic) => topic.key)), [topics])
@@ -202,26 +205,33 @@ export default function NewsFlowPage() {
     }
   }, [allTopic, t, toast])
 
+  const rememberDigestSchedule = useCallback((nextAt: string, timezone: string) => {
+    digestSchedule.current = { nextAt, timezone }
+    setNextRefreshAt(nextAt)
+    setDigestTimezone(timezone)
+  }, [])
+
   const loadDigest = useCallback(async (silent = false) => {
-    if (!silent) setDigestLoading(digest === null)
+    if (!silent) setDigestLoading(true)
     try {
       const data = await newsFlowApi.digest()
       setDigest(data.digest || null)
-      setNextRefreshAt(data.next_refresh_at || '')
-      setDigestTimezone(data.timezone || '')
+      rememberDigestSchedule(data.next_refresh_at || '', data.timezone || '')
     } catch {
       // Digest is optional; keep the news list usable.
     } finally {
       setDigestLoading(false)
       setDigestRefreshing(false)
     }
-  }, [digest])
+  }, [rememberDigestSchedule])
 
   const scheduleDigestPoll = useCallback(() => {
     if (digestTimer.current) clearTimeout(digestTimer.current)
+    if (!alive.current) return
     let delay = DIGEST_MAX_POLL_MS
-    if (nextRefreshAt) {
-      const diffMs = wallClockToDelayMs(nextRefreshAt, digestTimezone)
+    const { nextAt, timezone } = digestSchedule.current
+    if (nextAt) {
+      const diffMs = wallClockToDelayMs(nextAt, timezone)
       if (diffMs !== null) {
         const untilNew = diffMs + 60 * 1000
         delay = untilNew > 0 ? Math.min(Math.max(untilNew, 60 * 1000), DIGEST_MAX_POLL_MS) : 60 * 1000
@@ -232,7 +242,7 @@ export default function NewsFlowPage() {
       await loadDigest(true)
       scheduleDigestPoll()
     }, delay)
-  }, [loadDigest, nextRefreshAt, digestTimezone])
+  }, [loadDigest])
 
   const refreshDigest = async () => {
     if (digestRefreshing) return
@@ -241,8 +251,7 @@ export default function NewsFlowPage() {
     try {
       const data = await newsFlowApi.refreshDigest()
       setDigest(data.digest || null)
-      setNextRefreshAt(data.next_refresh_at || '')
-      setDigestTimezone(data.timezone || '')
+      rememberDigestSchedule(data.next_refresh_at || '', data.timezone || '')
       toast(t('refreshOk'), 'success')
       scheduleDigestPoll()
     } catch (error) {
@@ -253,8 +262,7 @@ export default function NewsFlowPage() {
           const data = await newsFlowApi.digest()
           if (data.digest && data.digest.generated_at !== previousGeneratedAt) {
             setDigest(data.digest)
-            setNextRefreshAt(data.next_refresh_at || '')
-            setDigestTimezone(data.timezone || '')
+            rememberDigestSchedule(data.next_refresh_at || '', data.timezone || '')
             toast(t('refreshOk'), 'success')
             scheduleDigestPoll()
             return
@@ -289,8 +297,7 @@ export default function NewsFlowPage() {
   useEffect(() => {
     alive.current = true
     void loadTopics().catch(() => toast(t('loadFailed'), 'error'))
-    void loadDigest()
-    scheduleDigestPoll()
+    void loadDigest().then(scheduleDigestPoll)
     return () => {
       alive.current = false
       requestSeq.current += 1
@@ -311,6 +318,16 @@ export default function NewsFlowPage() {
     }, PENDING_POLL_MS)
     return () => clearTimeout(timer)
   }, [hasPending, items, activeTopic, page, pageSize, loading, loadNews])
+
+  // 盘中每 30 秒静默刷新当前主题快讯与速览，仅在首页（page=1）且页面可见时触发
+  useIntradayAutoRefresh(
+    () => {
+      if (!activeTopic || loading || page !== 1) return
+      void loadNews(activeTopic, 1, pageSize, true)
+      void loadDigest(true)
+    },
+    { enabled: Boolean(activeTopic) && page === 1, intervalMs: 30_000 },
+  )
 
   const selectTopic = (key: string) => {
     setActiveTopic(key)

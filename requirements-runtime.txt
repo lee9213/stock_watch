@@ -20,6 +20,7 @@ PyJWT>=2.8.0
 # 详情报告导出 PDF(后台直出,不依赖 Chromium):
 # 主引擎 WeasyPrint(HTML 保真排版,需系统库 pango/cairo + 中文字体,如 Docker 加 fonts-noto-cjk);
 # WeasyPrint 不可用时回退 xhtml2pdf(纯库保底,中文用 reportlab STSong-Light)。
+markdown>=3.5
 weasyprint>=60
 xhtml2pdf>=0.2.17
 

@@ -12,7 +12,7 @@ import time
 from collections import deque
 
 from src.platform.notifications.notifier import NotifierManager
-from src.platform.notifications.notify_policy import NotifyPolicy
+from src.platform.notifications.notify_policy import load_notify_policy
 from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import AppSettings, MarketNews, NotifyChannel
 
@@ -61,17 +61,11 @@ def _channels(db) -> list[NotifyChannel]:
     return query.filter(NotifyChannel.is_default.is_(True)).all()
 
 
-def _build_notifier(channels: list[NotifyChannel]) -> NotifierManager | None:
+def _build_notifier(channels: list[NotifyChannel], db=None) -> NotifierManager | None:
     if not channels:
         return None
     try:
-        from src.platform.runtime.config import Settings
-
-        settings = Settings()
-        policy = NotifyPolicy(
-            timezone=settings.app_timezone or "UTC",
-            quiet_hours=settings.notify_quiet_hours or "",
-        )
+        policy = load_notify_policy(db)
     except Exception:  # 配置异常不应阻断推送
         policy = None
     manager = NotifierManager(policy=policy)
@@ -129,7 +123,7 @@ async def _push_if_strong_locked(news_id: int) -> bool:
             return False
         if _setting(db, ENABLED_KEY, "true").strip().lower() != "true":
             return False
-        notifier = _build_notifier(_channels(db))
+        notifier = _build_notifier(_channels(db), db)
         if notifier is None:
             logger.debug("强信号新闻未推送：未配置通知渠道 id=%s", news_id)
             return False
@@ -144,8 +138,11 @@ async def _push_if_strong_locked(news_id: int) -> bool:
         return False
 
     try:
-        result = await notifier.notify(title, content)
-        ok = bool((result or {}).get("success", True))
+        result = await notifier.notify_with_result(title, content)
+        if (result or {}).get("skipped"):
+            logger.debug("强信号新闻未推送：skipped=%s id=%s", result.get("skipped"), news_id)
+            return False
+        ok = bool((result or {}).get("success"))
     except Exception as exc:
         logger.warning(
             "强信号新闻推送失败 id=%s: %s: %s", news_id, type(exc).__name__, str(exc)[:200]

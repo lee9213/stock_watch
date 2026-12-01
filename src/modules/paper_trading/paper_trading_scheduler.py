@@ -125,7 +125,7 @@ class PaperTradingScheduler:
             if not definition:
                 continue
             self.scheduler.add_job(
-                self._premarket_job, "cron", hour=9, minute=0,
+                self._premarket_job, "cron", hour=9, minute=20,
                 timezone=definition.timezone, args=[code.value],
                 id=f"paper_trading_premarket_{code.value}", replace_existing=True,
                 coalesce=True, max_instances=1,

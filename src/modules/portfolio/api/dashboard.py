@@ -225,20 +225,21 @@ def get_dashboard_overview(
     risk_items = risk_items[: int(risk_limit)]
 
     # Portfolio quick stats (DB-only, no实时行情请求).
+    from src.modules.portfolio.api.accounts import cached_fx_rate
+    from src.platform.persistence.models import Account  # local import to avoid circular import at module import time
+
     positions = (
         db.query(Position, Stock)
         .join(Stock, Position.stock_id == Stock.id)
+        .join(Account, Position.account_id == Account.id)
+        .filter(Account.enabled.is_(True))
         .all()
     )
     by_market: dict[str, dict] = {}
     invested_cost = 0.0
     for pos, stock in positions:
         market_code = (stock.market or "CN").strip().upper() or "CN"
-        fx = 1.0
-        if market_code == "HK":
-            fx = 0.92
-        elif market_code == "US":
-            fx = 7.25
+        fx = cached_fx_rate(market_code)
         cost = float(pos.cost_price or 0.0) * float(pos.quantity or 0) * fx
         invested_cost += cost
         bucket = by_market.setdefault(
@@ -248,7 +249,6 @@ def get_dashboard_overview(
         bucket["positions"] += 1
         bucket["invested_cost"] += cost
     watchlist_count = int((db.query(func.count(Stock.id)).scalar() or 0))
-    from src.platform.persistence.models import Account  # local import to avoid circular import at module import time
 
     total_available = float(
         db.query(func.coalesce(func.sum(Account.available_funds), 0.0))

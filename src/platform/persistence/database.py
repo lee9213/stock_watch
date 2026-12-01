@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -27,6 +28,9 @@ os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 # 让浏览器请求长时间表现为“卡死”。
 SQLITE_BUSY_TIMEOUT_MS = 5_000
 SQLITE_INIT_RETRY_DELAYS = (0.5, 1.0, 2.0)
+# 迁移前自动备份最多保留份数（只清理 panwatch.db.bak.<时间戳> 形式的自动备份，手工命名的不动）
+MIGRATION_BACKUP_KEEP = max(1, int(os.environ.get("PANWATCH_MIGRATION_BACKUP_KEEP", "5") or 5))
+_AUTO_BACKUP_SUFFIX = re.compile(r"^\d{8}_\d{6}(?:_\d{6})?$")
 
 # 保护「建立连接 + 首次访问」，见 _set_sqlite_pragma 里的说明。
 _SQLITE_CONNECT_LOCK = threading.RLock()
@@ -237,6 +241,32 @@ def _backup_db_before_migration() -> None:
         if os.path.exists(backup_path):
             os.unlink(backup_path)
         raise RuntimeError("Database migration aborted: recovery backup failed") from e
+    _prune_migration_backups()
+
+
+def _prune_migration_backups() -> None:
+    """只保留最近 MIGRATION_BACKUP_KEEP 份自动备份（连同 -wal / -shm 一起删）。"""
+    prefix = f"{os.path.basename(DB_PATH)}.bak."
+    folder = os.path.dirname(DB_PATH)
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    backups = sorted(
+        name for name in names
+        if name.startswith(prefix) and _AUTO_BACKUP_SUFFIX.match(name[len(prefix):])
+    )
+    for name in backups[:-MIGRATION_BACKUP_KEEP]:
+        for path in (name, f"{name}-wal", f"{name}-shm"):
+            full = os.path.join(folder, path)
+            try:
+                if os.path.exists(full):
+                    os.unlink(full)
+            except OSError as exc:
+                logger.warning("清理旧迁移备份失败 %s: %s", full, exc)
+                break
+        else:
+            logger.info("已清理旧迁移备份: %s", name)
 
 
 def _migrate(engine):

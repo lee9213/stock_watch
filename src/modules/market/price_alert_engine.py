@@ -231,8 +231,15 @@ class PriceAlertEngine:
         return RuleEvalResult(matched=matched, hits=results, snapshot=snapshot)
 
     def _can_trigger(
-        self, rule: PriceAlertRule, now: datetime, *, bypass_market_hours: bool = False
+        self,
+        rule: PriceAlertRule,
+        now: datetime,
+        *,
+        bypass_market_hours: bool = False,
+        ignore_runtime_gates: bool = False,
     ) -> tuple[bool, str]:
+        if ignore_runtime_gates:
+            return True, "ok"
         if not rule.enabled:
             return False, "disabled"
 
@@ -398,8 +405,12 @@ class PriceAlertEngine:
         if not dry_run:
             await asyncio.to_thread(self._persist_health, now, started=True)
         try:
-            query = db.query(PriceAlertRule).join(Stock).filter(PriceAlertRule.enabled == True)
-            if only_rule_id:
+            # 单规则 dry-run 测试允许测试已停用或处于冷却/次数门禁中的规则
+            is_single_rule_test = bool(dry_run and only_rule_id is not None)
+            query = db.query(PriceAlertRule).join(Stock)
+            if not is_single_rule_test:
+                query = query.filter(PriceAlertRule.enabled == True)
+            if only_rule_id is not None:
                 query = query.filter(PriceAlertRule.id == only_rule_id)
             rules = query.all()
             if not rules:
@@ -408,8 +419,16 @@ class PriceAlertEngine:
                 return {"total_rules": 0, "triggered": 0, "skipped": 0, "items": []}
 
             # Apply the gate before any quote/K-line request.
-            gates = {r.id: self._can_trigger(r, now, bypass_market_hours=bypass_market_hours)
-                     for r in rules if r.stock is not None}
+            gates = {
+                r.id: self._can_trigger(
+                    r,
+                    now,
+                    bypass_market_hours=bypass_market_hours,
+                    ignore_runtime_gates=is_single_rule_test,
+                )
+                for r in rules
+                if r.stock is not None
+            }
             stocks = [r.stock for r in rules if r.stock is not None and gates[r.id][0]]
             try:
                 quote_map = await self._fetch_quotes_map(stocks)
@@ -448,21 +467,19 @@ class PriceAlertEngine:
                     items.append({"rule_id": rule.id, "status": "stale_quote"})
                     continue
 
-                can, reason = self._can_trigger(
-                    rule, now, bypass_market_hours=bypass_market_hours
-                )
-                if not can:
-                    skipped += 1
-                    items.append({"rule_id": rule.id, "status": "gated", "reason": reason})
-                    continue
-
                 try:
                     ev = await self.eval_rule(rule, quote)
                 except Exception:
                     skipped += 1
                     items.append({"rule_id": rule.id, "status": "check_failed"})
                     continue
-                if ev.snapshot.get("error") or any(h.get("error") or h.get("actual") is None for h in ev.snapshot.get("conditions", [])):
+                conditions = ev.snapshot.get("conditions", [])
+                has_cond_error = bool(ev.snapshot.get("error")) or any(
+                    h.get("error") for h in conditions
+                )
+                has_missing_data = any(h.get("actual") is None for h in conditions)
+                # OR 规则只要已有有效分支命中即可触发；仅当未命中且存在缺失数据时才判 incomplete_data
+                if has_cond_error or (has_missing_data and not ev.matched):
                     skipped += 1
                     items.append({"rule_id": rule.id, "status": "incomplete_data"})
                     continue

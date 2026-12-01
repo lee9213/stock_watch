@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -12,6 +14,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.modules.market.news_analysis import (
     BATCH_ANALYZE_SIZE,
+    BATCH_ANALYZE_SIZE_TRADING,
     CATCHUP_ANALYZE_LIMIT,
     CATCHUP_MIN_AGE_MINUTES,
     INGEST_ANALYZE_CONCURRENCY,
@@ -20,7 +23,7 @@ from src.modules.market.news_analysis import (
 )
 from src.modules.market.news_digest_job import job_news_digest_hourly
 from src.modules.market.news_ingest import ingest_news_sources
-from src.modules.market.news_signal_alert import push_if_strong
+from src.modules.market.news_signal_alert import is_strong_signal, push_if_strong
 from src.modules.market.news_sources import source_summary
 from src.modules.market.news_store import (
     REFRESH_HOUR_END,
@@ -48,6 +51,36 @@ ANALYZE_CLIENT_REFRESH_SEC = 60
 ANALYZE_ERROR_LOG_INTERVAL_SEC = 300
 # 补扫最多占用队列的一半，给「采集后新新闻」留出入口；否则积压一多就把新条目全挤掉。
 CATCHUP_QUEUE_SHARE = 0.5
+# 盘中强信号触发机会池全量异步刷新的最小冷却时间（秒，兜底宏观/多股信号）
+EVENT_OPPORTUNITY_REFRESH_COOLDOWN_SEC = 180.0
+# 盘中直接正向个股催化走「单票快车道」增量刷新的最小冷却时间（秒）
+EVENT_FAST_PATH_COOLDOWN_SEC = 10.0
+# 盘中快车道产出可执行信号后立即唤醒模拟盘建仓扫描的最小冷却时间（秒）
+EVENT_PAPER_ENTRY_SCAN_COOLDOWN_SEC = 10.0
+# 盘中持仓突发重大利空立即唤醒模拟盘风控扫描的最小冷却时间（秒）
+EVENT_PAPER_EXIT_SCAN_COOLDOWN_SEC = 30.0
+
+
+def _parse_fast_ingest_sources() -> tuple[str, ...]:
+    raw = os.getenv("NEWS_FAST_INGEST_SOURCES", "cls,eastmoney")
+    items = [x.strip().lower() for x in (raw or "").split(",") if x.strip()]
+    return tuple(dict.fromkeys(items))
+
+
+def _parse_fast_ingest_interval() -> int:
+    raw = (os.getenv("NEWS_FAST_INGEST_INTERVAL_SEC", "30") or "").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 30
+    if val <= 0:
+        return 0
+    return max(15, val)
+
+
+# 盘中分级高频快讯主源与周期（免抓详情页、首发最快的财联社+东财，每 30s 轮询）
+FAST_INGEST_SOURCES: tuple[str, ...] = _parse_fast_ingest_sources()
+FAST_INGEST_INTERVAL_SEC: int = _parse_fast_ingest_interval()
 # 攒批等待（秒）：按 A 股阶段取值，而不是固定值。
 # 实测同一轮采集是「同步 put 一批 id」，worker 拿到第一条后 get_nowait 一次
 # 就能取空——对这种到达模式等多久都没用（1.5s 与 0s 的调用次数完全一致，
@@ -138,12 +171,116 @@ def batch_linger_sec(phase: str | None = None, now: datetime | None = None) -> f
     return 0.0
 
 
+def _resolve_news_analysis_model_id(db) -> int | None:
+    """解析事件驱动新闻分析专用的极速模型 ID（未配置时返回 None 回退默认模型）。
+
+    优先级：数据库 ``AppSettings('news_analysis_model_id')`` 非空值（设置页即时生效）
+    > 环境变量 ``NEWS_ANALYSIS_MODEL_ID`` > None（跟随全局默认模型）。
+    """
+    raw = ""
+    try:
+        from src.platform.persistence.models import AppSettings
+
+        row = (
+            db.query(AppSettings)
+            .filter(AppSettings.key == "news_analysis_model_id")
+            .first()
+        )
+        raw = str(getattr(row, "value", "") or "").strip()
+    except Exception:
+        raw = ""
+    if not raw:
+        raw = (os.getenv("NEWS_ANALYSIS_MODEL_ID") or "").strip()
+    if not raw:
+        return None
+    try:
+        mid = int(raw)
+        return mid if mid > 0 else None
+    except ValueError:
+        return None
+
+
 def _load_analysis_client():
     db = SessionLocal()
     try:
         from src.platform.ai.ai_failover import get_configured_failover_client
 
+        model_id = _resolve_news_analysis_model_id(db)
+        if model_id is not None:
+            return get_configured_failover_client(db, model_id=model_id)
         return get_configured_failover_client(db)
+    finally:
+        db.close()
+
+
+_analysis_client_reload_nonce = 0
+
+
+def invalidate_analysis_client_cache() -> None:
+    """设置页修改事件驱动新闻分析模型后调用：让分析 worker 下批立即热切换新模型。"""
+    global _analysis_client_reload_nonce
+    _analysis_client_reload_nonce += 1
+
+
+def should_run_fast_ingest(phase: str, now: datetime | None = None) -> bool:
+    """盘中（含 09:15-09:29 盘前预热窗口）允许执行高频主源快讯轮询。"""
+    if phase == "trading":
+        return True
+    if phase == "pre_market":
+        moment = now or datetime.now(SHANGHAI)
+        return (moment.hour == 9 and moment.minute >= 15)
+    return False
+
+
+def effective_batch_size(phase: str | None = None, now: datetime | None = None) -> int:
+    """按市场阶段返回分析单批条数：盘中用更小批次缩短单次生成时延，非盘中大批量省 token。"""
+    current = phase or market_phase(now)
+    base = max(1, int(BATCH_ANALYZE_SIZE))
+    if should_run_fast_ingest(current, now):
+        return max(1, min(base, int(BATCH_ANALYZE_SIZE_TRADING)))
+    return base
+
+
+def _summarize_latency(samples: deque[float]) -> dict:
+    """汇总轻量时延滑窗统计（样本数、均值、P95、最近一次，单位秒）。"""
+    if not samples:
+        return {"sample_count": 0, "avg_sec": None, "p95_sec": None, "last_sec": None}
+    arr = sorted(samples)
+    p95_idx = min(len(arr) - 1, max(0, int(round((len(arr) - 1) * 0.95))))
+    return {
+        "sample_count": len(arr),
+        "avg_sec": round(sum(arr) / len(arr), 2),
+        "p95_sec": round(arr[p95_idx], 2),
+        "last_sec": round(samples[-1], 2),
+    }
+
+
+def _prioritize_stock_news_ids(news_ids: list[int]) -> list[int]:
+    """将本轮已明确标注个股代码的快讯排到队列前部，同层保持原有时间倒序。"""
+    if len(news_ids) <= 1:
+        return list(news_ids)
+    from src.platform.persistence.models import MarketNews
+
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(MarketNews.id, MarketNews.relations_stocks)
+            .filter(MarketNews.id.in_(news_ids))
+            .all()
+        )
+        stock_ids = {
+            int(nid)
+            for nid, rel in rows
+            if isinstance(rel, list)
+            and any(isinstance(x, dict) and str(x.get("code") or "").strip() for x in rel)
+        }
+        if not stock_ids:
+            return list(news_ids)
+        with_stock = [nid for nid in news_ids if int(nid) in stock_ids]
+        others = [nid for nid in news_ids if int(nid) not in stock_ids]
+        return with_stock + others
+    except Exception:
+        return list(news_ids)
     finally:
         db.close()
 
@@ -170,6 +307,15 @@ class NewsFlowScheduler:
         self._collect_lock = asyncio.Lock()
         # 强信号推送的后台任务（不阻塞分析 worker 消费）。
         self._push_tasks: set[asyncio.Task] = set()
+        # Trailing Debounce 待办合并队列：冷却期内新到的标的/利空事件不丢弃，到期自动补跑。
+        self._pending_fast_symbols: set[str] = set()
+        self._fast_flush_task: asyncio.Task | None = None
+        self._pending_exit_scan: bool = False
+        self._exit_flush_task: asyncio.Task | None = None
+        # 全链路时延轻量滑窗指标（最近 50 笔，供 stats() 观察真实瓶颈）
+        self._metric_ingest_lag_sec: deque[float] = deque(maxlen=50)
+        self._metric_analyze_sec: deque[float] = deque(maxlen=50)
+        self._metric_fast_path_sec: deque[float] = deque(maxlen=50)
 
     def _enqueue_news_ids(
         self,
@@ -320,11 +466,18 @@ class NewsFlowScheduler:
         同一轮采集是同步 put 的，``get_nowait`` 一次就能取空，不需要等待。
         """
         batch: list[int] = []
-        size = max(1, int(BATCH_ANALYZE_SIZE))
-        linger = max(0.0, float(self._current_linger()))
         try:
             async with self._collect_lock:
                 batch.append(int(await self._analyze_queue.get()))
+                # 在拿到首条元素之后再按当前时段计算 linger 与批大小，避免从非交易时段挂起跨入
+                # 开盘后仍误用旧时段的攒批等待或大批量。
+                phase = market_phase()
+                size = effective_batch_size(phase)
+                linger = (
+                    0.0
+                    if time.monotonic() < self._force_immediate_until
+                    else max(0.0, float(batch_linger_sec(phase)))
+                )
                 self._fill_nowait(batch, size)
                 if linger > 0 and len(batch) < size:
                     await self._wait_more(batch, size, linger)
@@ -339,6 +492,7 @@ class NewsFlowScheduler:
         """消费队列中的新闻 id，攒成小批一次分析。"""
         client = None
         loaded_at = 0.0
+        loaded_nonce = -1
         # 同一类异常的最近打印时间，做日志节流（见 ANALYZE_ERROR_LOG_INTERVAL_SEC）。
         last_logged: dict[str, float] = {}
 
@@ -362,11 +516,15 @@ class NewsFlowScheduler:
             batch = await self._next_batch()
             try:
                 now = time.monotonic()
-                stale = now - loaded_at >= ANALYZE_CLIENT_REFRESH_SEC
+                stale = (
+                    now - loaded_at >= ANALYZE_CLIENT_REFRESH_SEC
+                    or loaded_nonce != _analysis_client_reload_nonce
+                )
                 if client is None or not getattr(client, "model", None) or stale:
                     try:
                         client = _load_analysis_client()
                         loaded_at = time.monotonic()
+                        loaded_nonce = _analysis_client_reload_nonce
                     except Exception as exc:
                         # 未配置模型是常态：保持逐条重试（配好模型立刻生效），
                         # 但不再每条都打整段堆栈。
@@ -380,13 +538,17 @@ class NewsFlowScheduler:
                                 type(exc).__name__,
                                 str(exc)[:200],
                             )
+                t0 = time.monotonic()
                 done_ids = await analyze_many(client, batch)
                 if done_ids:
+                    elapsed = max(0.0, time.monotonic() - t0)
+                    self._metric_analyze_sec.append(elapsed)
                     logger.debug(
-                        "分析完成 worker-%s ids=%s（批量 %s 条）",
+                        "分析完成 worker-%s ids=%s（批量 %s 条，耗时 %.2fs）",
                         worker_index,
                         done_ids,
                         len(batch),
+                        elapsed,
                     )
                     self._schedule_strong_signals(done_ids)
             except Exception:
@@ -425,6 +587,240 @@ class NewsFlowScheduler:
                 logger.exception("强信号推送异常 id=%s", nid)
 
         await asyncio.gather(*[_push_one(nid) for nid in news_ids])
+        await self._maybe_trigger_opportunity_refresh(news_ids)
+
+    def _inspect_batch_signals(self, news_ids: list[int]) -> tuple[bool, bool, list[str]]:
+        """检查本批已分析新闻：(是否有强信号, 是否命中模拟盘持仓直接重大利空, 直接正向催化 A 股列表)。"""
+        if not news_ids:
+            return False, False, []
+        from src.modules.paper_trading.paper_trading_engine import (
+            NEWS_BEARISH_EXIT_BULLISH,
+            NEWS_BEARISH_EXIT_ENABLED,
+            NEWS_BEARISH_EXIT_MAX_FANOUT,
+            NEWS_BEARISH_EXIT_RELATION,
+        )
+        from src.modules.strategy.entry_candidates import (
+            EVENT_DRIVEN_MAX_FANOUT,
+            EVENT_DRIVEN_MIN_BULLISH,
+            EVENT_DRIVEN_MIN_RELATION,
+            _is_st_name,
+            is_cn_list_symbol,
+        )
+        from src.platform.persistence.models import MarketNews, PaperTradingPosition
+
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(
+                    MarketNews.relation_level,
+                    MarketNews.bullish_level,
+                    MarketNews.relations_stocks,
+                )
+                .filter(MarketNews.id.in_(news_ids), MarketNews.analyzed == 1)
+                .all()
+            )
+            has_strong = any(is_strong_signal(rel, bull) for rel, bull, _ in rows)
+            bearish_codes: set[str] = set()
+            bullish_codes: set[str] = set()
+            for rel, bull, rel_stocks in rows:
+                rel_i = int(rel or 0)
+                bull_i = int(bull or 0)
+                rel_items = [x for x in (rel_stocks or []) if isinstance(x, dict)]
+                uniq_pairs: dict[str, str] = {}
+                for item in rel_items:
+                    code = str(item.get("code") or "").strip().upper()
+                    if code and code not in uniq_pairs:
+                        uniq_pairs[code] = str(item.get("name") or "").strip()
+                if not uniq_pairs:
+                    continue
+                if (
+                    NEWS_BEARISH_EXIT_ENABLED
+                    and rel_i >= int(NEWS_BEARISH_EXIT_RELATION)
+                    and bull_i <= int(NEWS_BEARISH_EXIT_BULLISH)
+                    and len(uniq_pairs) <= int(NEWS_BEARISH_EXIT_MAX_FANOUT)
+                ):
+                    bearish_codes.update(uniq_pairs.keys())
+                if (
+                    rel_i >= int(EVENT_DRIVEN_MIN_RELATION)
+                    and bull_i >= int(EVENT_DRIVEN_MIN_BULLISH)
+                    and len(uniq_pairs) <= int(EVENT_DRIVEN_MAX_FANOUT)
+                ):
+                    for code, sname in uniq_pairs.items():
+                        if is_cn_list_symbol(code) and not _is_st_name(sname):
+                            bullish_codes.add(code)
+
+            hits_open_position = False
+            if bearish_codes:
+                open_syms = {
+                    str(sym or "").strip().upper()
+                    for (sym,) in db.query(PaperTradingPosition.stock_symbol)
+                    .filter(
+                        PaperTradingPosition.status == "open",
+                        PaperTradingPosition.stock_market == "CN",
+                    )
+                    .all()
+                }
+                hits_open_position = bool(bearish_codes & open_syms)
+            return has_strong, hits_open_position, sorted(bullish_codes)
+        except Exception:
+            return False, False, []
+        finally:
+            db.close()
+
+    async def _run_fast_path_for_symbols(self, symbols: list[str]) -> None:
+        """执行单票快车道增量刷新；若产出可执行信号，按短防抖立即唤醒模拟盘建仓扫描。"""
+        uniq = sorted({str(s or "").strip().upper() for s in (symbols or []) if str(s or "").strip()})
+        if not uniq:
+            return
+        try:
+            from src.modules.strategy.strategy_engine import (
+                refresh_strategy_signals_for_symbols,
+            )
+
+            t0 = time.monotonic()
+            fast_res = await asyncio.to_thread(
+                refresh_strategy_signals_for_symbols, uniq
+            )
+            elapsed = max(0.0, time.monotonic() - t0)
+            self._metric_fast_path_sec.append(elapsed)
+            actionable = list((fast_res or {}).get("actionable_symbols") or [])
+            if actionable:
+                now_scan = time.monotonic()
+                last_scan = getattr(self, "_last_paper_entry_scan_at", 0.0)
+                if not last_scan or (now_scan - last_scan) >= EVENT_PAPER_ENTRY_SCAN_COOLDOWN_SEC:
+                    self._last_paper_entry_scan_at = now_scan
+                    from src.modules.paper_trading.paper_trading_engine import ENGINE
+
+                    logger.info(
+                        "[事件驱动] 快车道产出可执行信号 %s（耗时 %.2fs），立即唤醒模拟盘建仓扫描",
+                        actionable,
+                        elapsed,
+                    )
+                    await ENGINE.scan_once()
+        except Exception:
+            logger.warning("事件驱动单票快车道刷新失败", exc_info=True)
+
+    def _schedule_fast_path_flush(self, delay_sec: float) -> None:
+        """冷却期结束后把期间积攒的待刷新标的合并补跑一次快车道，确保零漏票。"""
+        if self._fast_flush_task is not None and not self._fast_flush_task.done():
+            return
+
+        async def _flush() -> None:
+            try:
+                await asyncio.sleep(max(0.05, float(delay_sec)))
+                if market_phase() != "trading":
+                    self._pending_fast_symbols.clear()
+                    return
+                symbols = sorted(self._pending_fast_symbols)
+                self._pending_fast_symbols.clear()
+                if not symbols:
+                    return
+                self._last_fast_path_at = time.monotonic()
+                await self._run_fast_path_for_symbols(symbols)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("快车道延迟补刷异常", exc_info=True)
+
+        self._fast_flush_task = asyncio.create_task(
+            _flush(), name="news_flow_fast_path_flush"
+        )
+
+    def _schedule_exit_scan_flush(self, delay_sec: float) -> None:
+        """利空风控冷却期结束后若期间仍有持仓命中利空，自动补扫一次模拟盘。"""
+        if self._exit_flush_task is not None and not self._exit_flush_task.done():
+            return
+
+        async def _flush() -> None:
+            try:
+                await asyncio.sleep(max(0.05, float(delay_sec)))
+                pending = self._pending_exit_scan
+                self._pending_exit_scan = False
+                if not pending or market_phase() != "trading":
+                    return
+                self._last_paper_exit_scan_at = time.monotonic()
+                from src.modules.paper_trading.paper_trading_engine import ENGINE
+
+                logger.info("[事件驱动] 冷却期后补扫持仓重大利空风控")
+                await ENGINE.scan_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("事件驱动延迟补扫模拟盘风控失败", exc_info=True)
+
+        self._exit_flush_task = asyncio.create_task(
+            _flush(), name="news_flow_exit_scan_flush"
+        )
+
+    async def _maybe_trigger_opportunity_refresh(self, news_ids: list[int]) -> None:
+        """盘中分析产出信号时联动下游（事件 → 机会 → 模拟盘秒级闭环，Trailing Debounce 零漏票）：
+        1. 若命中当前模拟盘持仓的个股直接重大利空：未在冷却期立即唤醒模拟盘风控扫描；
+           在 30s 冷却期内则标记待补扫，到期自动补扫，不漏第二只持仓；
+        2. 若命中直接正向个股催化：未在冷却期立即走「单票快车道」（1-2s）；
+           在 10s 冷却期内则并入 `_pending_fast_symbols`，到期合并补跑，零漏票；
+           快车道产出可执行信号后立即唤醒模拟盘建仓；
+        3. 若仅出现宏观/行业级强信号（无明确单票），按 180s 防抖触发全量机会池刷新兜底。
+        """
+        if market_phase() != "trading":
+            return
+
+        def _remaining(attr: str, cooldown: float, now_ts: float) -> float:
+            last = getattr(self, attr, 0.0)
+            if not last:
+                return 0.0
+            return max(0.0, cooldown - (now_ts - last))
+
+        has_strong, hits_open_position, bullish_symbols = await asyncio.to_thread(
+            self._inspect_batch_signals, news_ids
+        )
+        # 在 await 返回后再次校验并立即落时间戳，消除双 worker 并发完成时的防抖竞态
+        now_post = time.monotonic()
+
+        exit_rem = _remaining("_last_paper_exit_scan_at", EVENT_PAPER_EXIT_SCAN_COOLDOWN_SEC, now_post)
+        should_exit_scan = hits_open_position and exit_rem <= 0.0
+        if should_exit_scan:
+            self._last_paper_exit_scan_at = now_post
+            self._pending_exit_scan = False
+        elif hits_open_position:
+            self._pending_exit_scan = True
+            self._schedule_exit_scan_flush(exit_rem)
+
+        fast_rem = _remaining("_last_fast_path_at", EVENT_FAST_PATH_COOLDOWN_SEC, now_post)
+        should_fast_path = bool(bullish_symbols) and fast_rem <= 0.0
+        fast_run_symbols: list[str] = []
+        if should_fast_path:
+            self._last_fast_path_at = now_post
+            # 顺带合并可能已积攒的待刷新标的
+            fast_run_symbols = sorted(set(bullish_symbols) | self._pending_fast_symbols)
+            self._pending_fast_symbols.clear()
+        elif bullish_symbols:
+            self._pending_fast_symbols.update(bullish_symbols)
+            self._schedule_fast_path_flush(fast_rem)
+
+        opp_rem = _remaining("_last_opp_refresh_at", EVENT_OPPORTUNITY_REFRESH_COOLDOWN_SEC, now_post)
+        should_opp_refresh = has_strong and not bullish_symbols and opp_rem <= 0.0
+        if should_opp_refresh:
+            self._last_opp_refresh_at = now_post
+
+        if should_exit_scan:
+            try:
+                from src.modules.paper_trading.paper_trading_engine import ENGINE
+
+                logger.info("[事件驱动] 持仓命中直接重大利空，立即触发模拟盘风控扫描")
+                await ENGINE.scan_once()
+            except Exception:
+                logger.debug("事件驱动触发模拟盘风控扫描失败", exc_info=True)
+
+        if should_fast_path:
+            await self._run_fast_path_for_symbols(fast_run_symbols)
+
+        if should_opp_refresh:
+            try:
+                from src.modules.research.context_scheduler import trigger_opportunity_refresh_soon
+
+                await trigger_opportunity_refresh_soon(reason="news_strong_signal")
+            except Exception:
+                logger.debug("事件驱动触发机会刷新失败", exc_info=True)
 
     def _schedule_strong_signals(self, news_ids: list[int]) -> None:
         """把推送丢到后台：推送渠道（webhook/邮件）慢的时候不能卡住队列消费。"""
@@ -437,17 +833,52 @@ class NewsFlowScheduler:
         self._push_tasks.add(task)
         task.add_done_callback(self._push_tasks.discard)
 
+    def _record_ingest_lag(self, created_ids: list[int]) -> None:
+        """采样记录本轮新入库快讯的发现延迟（created_at - news_time，仅统计 <= 1h 的实时流）。"""
+        if not created_ids:
+            return
+        from src.platform.persistence.models import MarketNews
+
+        db = SessionLocal()
+        try:
+            rows = (
+                db.query(MarketNews.news_time, MarketNews.created_at)
+                .filter(MarketNews.id.in_(created_ids[:20]))
+                .all()
+            )
+            for nt, ct in rows:
+                if nt is None or ct is None:
+                    continue
+                if nt.tzinfo is None:
+                    nt = nt.replace(tzinfo=timezone.utc)
+                if ct.tzinfo is None:
+                    ct = ct.replace(tzinfo=timezone.utc)
+                lag = (ct - nt).total_seconds()
+                if 0.0 <= lag <= 3600.0:
+                    self._metric_ingest_lag_sec.append(lag)
+        except Exception:
+            pass
+        finally:
+            db.close()
+
     def _enqueue_created_ids(self, created_ids: list[int]) -> int:
         """采集后：直接把本轮新入库 id 入队（不查库扫全量 pending）。
 
-        开启 allow_preempt：队列满时抢占最老存量给新采集的新闻让位——
-        事件驱动的核心是时效性，新鲜事件必须优先处理。
+        盘中优先将已标注明确个股代码的快讯插到队列前部，避免被宏观/泛财经条目堵住；
+        开启 allow_preempt：队列满时抢占最老存量给新采集的新闻让位。
         """
+        if created_ids:
+            self._record_ingest_lag(created_ids)
+        ordered_ids = (
+            _prioritize_stock_news_ids(created_ids)
+            if len(created_ids) > 1 and should_run_fast_ingest(market_phase())
+            else list(created_ids)
+        )
         with track_job_run(
             "news_flow", "news_flow_analyze_after_ingest", persist_idle=False
         ) as summary:
             enqueued, skipped_full, preempted_old = self._enqueue_news_ids(
-                created_ids, log_label="采集后分析", allow_preempt=True
+                ordered_ids, log_label="采集后分析", allow_preempt=True
             )
             summary["candidates"] = len(created_ids)
             summary["enqueued"] = enqueued
@@ -491,6 +922,19 @@ class NewsFlowScheduler:
                 return
         await self._run_ingest()
 
+    async def _fast_ingest_job(self) -> None:
+        """盘中高频快讯轮询：仅抓取首发最快、免详情页的主源（默认 cls/eastmoney）。"""
+        if FAST_INGEST_INTERVAL_SEC <= 0 or not FAST_INGEST_SOURCES:
+            return
+        if not should_run_fast_ingest(market_phase()):
+            return
+        await self._run_ingest(
+            trigger_source="schedule",
+            only_sources=FAST_INGEST_SOURCES,
+            job_id="news_flow_ingest_fast",
+            update_throttle_clock=False,
+        )
+
     async def ingest_now(self) -> dict:
         """页面手动采集：与定时采集共用互斥，并带冷却。"""
         wait = int(self._manual_ingest_until - time.monotonic())
@@ -512,7 +956,14 @@ class NewsFlowScheduler:
             return {"status": "failed"}
         return {"status": "ok", **result}
 
-    async def _run_ingest(self, *, trigger_source: str = "schedule") -> dict | None:
+    async def _run_ingest(
+        self,
+        *,
+        trigger_source: str = "schedule",
+        only_sources: tuple[str, ...] | list[str] | set[str] | None = None,
+        job_id: str = "news_flow_ingest",
+        update_throttle_clock: bool = True,
+    ) -> dict | None:
         """采集一轮并把新 id 入分析队列；已有采集在跑时返回 None。"""
         if self._ingesting:
             return None
@@ -523,13 +974,21 @@ class NewsFlowScheduler:
         try:
             with track_job_run(
                 "news_flow",
-                "news_flow_ingest",
+                job_id,
                 trigger_source=trigger_source,
                 persist_idle=False,
             ) as summary:
                 # 采集是同步网络 IO，放线程里跑，避免卡住事件循环。
-                # 采哪些源、什么顺序、每源抓多少条，全部由数据源配置决定。
-                result = await asyncio.to_thread(ingest_news_sources) or {}
+                # 全量轮次不传关键字参数，保持与既有 mock/调用方兼容。
+                if only_sources:
+                    result = (
+                        await asyncio.to_thread(
+                            ingest_news_sources, only_sources=only_sources
+                        )
+                        or {}
+                    )
+                else:
+                    result = await asyncio.to_thread(ingest_news_sources) or {}
                 created_ids = [
                     int(x) for x in (result.get("created_ids") or []) if x is not None
                 ]
@@ -544,17 +1003,19 @@ class NewsFlowScheduler:
                     summary["_idle"] = True
                 else:
                     logger.info(
-                        "事件驱动采集：入库 %s（%s）",
+                        "事件驱动采集(%s)：入库 %s（%s）",
+                        job_id,
                         total,
                         " ".join(f"{key}={value}" for key, value in counts.items()),
                     )
         except Exception:
             failed = True
-            logger.exception("事件驱动采集失败")
+            logger.exception("事件驱动采集失败 job_id=%s", job_id)
         finally:
             self._ingesting = False
-        if not failed:
-            # 只有成功的轮次才推进节流时钟：失败时下一 tick 应立刻重试。
+        if not failed and update_throttle_clock:
+            # 只有成功的全量轮次才推进节流时钟：失败时下一 tick 应立刻重试，
+            # 高频主源轮次不应干扰全量采集节流。
             self._last_ingest_at = time.monotonic()
         # 不 await：本轮新 id 直接入队；队列满则多余跳过，由 catchup 补。
         enqueued = self._enqueue_created_ids(created_ids) if created_ids else 0
@@ -617,19 +1078,27 @@ class NewsFlowScheduler:
             "queue_in_flight": len(self._queued_ids),
             "workers": len([t for t in self._analyze_worker_tasks if not t.done()]),
             "worker_concurrency": ANALYZE_WORKER_CONCURRENCY,
-            "batch_size": BATCH_ANALYZE_SIZE,
+            "batch_size": effective_batch_size(phase),
+            "batch_size_trading": BATCH_ANALYZE_SIZE_TRADING,
             "batch_linger_sec": batch_linger_sec(phase),
             "pending_analysis": pending,
             "ingesting": self._ingesting,
             "digesting": self._digesting,
             "market_phase": phase,
             "ingest_min_interval_sec": ingest_min_interval_sec(phase),
+            "fast_ingest_sources": list(FAST_INGEST_SOURCES),
+            "fast_ingest_interval_sec": FAST_INGEST_INTERVAL_SEC,
+            "latency_metrics": {
+                "ingest_lag": _summarize_latency(self._metric_ingest_lag_sec),
+                "analyze_batch": _summarize_latency(self._metric_analyze_sec),
+                "fast_path": _summarize_latency(self._metric_fast_path_sec),
+            },
             "news_sources": sources,
         }
 
     def start(self) -> None:
         self._ensure_workers()
-        # 盘中：09:00-14:57 每 3 分钟；盘后：15:00-次日 08:00 每 15 分钟。
+        # 盘中全源：09:00-14:57 每 3 分钟；盘后：15:00-次日 08:00 每 15 分钟。
         self.scheduler.add_job(
             self._ingest_job,
             "cron",
@@ -640,6 +1109,16 @@ class NewsFlowScheduler:
             coalesce=True,
             max_instances=1,
         )
+        if FAST_INGEST_INTERVAL_SEC > 0 and FAST_INGEST_SOURCES:
+            self.scheduler.add_job(
+                self._fast_ingest_job,
+                "interval",
+                seconds=FAST_INGEST_INTERVAL_SEC,
+                id="news_flow_ingest_fast",
+                replace_existing=True,
+                coalesce=True,
+                max_instances=1,
+            )
         self.scheduler.add_job(
             self._ingest_job,
             "cron",
@@ -699,6 +1178,13 @@ class NewsFlowScheduler:
             if task is not None and not task.done():
                 task.cancel()
         self._push_tasks.clear()
+        for task in (self._fast_flush_task, self._exit_flush_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._fast_flush_task = None
+        self._exit_flush_task = None
+        self._pending_fast_symbols.clear()
+        self._pending_exit_scan = False
         for task in self._analyze_worker_tasks:
             if task is not None and not task.done():
                 task.cancel()

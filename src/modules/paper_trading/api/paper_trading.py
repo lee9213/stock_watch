@@ -20,6 +20,7 @@ from src.modules.paper_trading.paper_trading_engine import (
     normalize_allocations,
     position_buy_cost,
     sell_block_reason,
+    trading_days_held,
 )
 from src.modules.paper_trading.paper_settlement import (
     buying_power, cash_summary, row_due_date, settlement_date, settlement_status,
@@ -316,12 +317,9 @@ def _strategy_performance(db: Session, market: str | None) -> list[dict]:
 def _position_response(p: PaperTradingPosition) -> dict:
     holding_days = 0
     if p.opened_at:
-        from datetime import datetime, timezone as tz
-        now = datetime.now(tz.utc)
-        opened = p.opened_at
-        if opened.tzinfo is None:
-            opened = opened.replace(tzinfo=tz.utc)
-        holding_days = max(0, (now - opened).days)
+        holding_days = trading_days_held(
+            p.stock_market, p.opened_at, datetime.now(timezone.utc)
+        )
     block = sell_block_reason(p) if p.status == "open" else None
     due = p.settlement_date or settlement_date(p.stock_market, p.opened_at)
     return {

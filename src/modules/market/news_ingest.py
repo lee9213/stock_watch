@@ -16,7 +16,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from src.modules.market import news_source_health
@@ -85,7 +85,10 @@ def _existing_urls(db: Session, limit: int = 4000) -> set[str]:
         if model is MarketNewsDiscard:
             time_clause = or_(
                 model.news_time >= cutoff,
-                model.news_time.is_(None),
+                and_(
+                    model.news_time.is_(None),
+                    model.discarded_at >= cutoff.replace(tzinfo=None),
+                ),
             )
         else:
             time_clause = model.news_time >= cutoff
@@ -344,11 +347,14 @@ def ingest_news_sources(
     *,
     parallel: bool = True,
     plan: list[tuple[NewsSourceSpec, dict]] | None = None,
+    only_sources: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """按 data_sources(type='event_news') 的开关与顺序采集一轮。
 
     参数：
     - ``plan``：显式指定源（测试/演练用）；为 None 时读数据库配置。
+    - ``only_sources``：可选源白名单（如盘中高频轮询只抓 ``{"cls", "eastmoney"}``）；
+      仍遵守数据库 ``data_sources`` 中的启用开关与优先级顺序。
 
     返回：
     - ``sources``：``{provider: 新入库条数}``，键序即本轮入库顺序
@@ -362,6 +368,9 @@ def ingest_news_sources(
     session = db or SessionLocal()
     try:
         plan = plan if plan is not None else load_news_sources(session)
+        if only_sources is not None:
+            allow = {str(k or "").strip().lower() for k in only_sources if str(k or "").strip()}
+            plan = [pair for pair in plan if pair[0].key.lower() in allow]
         if not plan:
             logger.info("事件驱动采集：没有启用的新闻源，本轮跳过")
             return {"sources": {}, "enabled": [], "created_ids": []}

@@ -101,7 +101,7 @@ def test_cash_account_same_day_sale_blocks_reuse_until_due(monkeypatch, storage,
     with storage() as db:
         account = db.query(PaperTradingAccount).one()
         engine._close_position(db, account, db.get(PaperTradingPosition, ident), 12, "manual")
-        db.add(StrategySignalRun(stock_symbol="NEW", stock_market=market, status="active",
+        db.add(StrategySignalRun(stock_symbol="NEW", stock_market=market, status="active", actionable=True,
             strategy_code="trend_follow", snapshot_date="2026-10-09", action="buy",
             rank_score=90, entry_low=10, entry_high=10, payload=NEWS_PAYLOAD))
         db.commit()
@@ -151,7 +151,7 @@ def test_cn_proceeds_reused_without_unlocking_new_shares(monkeypatch, storage):
         account = db.query(PaperTradingAccount).one()
         old_settled_cash = account.current_capital
         engine._close_position(db, account, db.get(PaperTradingPosition, ident), 12, "manual")
-        db.add(StrategySignalRun(stock_symbol="NEW", stock_market="CN", status="active",
+        db.add(StrategySignalRun(stock_symbol="NEW", stock_market="CN", status="active", actionable=True,
             strategy_code="trend_follow", snapshot_date="2026-10-09", action="buy",
             rank_score=90, entry_low=10, entry_high=10, payload=NEWS_PAYLOAD))
         db.commit()
@@ -281,7 +281,7 @@ def test_one_scan_cannot_spend_shared_cash_in_two_markets(monkeypatch, storage):
             market_allocations={"CN": .5, "HK": .5, "US": 0})
         db.add_all([old, account])
         for market in ["CN", "HK"]:
-            db.add(StrategySignalRun(stock_symbol="NEW", stock_market=market, status="active",
+            db.add(StrategySignalRun(stock_symbol="NEW", stock_market=market, status="active", actionable=True,
                 strategy_code="trend_follow", action="buy", rank_score=90,
                 entry_low=10, entry_high=10, snapshot_date="2026-10-09", payload=NEWS_PAYLOAD))
         db.commit()

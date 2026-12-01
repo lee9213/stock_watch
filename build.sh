@@ -15,25 +15,10 @@ echo -e "${GREEN}🚀 PanWatch 构建脚本${NC}"
 echo -e "版本: ${YELLOW}${VERSION}${NC}"
 echo ""
 
-# 检查依赖
-command -v node >/dev/null 2>&1 || { echo -e "${RED}需要 Node.js${NC}"; exit 1; }
-command -v pnpm >/dev/null 2>&1 || { echo -e "${RED}需要 pnpm${NC}"; exit 1; }
+# 检查依赖（前端构建已在 Dockerfile Stage 1 中完成，宿主机只需 Docker）
 command -v docker >/dev/null 2>&1 || { echo -e "${RED}需要 Docker${NC}"; exit 1; }
 
-# Step 1: 构建前端
-echo -e "${GREEN}📦 构建前端...${NC}"
-cd frontend
-pnpm install --frozen-lockfile
-pnpm build
-cd ..
-
-# Step 2: 复制前端产物到 static 目录
-echo -e "${GREEN}📁 复制静态文件...${NC}"
-rm -rf static
-mkdir -p static
-cp -r frontend/dist/* static/
-
-# Step 3: 构建 Docker 镜像（amd64 架构，适配大多数服务器/NAS）
+# 构建 Docker 镜像（amd64 架构，适配大多数服务器/NAS）
 echo -e "${GREEN}🐳 构建 Docker 镜像 (linux/amd64)...${NC}"
 FULL_IMAGE="${IMAGE_NAME}:${VERSION}"
 
@@ -46,9 +31,6 @@ if [ "$VERSION" != "latest" ]; then
 else
     echo -e "${GREEN}✅ 镜像已构建: ${YELLOW}${FULL_IMAGE}${NC}"
 fi
-
-# 清理
-rm -rf static
 
 echo ""
 echo -e "${GREEN}🎉 构建完成！${NC}"

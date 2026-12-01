@@ -400,29 +400,34 @@ class KlineCollector:
     def __init__(self, market: MarketCode):
         self.market = market
 
-    def get_klines(self, symbol: str, days: int = 60) -> list[KlineData]:
+    def get_klines(
+        self, symbol: str, days: int = 60, *, force_refresh: bool = False
+    ) -> list[KlineData]:
         """获取日K线数据。
 
         正缓存(按市场状态 TTL)+ 同标的并发合并(只联网一次)+ 失败负缓存
         (源短暂故障时冷却窗口内不再联网),避免多消费者并发把数据源打爆。
+        ``force_refresh=True`` 时跳过正/负缓存直连最新盘中数据（供单票事件快车道使用）。
         """
         cache_key = f"{self.market.value}:{symbol}"
         need = max(1, int(days or 1))
 
         # 1) 快路径:命中新鲜正缓存,无需加锁
-        hit = self._cache_hit(cache_key, need)
-        if hit is not None:
-            return hit
-
-        # 2) 同标的并发合并:仅一个线程实际联网,其余等待后复用结果
-        with _get_fetch_lock(cache_key):
+        if not force_refresh:
             hit = self._cache_hit(cache_key, need)
             if hit is not None:
                 return hit
 
+        # 2) 同标的并发合并:仅一个线程实际联网,其余等待后复用结果
+        with _get_fetch_lock(cache_key):
+            if not force_refresh:
+                hit = self._cache_hit(cache_key, need)
+                if hit is not None:
+                    return hit
+
             now = time.time()
             # 3) 负缓存:刚失败过的标的,冷却窗口内返回陈旧/空,不再联网
-            if now < _FAIL_UNTIL.get(cache_key, 0.0):
+            if not force_refresh and now < _FAIL_UNTIL.get(cache_key, 0.0):
                 stale = _KLINE_CACHE.get(cache_key)
                 bars = stale[2] if stale else []
                 return bars[-need:] if len(bars) > need else bars
@@ -542,9 +547,9 @@ class KlineCollector:
         # 涨跌幅
         change_5d = None
         change_20d = None
-        if len(closes) >= 6:
+        if len(closes) >= 6 and closes[-6] > 0:
             change_5d = (closes[-1] - closes[-6]) / closes[-6] * 100
-        if len(closes) >= 21:
+        if len(closes) >= 21 and closes[-21] > 0:
             change_20d = (closes[-1] - closes[-21]) / closes[-21] * 100
 
         # 振幅
@@ -630,9 +635,13 @@ class KlineCollector:
             kline_pattern=kline_pattern,
         )
 
-    def get_kline_summary(self, symbol: str) -> dict:
+    def get_kline_summary(self, symbol: str, *, force_refresh: bool = False) -> dict:
         """获取 K 线摘要（用于 prompt 和前端展示）"""
-        klines = self.get_klines(symbol, days=120)
+        klines = (
+            self.get_klines(symbol, days=120, force_refresh=True)
+            if force_refresh
+            else self.get_klines(symbol, days=120)
+        )
         if not klines:
             return {"error": "无K线数据"}
         indicators = self.get_technical_indicators(klines=klines)

@@ -47,7 +47,7 @@ def add_signals(storage, symbols, *, snapshot="2026-10-09"):
     with storage() as db:
         for i, sym in enumerate(symbols):
             db.add(StrategySignalRun(stock_symbol=sym, stock_market="CN", stock_name=sym,
-                                     strategy_code="trend_follow", snapshot_date=snapshot, status="active",
+                                     strategy_code="trend_follow", snapshot_date=snapshot, status="active", actionable=True,
                                      action="buy", entry_low=9.9, entry_high=10.1, stop_loss=9.4,
                                      target_price=11.0, rank_score=100 - i, payload=NEWS))
         db.commit()
@@ -129,7 +129,7 @@ def test_max_two_per_sector(monkeypatch, storage):
         for i, (sym, name) in enumerate(names.items()):
             db.add(StrategySignalRun(
                 stock_symbol=sym, stock_market="CN", stock_name=name,
-                strategy_code="trend_follow", snapshot_date="2026-10-09", status="active",
+                strategy_code="trend_follow", snapshot_date="2026-10-09", status="active", actionable=True,
                 action="buy", entry_low=9.9, entry_high=10.1, stop_loss=9.4,
                 target_price=11.5, rank_score=100 - i, payload=NEWS,
             ))

@@ -7,6 +7,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from src.modules.automation.base import BaseAgent, AgentContext
 from src.platform.ai.errors import diagnostic_ai_error_message
 from src.platform.marketdata.collectors.kline_collector import kline_source
+from src.modules.automation.agent_run_guard import FULL_RUN, exclusive_agent_run
 from src.modules.automation.agent_runs import record_agent_run
 from src.platform.observability.log_context import log_context
 from src.platform.observability import otel
@@ -59,6 +60,8 @@ class AgentScheduler:
             id=f"{agent.name}:stock:{stock_agent_id}" if stock_agent_id else agent.name,
             name=agent.display_name,
             replace_existing=True,
+            coalesce=True,
+            max_instances=1,
         )
 
         logger.info(f"注册 Agent: {agent.display_name} (schedule: {schedule})")
@@ -66,6 +69,15 @@ class AgentScheduler:
     # NOTE: cron/interval 解析逻辑统一放在 src/core/schedule_parser.py
 
     async def _run_agent(self, agent_name: str, stock_keys=None, stock_agent_id=None):
+        """执行指定 Agent；同一 Agent 上一次运行（含手动触发）未结束时跳过。"""
+        run_key = str(stock_agent_id) if stock_agent_id is not None else FULL_RUN
+        with exclusive_agent_run(agent_name, run_key) as acquired:
+            if not acquired:
+                logger.info("[调度] %s 上一次运行尚未结束，跳过本次触发", agent_name)
+                return
+            await self._execute_agent(agent_name, stock_keys, stock_agent_id)
+
+    async def _execute_agent(self, agent_name: str, stock_keys=None, stock_agent_id=None):
         """执行指定 Agent（动态构建 context）"""
         if not self.context_builder:
             logger.error("context_builder 未设置")
@@ -199,10 +211,6 @@ class AgentScheduler:
                 trace_id=trace_id,
                 trigger_source="schedule",
             )
-
-    async def trigger_now(self, agent_name: str):
-        """立即执行某个 Agent（手动触发）"""
-        await self._run_agent(agent_name)
 
     def start(self):
         """启动调度器"""

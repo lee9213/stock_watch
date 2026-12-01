@@ -93,12 +93,16 @@ export const mergePortfolioQuotes = (
 
   let grandMarketValue = 0
   let grandCost = 0
+  let grandQuotedMarketValue = 0
+  let grandQuotedCost = 0
   let grandAvailable = 0
   let grandDailyPnl = 0
 
   const accounts = portfolio.accounts.map(account => {
     let accMarketValue = 0
     let accCost = 0
+    let accQuotedMarketValue = 0
+    let accQuotedCost = 0
     let accDailyPnl = 0
 
     const positions = account.positions.map(pos => {
@@ -124,8 +128,13 @@ export const mergePortfolioQuotes = (
         market_value = current_price * pos.quantity
         market_value_cny = market_value * rate
         accMarketValue += market_value_cny
+        accQuotedMarketValue += market_value_cny
+        accQuotedCost += cost
         pnl = market_value_cny - cost
         pnl_pct = cost > 0 ? (pnl / cost * 100) : 0
+      } else {
+        // 偶发行情缺失时按成本价估值，避免整账出现 -100% 假亏损
+        accMarketValue += cost
       }
 
       if (daily_move_status === 'closed' || daily_move_status === 'pre_market') {
@@ -156,12 +165,14 @@ export const mergePortfolioQuotes = (
       }
     })
 
-    const accPnl = accMarketValue - accCost
-    const accPnlPct = accCost > 0 ? (accPnl / accCost * 100) : 0
+    const accPnl = accQuotedMarketValue - accQuotedCost
+    const accPnlPct = accQuotedCost > 0 ? (accPnl / accQuotedCost * 100) : 0
     const accTotalAssets = accMarketValue + account.available_funds
 
     grandMarketValue += accMarketValue
     grandCost += accCost
+    grandQuotedMarketValue += accQuotedMarketValue
+    grandQuotedCost += accQuotedCost
     grandAvailable += account.available_funds
     grandDailyPnl += accDailyPnl
 
@@ -177,8 +188,8 @@ export const mergePortfolioQuotes = (
     }
   })
 
-  const grandPnl = grandMarketValue - grandCost
-  const grandPnlPct = grandCost > 0 ? (grandPnl / grandCost * 100) : 0
+  const grandPnl = grandQuotedMarketValue - grandQuotedCost
+  const grandPnlPct = grandQuotedCost > 0 ? (grandPnl / grandQuotedCost * 100) : 0
   const grandTotalAssets = grandMarketValue + grandAvailable
 
   return {

@@ -52,6 +52,37 @@ def needs_startup_catchup(now: datetime, latest_snapshot: str) -> bool:
     return (latest_snapshot or "") < now.date().isoformat()
 
 
+_active_context_scheduler: "ContextMaintenanceScheduler | None" = None
+
+
+async def trigger_opportunity_refresh_soon(*, reason: str = "event") -> bool:
+    """事件驱动等上游产出强信号时，安全请求一次机会刷新（受 refresh_state 互斥锁保护）。"""
+    sched = _active_context_scheduler
+    if sched is None:
+        return False
+    logger.info("[上下文维护] 收到事件驱动刷新请求: reason=%s", reason)
+    await sched._refresh_opportunities_job()
+    return True
+
+
+def _intraday_refresh_markets(markets: list[str]) -> list[str]:
+    """筛选当前处于有效盘中或盘前预演窗口（如 09:15-09:29）的市场，跳过午休与收盘后空转。"""
+    from src.platform.scheduling import trading_calendar
+
+    active: list[str] = []
+    for m in markets:
+        status = trading_calendar.market_status(m)
+        if status == "trading":
+            active.append(m)
+            continue
+        if status == "pre_market":
+            local_now = trading_calendar._now_in_market_tz(m)
+            # 盘前仅在开盘前 15 分钟内做预演刷新（A 股 09:15-09:29），避免 09:00-09:14 反复空转
+            if local_now.hour == 9 and local_now.minute >= 15:
+                active.append(m)
+    return active
+
+
 class ContextMaintenanceScheduler:
     def __init__(
         self,
@@ -246,33 +277,31 @@ class ContextMaintenanceScheduler:
             raise
 
     async def _run_evaluate_once_body(self) -> dict:
-        agent_task = asyncio.to_thread(evaluate_pending_prediction_outcomes)
-        candidate_task = asyncio.to_thread(
-            evaluate_entry_candidate_outcomes,
-            horizons=(1, 3, 5, 10),
-            snapshot_days=45,
-            limit=500,
-        )
-        strategy_eval_task = asyncio.to_thread(
-            evaluate_strategy_outcomes,
-            horizons=(1, 3, 5, 10),
-            snapshot_days=60,
-            limit=1200,
-        )
-        strategy_rebalance_task = asyncio.to_thread(
+        # 顺序执行：1) rebalance 依赖刚落库的 strategy_outcomes 样本；
+        # 2) 避免 4 个写事务并发抢占单写者 SQLite 触发 database is locked。
+        agent_stats = await asyncio.to_thread(evaluate_pending_prediction_outcomes)
+        with kline_source("outcome_eval"):
+            candidate_stats = await asyncio.to_thread(
+                evaluate_entry_candidate_outcomes,
+                horizons=(1, 3, 5, 10),
+                snapshot_days=45,
+                limit=500,
+            )
+        with kline_source("outcome_eval"):
+            strategy_eval_stats = await asyncio.to_thread(
+                evaluate_strategy_outcomes,
+                horizons=(1, 3, 5, 10),
+                snapshot_days=60,
+                limit=1200,
+            )
+        strategy_rebalance_stats = await asyncio.to_thread(
             rebalance_strategy_weights,
             window_days=45,
             min_samples=8,
             alpha=0.35,
             regime="default",
         )
-        agent_stats, candidate_stats, strategy_eval_stats, strategy_rebalance_stats = await asyncio.gather(
-            agent_task,
-            candidate_task,
-            strategy_eval_task,
-            strategy_rebalance_task,
-        )
-        # 因子自校准:须在 outcome 评估之后(IC 才新鲜),不能并进上面的 gather。
+        # 因子自校准:须在 outcome 评估之后(IC 才新鲜)。
         from src.modules.strategy.factor_calibration import calibrate_all_markets
 
         factor_calibration_stats = await asyncio.to_thread(calibrate_all_markets)
@@ -284,12 +313,28 @@ class ContextMaintenanceScheduler:
             "factor_calibration": factor_calibration_stats,
         }
 
-    async def _refresh_opportunities_job(self):
-        """定时刷新机会池（候选 + 策略信号）。全市场休市日跳过。"""
+    async def _refresh_opportunities_intraday_job(self):
+        """盘中每 3 分钟定时刷新：自动跳过午休（break）与收盘后（after_hours）空转。"""
         from src.platform.scheduling.trading_calendar import eligible_markets
         from src.modules.strategy.opportunity_markets import resolve_opportunity_markets
 
         markets = resolve_opportunity_markets(eligible_markets())
+        active_markets = _intraday_refresh_markets(markets)
+        if not active_markets:
+            logger.debug("[上下文维护] 当前非盘中/盘前预演窗口，跳过机会刷新")
+            return
+        await self._refresh_opportunities_job(markets_override=active_markets)
+
+    async def _refresh_opportunities_job(self, *, markets_override: list[str] | None = None):
+        """定时刷新机会池（候选 + 策略信号）。全市场休市日跳过。"""
+        from src.platform.scheduling.trading_calendar import eligible_markets
+        from src.modules.strategy.opportunity_markets import resolve_opportunity_markets
+
+        markets = (
+            list(markets_override)
+            if markets_override is not None
+            else resolve_opportunity_markets(eligible_markets())
+        )
         if not markets:
             logger.debug("[上下文维护] 非交易日，跳过机会刷新")
             return
@@ -309,7 +354,7 @@ class ContextMaintenanceScheduler:
                         markets=markets,
                         max_inputs=500,
                         market_scan_limit=80,
-                        max_kline_symbols=60,
+                        max_kline_symbols=100,
                         limit_candidates=2000,
                     )
                 summary["snapshot_date"] = result.get("snapshot_date", "")
@@ -474,14 +519,14 @@ class ContextMaintenanceScheduler:
                 self.scheduler.remove_job(f"context_maintenance_refresh_opportunities_{h:02d}{m:02d}")
             except Exception:
                 pass
-        # 交易日盘中每 3 分钟刷新（避开午休 11:30-13:00）
+        # 交易日盘中每 3 分钟刷新（由 _refresh_opportunities_intraday_job 跳过午休与收盘后空转）
         self.scheduler.add_job(
-            self._refresh_opportunities_job,
+            self._refresh_opportunities_intraday_job,
             "cron",
             minute="*/3",
             hour="9-11,13-15",
             day_of_week="mon-fri",
-            jitter=120,  # 错峰,避免与其它调度同刻写 SQLite
+            jitter=25,  # 适配 3 分钟周期：小幅错峰避免与其它调度同刻写 SQLite，且不打乱刷新间隔
             id=REFRESH_JOB_ID_INTRADAY,
             replace_existing=True,
             coalesce=True,
@@ -508,6 +553,8 @@ class ContextMaintenanceScheduler:
             replace_existing=True,
         )
         self.scheduler.start()
+        global _active_context_scheduler
+        _active_context_scheduler = self
         from src.platform.scheduling.scheduler_registry import register
         from src.platform.scheduling.job_manager import apply_configs_to_scheduler
         register("context", self.scheduler)
@@ -521,6 +568,9 @@ class ContextMaintenanceScheduler:
         )
 
     def shutdown(self):
+        global _active_context_scheduler
+        if _active_context_scheduler is self:
+            _active_context_scheduler = None
         try:
             self.scheduler.shutdown(wait=False)
         except Exception:

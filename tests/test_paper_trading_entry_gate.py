@@ -10,6 +10,7 @@ import src.modules.paper_trading.paper_trading_engine as engine
 def _sig(**kwargs):
     base = {
         "status": "active",
+        "actionable": True,
         "action": "buy",
         "entry_low": 10.0,
         "entry_high": 10.5,

@@ -13,6 +13,7 @@ from uuid import uuid4
 from sqlalchemy import and_, or_, update
 
 from src.platform.notifications.notifier import NotifierManager
+from src.platform.notifications.notify_policy import load_notify_policy
 from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import NotifyChannel, PriceAlertDelivery, PriceAlertHit
 
@@ -126,7 +127,7 @@ class AlertDeliveryWorker:
             if row is None or row.status != "sending" or row.lease_token != claim["token"]:
                 return
             now = now_utc()
-            status = "delivered" if ok else "blocked" if error == "channel_unavailable" else "failed" if row.attempts >= row.max_attempts else "retry"
+            status = "delivered" if ok else "blocked" if error in {"channel_unavailable", "quiet_hours"} else "failed" if row.attempts >= row.max_attempts else "retry"
             next_at = now + timedelta(seconds=min(1800, 30 * 2 ** min(row.attempts - 1, 6))) if status == "retry" else None
             changed = db.execute(update(PriceAlertDelivery).where(
                 PriceAlertDelivery.id == row.id, PriceAlertDelivery.status == "sending",
@@ -138,6 +139,10 @@ class AlertDeliveryWorker:
                 update_hit_receipt(db, claim["hit_id"])
             db.commit()
 
+    def _load_policy(self):
+        with self.session_factory() as db:
+            return load_notify_policy(db)
+
     async def drain(self, limit=5):
         processed = 0
         for _ in range(limit):
@@ -147,11 +152,16 @@ class AlertDeliveryWorker:
             if not claim["available"]:
                 self.finish(claim, error="channel_unavailable")
             else:
+                policy = await asyncio.to_thread(self._load_policy)
                 manager = NotifierManager()
+                manager.policy = policy
                 manager.add_channel(claim["channel_type"], claim["config"])
                 try:
                     result = await asyncio.wait_for(manager.notify_with_result(claim["title"], claim["content"]), timeout=45)
-                    self.finish(claim, ok=bool(result.get("success")), error="" if result.get("success") else "channel_send_failed")
+                    if result.get("skipped") == "quiet_hours":
+                        self.finish(claim, ok=False, error="quiet_hours")
+                    else:
+                        self.finish(claim, ok=bool(result.get("success")), error="" if result.get("success") else "channel_send_failed")
                 except TimeoutError:
                     self.finish(claim, error="delivery_timeout")
                 except Exception:

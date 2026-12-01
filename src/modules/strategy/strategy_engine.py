@@ -18,6 +18,7 @@ from src.modules.strategy.entry_candidates import (
     market_phase,
     prefetch_evaluation_klines,
     refresh_entry_candidates,
+    refresh_event_driven_candidates,
 )
 from src.modules.strategy.scoring_config import (
     ACTIONABLE_RANK_CEIL,
@@ -73,6 +74,7 @@ logger = logging.getLogger(__name__)
 SOURCE_POOL_LABELS = {
     "watchlist": "关注池",
     "market_scan": "市场池",
+    "event_driven": "事件驱动",
     "mixed": "市场+关注",
 }
 
@@ -276,7 +278,7 @@ def _strategy_codes_for_candidate(row: EntryCandidate) -> list[str]:
     codes: list[str] = []
     for tag in tags:
         codes.append(tag)
-    if (row.candidate_source or "").strip() in ("market_scan", "mixed"):
+    if (row.candidate_source or "").strip() in ("market_scan", "event_driven", "mixed"):
         codes.append("market_scan")
     if not codes:
         codes.append("watchlist_agent")
@@ -298,8 +300,9 @@ def _compute_rank_score(
 ) -> float:
     base = float(row.score or 0.0)
     quality_bonus = min(12.0, max(0.0, float(row.plan_quality or 0) / 12.0))
+    src = (row.candidate_source or "").strip()
     source_bonus = (
-        2.0 if (row.candidate_source or "") == "market_scan" else 1.2 if (row.candidate_source or "") == "mixed" else 0.0
+        2.0 if src in ("market_scan", "event_driven") else 1.2 if src == "mixed" else 0.0
     )
     status_penalty = -14.0 if (row.status or "inactive") != "active" else 0.0
     risk_penalty = 0.0
@@ -1045,6 +1048,42 @@ def _apply_direct_news_constraint(*, rows: list[StrategySignalRun]) -> dict:
     }
 
 
+def _constraint_sort_key(row: StrategySignalRun) -> tuple[int, float]:
+    """组合约束排序键：优先保留具备个股直接新闻催化的标的，其次按未归一化合成分排序。"""
+    payload = row.payload if isinstance(row.payload, dict) else {}
+    nm = payload.get("news_metric") if isinstance(payload.get("news_metric"), dict) else {}
+    has_direct = 1 if int(nm.get("direct_news_count") or 0) >= 1 else 0
+    breakdown = payload.get("score_breakdown") if isinstance(payload.get("score_breakdown"), dict) else {}
+    comp = _safe_float(breakdown.get("composite_score"))
+    score = comp if comp is not None else float(row.rank_score or 0.0)
+    return (has_direct, score)
+
+
+def _eligible_for_portfolio_constraints(row: StrategySignalRun) -> bool:
+    """仅真正具备可执行资格（或盘前预演）的未持仓买点参与组合名额/集中度计算。
+
+    已被新闻门禁封顶 74 分（missing_direct_news）或计划质量/入场区间不达标的行本就不可执行，
+    不应占用未持仓名额，更不应虚增高风险配额或触发策略集中度误杀真正可执行的标的。
+    """
+    if (row.status or "inactive") != "active":
+        return False
+    if bool(row.is_holding_snapshot):
+        return False
+    if (row.action or "watch") not in ("buy", "add"):
+        return False
+    payload = getattr(row, "payload", None)
+    payload = payload if isinstance(payload, dict) else {}
+    if payload.get("news_gate") == "missing_direct_news":
+        return False
+    if hasattr(row, "entry_low") and hasattr(row, "entry_high"):
+        if row.entry_low is None or row.entry_high is None:
+            return False
+    if hasattr(row, "plan_quality") and row.plan_quality is not None:
+        if int(row.plan_quality) < int(MIN_PLAN_QUALITY_FOR_ACTIVE_CFG):
+            return False
+    return True
+
+
 def _apply_portfolio_constraints(*, rows: list[StrategySignalRun]) -> dict:
     by_market: dict[str, list[StrategySignalRun]] = {}
     for r in rows:
@@ -1057,11 +1096,10 @@ def _apply_portfolio_constraints(*, rows: list[StrategySignalRun]) -> dict:
         active_unheld = [
             x
             for x in market_rows
-            if (x.status or "inactive") == "active"
-            and not bool(x.is_holding_snapshot)
-            and (x.action or "watch") in ("buy", "add")
+            if _eligible_for_portfolio_constraints(x)
         ]
-        active_unheld.sort(key=lambda x: float(x.rank_score or 0.0), reverse=True)
+        # 有个股直接新闻催化的标的优先占用未持仓名额，避免无新闻 fail-open 热榜票挤掉可入场标的
+        active_unheld.sort(key=_constraint_sort_key, reverse=True)
 
         # 上限按股票只数计：同一只股票的多条策略信号只占一个名额
         max_unheld = int(MAX_UNHELD_ACTIVE_BY_MARKET.get(market, 20))
@@ -1082,7 +1120,7 @@ def _apply_portfolio_constraints(*, rows: list[StrategySignalRun]) -> dict:
         high_rows = [x for x in remaining if (x.risk_level or "medium") == "high"]
         max_ratio = float(MAX_HIGH_RISK_RATIO_BY_MARKET.get(market, 0.32))
         allow_high = max(1, int(round(len(remaining) * max_ratio)))
-        high_rows.sort(key=lambda x: float(x.rank_score or 0.0), reverse=True)
+        high_rows.sort(key=_constraint_sort_key, reverse=True)
         for idx, row in enumerate(high_rows):
             if idx < allow_high:
                 continue
@@ -1095,14 +1133,21 @@ def _apply_portfolio_constraints(*, rows: list[StrategySignalRun]) -> dict:
         ]
         if not final_rows:
             continue
-        cap_per_strategy = max(1, int(round(len(final_rows) * MAX_SINGLE_STRATEGY_SHARE)))
+        # 少票日（独立股票不足 4 只）不强砍策略集中度，避免仅 2~3 只唯一好票被截断成 1 只
+        unique_stocks = {(x.stock_symbol or "").strip() for x in final_rows}
+        if len(unique_stocks) < 4:
+            continue
+        cap_per_strategy = max(2, int(round(len(unique_stocks) * MAX_SINGLE_STRATEGY_SHARE)))
         by_strategy: dict[str, list[StrategySignalRun]] = {}
         for x in final_rows:
             by_strategy.setdefault(x.strategy_code or "unknown", []).append(x)
         for code, srows in by_strategy.items():
-            srows.sort(key=lambda x: float(x.rank_score or 0.0), reverse=True)
-            for idx, row in enumerate(srows):
-                if idx < cap_per_strategy:
+            srows.sort(key=_constraint_sort_key, reverse=True)
+            kept_code_stocks: set[str] = set()
+            for row in srows:
+                sym = (row.stock_symbol or "").strip()
+                if sym in kept_code_stocks or len(kept_code_stocks) < cap_per_strategy:
+                    kept_code_stocks.add(sym)
                     continue
                 _demote_signal(row, reason=f"组合约束: {market} 策略{code}集中度过高")
                 demoted += 1
@@ -1163,7 +1208,7 @@ def _compute_factor_breakdown(
     quote_change_pct = _extract_candidate_quote_change_pct(row)
     volume_ratio = _extract_candidate_volume_ratio(row)
     turnover = _extract_candidate_turnover(row)
-    is_market_scan = (row.candidate_source or "").strip() in ("market_scan", "mixed")
+    is_market_scan = (row.candidate_source or "").strip() in ("market_scan", "event_driven", "mixed")
     cf = cross_feature if isinstance(cross_feature, dict) else {}
     nm = news_metric if isinstance(news_metric, dict) else {}
     relative_strength_pct = _safe_float(cf.get("relative_strength_pct"))
@@ -1629,6 +1674,200 @@ def _format_signal(
     }
 
 
+def _upsert_signal_rows_for_candidates(
+    db,
+    *,
+    snapshot: str,
+    candidates: list[EntryCandidate],
+    profile_map: dict,
+    regime_rows: dict[str, dict],
+    cross_features: dict[int, dict],
+    news_metrics: dict[str, dict],
+    existing: dict[tuple[str, str, str], StrategySignalRun],
+) -> tuple[set[tuple[str, str, str]], list[StrategySignalRun]]:
+    """根据候选集合打分并 upsert StrategySignalRun（全量与事件快车道共用）。"""
+    weight_cache: dict[str, dict[str, float]] = {}
+    factor_weight_cache: dict[str, dict[str, float]] = {}
+    touched_keys: set[tuple[str, str, str]] = set()
+    touched_rows: list[StrategySignalRun] = []
+
+    for c in candidates:
+        market = (c.stock_market or "CN").strip().upper() or "CN"
+        symbol = (c.stock_symbol or "").strip()
+        if not symbol:
+            continue
+        weights = weight_cache.get(market)
+        if weights is None:
+            weights = get_effective_weight_map(market=market, regime="default")
+            weight_cache[market] = weights
+        factor_weights = factor_weight_cache.get(market)
+        if factor_weights is None:
+            factor_weights = get_factor_weights(market, db=db)
+            factor_weight_cache[market] = factor_weights
+        codes = _strategy_codes_for_candidate(c)
+        for code in codes:
+            profile = profile_map.get(code) or profile_map.get("watchlist_agent") or {}
+            weight = float(weights.get(code, profile.get("default_weight", 1.0)))
+            risk_level = (profile.get("risk_level") or "medium").strip() or "medium"
+            strategy_name = profile.get("name") or code
+            strategy_version = profile.get("version") or "v1"
+            horizon_days = 3
+            params = profile.get("params") or {}
+            if isinstance(params, dict):
+                horizon_days = max(1, int(params.get("horizon_days", 3) or 3))
+
+            regime_info = regime_rows.get(market) or {
+                "regime": "neutral",
+                "confidence": 0.0,
+            }
+            symbol_key = symbol.upper()
+            normalized_news_metric = _normalize_news_metric(news_metrics.get(symbol_key))
+            score_breakdown = _compute_factor_breakdown(
+                row=c,
+                strategy_code=code,
+                weight=weight,
+                risk_level=risk_level,
+                regime_info=regime_info,
+                cross_feature=cross_features.get(int(c.id)) if c.id is not None else None,
+                news_metric=normalized_news_metric,
+                factor_weights=factor_weights,
+            )
+            rank_score = float(score_breakdown.get("weighted_score") or 0.0)
+            confidence = c.confidence if c.confidence is not None else round(rank_score / 100.0, 3)
+            cmeta = c.meta if isinstance(c.meta, dict) else {}
+            source_meta = cmeta.get("source_meta") if isinstance(cmeta.get("source_meta"), dict) else {}
+            context_quality_score = _safe_float(source_meta.get("context_quality_score"))
+            compact_source_meta = _compact_source_meta(source_meta)
+            action = (c.action or "watch").strip().lower() or "watch"
+            action_label = (c.action_label or "观望").strip() or "观望"
+            if bool(c.is_holding_snapshot):
+                if action in ("buy", "add"):
+                    action = "add"
+                    action_label = "持有/加仓"
+            else:
+                if action == "add":
+                    action = "buy"
+                    action_label = "建仓"
+                elif action == "hold":
+                    action_label = "观望"
+            payload = {
+                "entry_candidate_id": c.id,
+                "entry_candidate_snapshot": c.snapshot_date,
+                "strategy_tags": c.strategy_tags or [],
+                "strategy_weight": weight,
+                "source_meta": compact_source_meta,
+                "score_breakdown": score_breakdown,
+                # 盘前轮次产出的"预演"信号：可展示，但不应被模拟盘直接下单。
+                "preview": bool(cmeta.get("preview")) if isinstance(cmeta, dict) else False,
+                "market_regime": {
+                    "regime": regime_info.get("regime") or "neutral",
+                    "regime_label": regime_info.get("regime_label")
+                    or _regime_label(regime_info.get("regime") or "neutral"),
+                    "confidence": regime_info.get("confidence") or 0.0,
+                    "regime_score": regime_info.get("regime_score") or 0.0,
+                },
+                "cross_feature": cross_features.get(int(c.id)) if c.id is not None else {},
+                "news_metric": normalized_news_metric,
+            }
+            key = (symbol, market, str(code))
+            row = existing.get(key)
+            if not row:
+                row = StrategySignalRun(
+                    snapshot_date=snapshot,
+                    stock_symbol=symbol,
+                    stock_market=market,
+                    stock_name=c.stock_name or symbol,
+                    strategy_code=code,
+                    source_candidate_id=c.id,
+                )
+                db.add(row)
+                existing[key] = row
+
+            # 每次写入都强制对齐身份字段，防止候选 ID 复用后串票。
+            row.stock_symbol = symbol
+            row.stock_market = market
+            row.stock_name = c.stock_name or symbol
+            row.source_candidate_id = c.id
+            row.strategy_name = strategy_name
+            row.strategy_version = strategy_version
+            row.risk_level = risk_level
+            row.source_pool = c.candidate_source or "watchlist"
+            row.score = float(c.score or 0)
+            row.rank_score = float(rank_score)
+            row.confidence = float(confidence or 0)
+            row.status = c.status or "inactive"
+            row.action = action
+            row.action_label = action_label
+            row.signal = c.signal or ""
+            row.reason = c.reason or ""
+            row.evidence = to_jsonable(c.evidence or [])
+            row.holding_days = int(horizon_days)
+            row.entry_low = c.entry_low
+            row.entry_high = c.entry_high
+            row.stop_loss = c.stop_loss
+            row.target_price = c.target_price
+            row.invalidation = c.invalidation or ""
+            row.plan_quality = int(c.plan_quality or 0)
+            row.source_agent = c.source_agent or ""
+            row.source_suggestion_id = c.source_suggestion_id
+            row.trace_id = c.source_trace_id or ""
+            row.is_holding_snapshot = bool(c.is_holding_snapshot)
+            row.context_quality_score = context_quality_score
+            row.payload = to_jsonable(payload)
+            row.updated_at = utc_now()
+            touched_keys.add(key)
+            touched_rows.append(row)
+
+    return touched_keys, touched_rows
+
+
+def _freeze_actionable_rows(
+    *,
+    snapshot: str,
+    rows: list[StrategySignalRun],
+    phases: dict[str, str],
+) -> int:
+    """更新行 actionable 并对盘中首个可执行信号执行 point-in-time 冻结。"""
+    frozen_count = 0
+    for row in rows:
+        row.actionable = bool(_is_actionable(row))
+        if isinstance(row.frozen, dict) and row.frozen:
+            continue
+        market = (row.stock_market or "CN").strip().upper() or "CN"
+        if not phase_allows_freeze(phases.get(market, "unknown")):
+            continue
+        if not row.actionable:
+            continue
+        payload_raw = row.payload if isinstance(row.payload, dict) else {}
+        breakdown = (
+            payload_raw.get("score_breakdown")
+            if isinstance(payload_raw.get("score_breakdown"), dict)
+            else {}
+        )
+        row.frozen = to_jsonable(
+            {
+                "status": row.status,
+                "action": row.action,
+                "action_label": row.action_label,
+                "actionable": True,
+                "rank_score": round(float(row.rank_score or 0.0), 4),
+                "absolute_score": _safe_float(breakdown.get("absolute_score")),
+                "risk_level": row.risk_level,
+                "strategy_code": row.strategy_code,
+                "entry_low": row.entry_low,
+                "entry_high": row.entry_high,
+                "stop_loss": row.stop_loss,
+                "target_price": row.target_price,
+                "plan_quality": int(row.plan_quality or 0),
+                "phase": phases.get(market, "unknown"),
+                "snapshot_date": snapshot,
+                "frozen_at": to_iso_with_tz(utc_now()),
+            }
+        )
+        frozen_count += 1
+    return frozen_count
+
+
 def refresh_strategy_signals(
     *,
     snapshot_date: str = "",
@@ -1729,143 +1968,24 @@ def refresh_strategy_signals(
             ).delete(synchronize_session=False)
             db.flush()
 
-        weight_cache: dict[str, dict[str, float]] = {}
-        factor_weight_cache: dict[str, dict[str, float]] = {}
-        touched_keys: set[tuple[str, str, str]] = set()
-        touched_rows: list[StrategySignalRun] = []
+        touched_keys, touched_rows = _upsert_signal_rows_for_candidates(
+            db,
+            snapshot=snapshot,
+            candidates=candidates,
+            profile_map=profile_map,
+            regime_rows=regime_rows,
+            cross_features=cross_features,
+            news_metrics=news_metrics,
+            existing=existing,
+        )
 
-        for c in candidates:
-            market = (c.stock_market or "CN").strip().upper() or "CN"
-            symbol = (c.stock_symbol or "").strip()
-            if not symbol:
-                continue
-            weights = weight_cache.get(market)
-            if weights is None:
-                weights = get_effective_weight_map(market=market, regime="default")
-                weight_cache[market] = weights
-            factor_weights = factor_weight_cache.get(market)
-            if factor_weights is None:
-                factor_weights = get_factor_weights(market, db=db)
-                factor_weight_cache[market] = factor_weights
-            codes = _strategy_codes_for_candidate(c)
-            for code in codes:
-                profile = profile_map.get(code) or profile_map.get("watchlist_agent") or {}
-                weight = float(weights.get(code, profile.get("default_weight", 1.0)))
-                risk_level = (profile.get("risk_level") or "medium").strip() or "medium"
-                strategy_name = profile.get("name") or code
-                strategy_version = profile.get("version") or "v1"
-                horizon_days = 3
-                params = profile.get("params") or {}
-                if isinstance(params, dict):
-                    horizon_days = max(1, int(params.get("horizon_days", 3) or 3))
-
-                regime_info = regime_rows.get(market) or {
-                    "regime": "neutral",
-                    "confidence": 0.0,
-                }
-                symbol_key = symbol.upper()
-                normalized_news_metric = _normalize_news_metric(news_metrics.get(symbol_key))
-                score_breakdown = _compute_factor_breakdown(
-                    row=c,
-                    strategy_code=code,
-                    weight=weight,
-                    risk_level=risk_level,
-                    regime_info=regime_info,
-                    cross_feature=cross_features.get(int(c.id)) if c.id is not None else None,
-                    news_metric=normalized_news_metric,
-                    factor_weights=factor_weights,
-                )
-                rank_score = float(score_breakdown.get("weighted_score") or 0.0)
-                confidence = c.confidence if c.confidence is not None else round(rank_score / 100.0, 3)
-                cmeta = c.meta if isinstance(c.meta, dict) else {}
-                source_meta = cmeta.get("source_meta") if isinstance(cmeta.get("source_meta"), dict) else {}
-                context_quality_score = _safe_float(source_meta.get("context_quality_score"))
-                compact_source_meta = _compact_source_meta(source_meta)
-                action = (c.action or "watch").strip().lower() or "watch"
-                action_label = (c.action_label or "观望").strip() or "观望"
-                if bool(c.is_holding_snapshot):
-                    if action in ("buy", "add"):
-                        action = "add"
-                        action_label = "持有/加仓"
-                else:
-                    if action == "add":
-                        action = "buy"
-                        action_label = "建仓"
-                    elif action == "hold":
-                        action_label = "观望"
-                payload = {
-                    "entry_candidate_id": c.id,
-                    "entry_candidate_snapshot": c.snapshot_date,
-                    "strategy_tags": c.strategy_tags or [],
-                    "strategy_weight": weight,
-                    "source_meta": compact_source_meta,
-                    "score_breakdown": score_breakdown,
-                    # 盘前轮次产出的"预演"信号：可展示，但不应被模拟盘直接下单。
-                    "preview": bool(cmeta.get("preview")) if isinstance(cmeta, dict) else False,
-                    "market_regime": {
-                        "regime": regime_info.get("regime") or "neutral",
-                        "regime_label": regime_info.get("regime_label") or _regime_label(regime_info.get("regime") or "neutral"),
-                        "confidence": regime_info.get("confidence") or 0.0,
-                        "regime_score": regime_info.get("regime_score") or 0.0,
-                    },
-                    "cross_feature": cross_features.get(int(c.id)) if c.id is not None else {},
-                    "news_metric": normalized_news_metric,
-                }
-                key = (symbol, market, str(code))
-                row = existing.get(key)
-                if not row:
-                    row = StrategySignalRun(
-                        snapshot_date=snapshot,
-                        stock_symbol=symbol,
-                        stock_market=market,
-                        stock_name=c.stock_name or symbol,
-                        strategy_code=code,
-                        source_candidate_id=c.id,
-                    )
-                    db.add(row)
-                    existing[key] = row
-
-                # 每次写入都强制对齐身份字段，防止候选 ID 复用后串票。
-                row.stock_symbol = symbol
-                row.stock_market = market
-                row.stock_name = c.stock_name or symbol
-                row.source_candidate_id = c.id
-                row.strategy_name = strategy_name
-                row.strategy_version = strategy_version
-                row.risk_level = risk_level
-                row.source_pool = c.candidate_source or "watchlist"
-                row.score = float(c.score or 0)
-                row.rank_score = float(rank_score)
-                row.confidence = float(confidence or 0)
-                row.status = c.status or "inactive"
-                row.action = action
-                row.action_label = action_label
-                row.signal = c.signal or ""
-                row.reason = c.reason or ""
-                row.evidence = to_jsonable(c.evidence or [])
-                row.holding_days = int(horizon_days)
-                row.entry_low = c.entry_low
-                row.entry_high = c.entry_high
-                row.stop_loss = c.stop_loss
-                row.target_price = c.target_price
-                row.invalidation = c.invalidation or ""
-                row.plan_quality = int(c.plan_quality or 0)
-                row.source_agent = c.source_agent or ""
-                row.source_suggestion_id = c.source_suggestion_id
-                row.trace_id = c.source_trace_id or ""
-                row.is_holding_snapshot = bool(c.is_holding_snapshot)
-                row.context_quality_score = context_quality_score
-                row.payload = to_jsonable(payload)
-                row.updated_at = utc_now()
-                touched_keys.add(key)
-                touched_rows.append(row)
-
-        # 顺序很关键：新闻门槛必须先落 payload.news_gate，_is_actionable 才能据此
-        # 把"缺直接新闻"的行排除在可执行集合外；否则归一化会把它们拉回 75+，
-        # 扣分封顶和"可执行 ⇒ ≥75"两个约束互相打架。
+        # 顺序很关键：
+        # 1. 新闻门槛先落 payload.news_gate 并淘汰偏空信号；
+        # 2. 组合约束在百分位归一化之前，基于未封顶合成分与直接新闻优先级完成淘汰；
+        # 3. 最后只对真正留存下来的可执行集合做百分位重映射，避免被淘汰行残留虚假高百分位。
         news_stats = _apply_direct_news_constraint(rows=touched_rows)
-        _normalize_actionable_rank(rows=touched_rows)
         constraint_stats = _apply_portfolio_constraints(rows=touched_rows)
+        _normalize_actionable_rank(rows=touched_rows)
         if news_stats.get("demoted", 0) > 0:
             logger.info(
                 "[策略层] 直接新闻约束: snapshot=%s demoted=%s",
@@ -1891,45 +2011,11 @@ def refresh_strategy_signals(
         # point-in-time 冻结：只认当日首个"盘中轮次"的可执行状态；盘前（昨天的数据）
         # 和收盘后（已含当日结果）都不写。后验评估与调权只吃这一份，避免前视偏差。
         phases = {m: market_phase(m) for m in (markets or ["CN"])}
-        frozen_count = 0
-        for row in touched_rows:
-            # 所有约束（新闻/组合）都跑完之后再定 actionable，避免"先标可执行、
-            # 后被组合约束降级"的行残留 True。
-            row.actionable = bool(_is_actionable(row))
-            if isinstance(row.frozen, dict) and row.frozen:
-                continue
-            market = (row.stock_market or "CN").strip().upper() or "CN"
-            if not phase_allows_freeze(phases.get(market, "unknown")):
-                continue
-            if not row.actionable:
-                continue
-            payload_raw = row.payload if isinstance(row.payload, dict) else {}
-            breakdown = (
-                payload_raw.get("score_breakdown")
-                if isinstance(payload_raw.get("score_breakdown"), dict)
-                else {}
-            )
-            row.frozen = to_jsonable(
-                {
-                    "status": row.status,
-                    "action": row.action,
-                    "action_label": row.action_label,
-                    "actionable": True,
-                    "rank_score": round(float(row.rank_score or 0.0), 4),
-                    "absolute_score": _safe_float(breakdown.get("absolute_score")),
-                    "risk_level": row.risk_level,
-                    "strategy_code": row.strategy_code,
-                    "entry_low": row.entry_low,
-                    "entry_high": row.entry_high,
-                    "stop_loss": row.stop_loss,
-                    "target_price": row.target_price,
-                    "plan_quality": int(row.plan_quality or 0),
-                    "phase": phases.get(market, "unknown"),
-                    "snapshot_date": snapshot,
-                    "frozen_at": to_iso_with_tz(utc_now()),
-                }
-            )
-            frozen_count += 1
+        frozen_count = _freeze_actionable_rows(
+            snapshot=snapshot,
+            rows=touched_rows,
+            phases=phases,
+        )
         if frozen_count:
             logger.info(
                 "[策略层] point-in-time 冻结: snapshot=%s rows=%s", snapshot, frozen_count
@@ -1988,6 +2074,246 @@ def refresh_strategy_signals(
             "items": items,
             "constraints": constraint_stats,
         }
+    finally:
+        db.close()
+
+
+def refresh_strategy_signals_for_symbols(
+    symbols: list[str] | set[str] | tuple[str, ...],
+    *,
+    snapshot_date: str = "",
+    rebuild_candidates: bool = True,
+) -> dict:
+    """盘中事件驱动「单票快车道」：仅增量刷新指定 1~N 只正向催化 A 股的候选与策略信号。
+
+    相比全量 ``refresh_strategy_signals``（80~120 只热榜 + K 线，耗时 15-40s）：
+    - 仅拉取目标标的实时行情与日 K（通常 1-2s）；
+    - 复用当日已有 ``MarketRegimeSnapshot`` 与当日其他标的的 ``EntryCandidate`` 截面；
+    - 局部 upsert 目标标的的 ``StrategySignalRun``，绝不删除当日其他标的；
+    - 在内存对当日 CN 信号统一重算组合约束与百分位（<20ms），保持排序口径完全一致；
+    - 返回本轮变为 ``actionable=True`` 的标的列表，便于调度层立即唤醒模拟盘建仓。
+    """
+    from src.modules.strategy.opportunity_markets import resolve_opportunity_markets
+
+    markets = resolve_opportunity_markets(["CN"])
+    if markets == []:
+        return {
+            "snapshot_date": snapshot_date,
+            "symbols": [],
+            "touched_count": 0,
+            "actionable_symbols": [],
+        }
+
+    norm_symbols = sorted(
+        {str(s or "").strip().upper() for s in (symbols or []) if str(s or "").strip()}
+    )
+    if not norm_symbols:
+        return {
+            "snapshot_date": snapshot_date,
+            "symbols": [],
+            "touched_count": 0,
+            "actionable_symbols": [],
+        }
+
+    ensure_strategy_catalog()
+    snapshot = (snapshot_date or "").strip()
+    if rebuild_candidates:
+        cand_res = refresh_event_driven_candidates(
+            norm_symbols,
+            snapshot_date=snapshot or None,
+        )
+        if not snapshot:
+            snapshot = str(cand_res.get("snapshot_date") or "").strip()
+
+    db = SessionLocal()
+    try:
+        if not snapshot:
+            latest = (
+                db.query(EntryCandidate.snapshot_date)
+                .order_by(EntryCandidate.snapshot_date.desc())
+                .first()
+            )
+            snapshot = latest[0] if latest else ""
+        if not snapshot:
+            return {
+                "snapshot_date": "",
+                "symbols": norm_symbols,
+                "touched_count": 0,
+                "actionable_symbols": [],
+            }
+
+        target_candidates = (
+            db.query(EntryCandidate)
+            .filter(
+                EntryCandidate.snapshot_date == snapshot,
+                EntryCandidate.stock_market == "CN",
+                EntryCandidate.stock_symbol.in_(norm_symbols),
+            )
+            .order_by(EntryCandidate.score.desc(), EntryCandidate.updated_at.desc())
+            .all()
+        )
+        if not target_candidates:
+            return {
+                "snapshot_date": snapshot,
+                "symbols": norm_symbols,
+                "touched_count": 0,
+                "actionable_symbols": [],
+            }
+
+        # 复用当日全市场候选算截面特征（纯 DB 读取 + 内存，无外部网络 IO）
+        day_candidates = (
+            db.query(EntryCandidate)
+            .filter(
+                EntryCandidate.snapshot_date == snapshot,
+                EntryCandidate.stock_market == "CN",
+            )
+            .all()
+        )
+        cross_features = _build_cross_section_features(day_candidates or target_candidates)
+
+        # 复用当日已有市场环境快照，避免用 1-3 只票覆盖全市场 regime
+        existing_regime = (
+            db.query(MarketRegimeSnapshot)
+            .filter(
+                MarketRegimeSnapshot.snapshot_date == snapshot,
+                MarketRegimeSnapshot.market == "CN",
+            )
+            .first()
+        )
+        if existing_regime is not None:
+            regime_rows = {
+                "CN": {
+                    "regime": existing_regime.regime or "neutral",
+                    "regime_label": _regime_label(existing_regime.regime or "neutral"),
+                    "confidence": float(existing_regime.confidence or 0.0),
+                    "regime_score": float(existing_regime.regime_score or 0.0),
+                }
+            }
+        else:
+            regime_rows = _upsert_market_regime_snapshots(
+                db=db,
+                snapshot=snapshot,
+                candidates=day_candidates or target_candidates,
+            )
+
+        profile_map = get_strategy_profile_map()
+        news_metrics = _load_news_metrics(
+            db=db,
+            candidates=target_candidates,
+            lookback_hours=72,
+            max_rows=5000,
+        )
+
+        # 加载当日 CN 全部已有策略行：只更新目标标的，其余标的保留不动，用于统一重算组合约束和百分位
+        all_existing_rows = (
+            db.query(StrategySignalRun)
+            .filter(
+                StrategySignalRun.snapshot_date == snapshot,
+                StrategySignalRun.stock_market == "CN",
+            )
+            .all()
+        )
+        existing: dict[tuple[str, str, str], StrategySignalRun] = {}
+        dup_stale_ids: list[int] = []
+        for row in all_existing_rows:
+            sym = (row.stock_symbol or "").strip()
+            mkt = (row.stock_market or "CN").strip().upper() or "CN"
+            code = str(row.strategy_code or "")
+            if not sym:
+                if row.id is not None:
+                    dup_stale_ids.append(int(row.id))
+                continue
+            key = (sym, mkt, code)
+            prev = existing.get(key)
+            if prev is None:
+                existing[key] = row
+                continue
+            prev_ts = prev.updated_at.timestamp() if prev.updated_at else 0.0
+            row_ts = row.updated_at.timestamp() if row.updated_at else 0.0
+            if row_ts >= prev_ts:
+                if prev.id is not None:
+                    dup_stale_ids.append(int(prev.id))
+                existing[key] = row
+            elif row.id is not None:
+                dup_stale_ids.append(int(row.id))
+
+        if dup_stale_ids:
+            db.query(StrategySignalRun).filter(
+                StrategySignalRun.id.in_(sorted(set(dup_stale_ids)))
+            ).delete(synchronize_session=False)
+            db.flush()
+
+        touched_keys, touched_rows = _upsert_signal_rows_for_candidates(
+            db,
+            snapshot=snapshot,
+            candidates=target_candidates,
+            profile_map=profile_map,
+            regime_rows=regime_rows,
+            cross_features=cross_features,
+            news_metrics=news_metrics,
+            existing=existing,
+        )
+
+        # 清理仅属于目标标的、但策略映射已变化的旧行（绝不删除其他标的）
+        target_sym_set = {str(c.stock_symbol or "").strip() for c in target_candidates}
+        stale_target_ids = [
+            int(row.id)
+            for key, row in existing.items()
+            if row.id is not None and key[0] in target_sym_set and key not in touched_keys
+        ]
+        if stale_target_ids:
+            db.query(StrategySignalRun).filter(
+                StrategySignalRun.id.in_(sorted(set(stale_target_ids)))
+            ).delete(synchronize_session=False)
+            for key in list(existing.keys()):
+                if key[0] in target_sym_set and key not in touched_keys:
+                    existing.pop(key, None)
+
+        _apply_direct_news_constraint(rows=touched_rows)
+        all_rows = list(existing.values())
+        _apply_portfolio_constraints(rows=all_rows)
+        _normalize_actionable_rank(rows=all_rows)
+
+        phases = {"CN": market_phase("CN")}
+        _freeze_actionable_rows(
+            snapshot=snapshot,
+            rows=all_rows,
+            phases=phases,
+        )
+        db.commit()
+
+        # 同步因子与风险快照，让快车道新标的一落库就能在详情与风控面板完整展示
+        _sync_factor_and_risk_snapshots(
+            db=db,
+            snapshot=snapshot,
+            signals=all_rows,
+            markets=["CN"],
+        )
+        db.commit()
+
+        actionable_symbols = sorted(
+            {
+                str(r.stock_symbol or "").strip().upper()
+                for r in touched_rows
+                if bool(r.actionable) and str(r.stock_symbol or "").strip()
+            }
+        )
+        logger.info(
+            "[策略层] 事件快车道完成: snapshot=%s symbols=%s touched=%s actionable=%s",
+            snapshot,
+            norm_symbols,
+            len(touched_rows),
+            actionable_symbols,
+        )
+        return {
+            "snapshot_date": snapshot,
+            "symbols": norm_symbols,
+            "touched_count": len(touched_rows),
+            "actionable_symbols": actionable_symbols,
+        }
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
@@ -2051,7 +2377,7 @@ def list_strategy_signals(
         src = (source_pool or "").strip().lower()
         if src and src != "all":
             if src == "market_scan":
-                q = q.filter(StrategySignalRun.source_pool.in_(("market_scan", "mixed")))
+                q = q.filter(StrategySignalRun.source_pool.in_(("market_scan", "event_driven", "mixed")))
             elif src == "watchlist":
                 q = q.filter(StrategySignalRun.source_pool == "watchlist")
             else:
@@ -2097,7 +2423,7 @@ def list_strategy_signals(
         rows = (
             q.order_by(
                 case(
-                    (StrategySignalRun.source_pool == "market_scan", 0),
+                    (StrategySignalRun.source_pool.in_(("market_scan", "event_driven")), 0),
                     (StrategySignalRun.source_pool == "mixed", 1),
                     else_=2,
                 ),
@@ -2812,6 +3138,7 @@ def get_strategy_stats(*, days: int = 45) -> dict:
             "active_signals": 0,
             "watchlist_signals": 0,
             "market_scan_signals": 0,
+            "event_driven_signals": 0,
             "mixed_signals": 0,
         }
         if snapshot:
@@ -2833,17 +3160,27 @@ def get_strategy_stats(*, days: int = 45) -> dict:
                 key = f"{(mkt or 'CN').strip().upper()}:{(sym or '').strip()}"
                 slot = stocks.setdefault(
                     key,
-                    {"actionable": False, "market_scan": False, "mixed": False},
+                    {
+                        "actionable": False,
+                        "market_scan": False,
+                        "event_driven": False,
+                        "mixed": False,
+                    },
                 )
                 slot["actionable"] = slot["actionable"] or bool(actionable)
-                if (pool or "").strip() == "mixed":
+                pool_norm = (pool or "").strip()
+                if pool_norm == "mixed":
                     slot["mixed"] = True
                     slot["market_scan"] = True
-                elif (pool or "").strip() == "market_scan":
+                elif pool_norm == "market_scan":
+                    slot["market_scan"] = True
+                elif pool_norm == "event_driven":
+                    slot["event_driven"] = True
                     slot["market_scan"] = True
             total_signals = len(stocks)
             active_signals = sum(1 for s in stocks.values() if s["actionable"])
             market_scan = sum(1 for s in stocks.values() if s["market_scan"])
+            event_driven = sum(1 for s in stocks.values() if s["event_driven"])
             mixed = sum(1 for s in stocks.values() if s["mixed"])
             watchlist = max(0, int(total_signals) - int(market_scan))
             coverage = {
@@ -2854,6 +3191,7 @@ def get_strategy_stats(*, days: int = 45) -> dict:
                 "active_signals": int(active_signals),
                 "watchlist_signals": int(watchlist),
                 "market_scan_signals": int(market_scan),
+                "event_driven_signals": int(event_driven),
                 "mixed_signals": int(mixed),
                 "market_scan_share_pct": round((market_scan / total_signals * 100.0), 2)
                 if total_signals

@@ -6,6 +6,7 @@ import logging
 from typing import Any
 
 from src.platform.notifications.notifier import NotifierManager
+from src.platform.notifications.notify_policy import load_notify_policy
 from src.platform.scheduling import trading_calendar as calendar
 from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import (
@@ -93,7 +94,7 @@ def _build_notifier() -> NotifierManager | None:
             logger.debug("[模拟盘通知] 无可用通知渠道")
             return None
 
-        mgr = NotifierManager()
+        mgr = NotifierManager(policy=load_notify_policy(db))
         for ch in channels:
             mgr.add_channel(ch.type, ch.config or {})
         return mgr
@@ -108,13 +109,19 @@ def _build_notifier() -> NotifierManager | None:
 EXIT_REASON_LABELS = {
     "stop_loss": "止损",
     "target_price": "止盈",
+    "trailing_stop": "移动止损",
     "signal_reversal": "信号反转",
+    "news_bearish": "重大利空",
+    "time_stop": "时间止损",
     "manual": "手动平仓",
 }
 EXIT_REASON_LABELS_EN = {
     "stop_loss": "Stop loss",
     "target_price": "Take profit",
+    "trailing_stop": "Trailing stop",
     "signal_reversal": "Signal reversal",
+    "news_bearish": "Bearish news",
+    "time_stop": "Time stop",
     "manual": "Manual close",
 }
 
@@ -379,18 +386,52 @@ async def send_premarket_plan(*, markets: list[str] | None = None) -> None:
             if not account or not account.enabled:
                 return
 
-            from src.modules.paper_trading.paper_trading_engine import market_allocations_or_default
+            from src.modules.paper_trading.paper_trading_engine import (
+                allowed_signal_snapshot_dates,
+                market_allocations_or_default,
+                signal_entry_score,
+                signal_passes_entry_gate,
+            )
             alloc = market_allocations_or_default(account)
+            open_keys = {
+                (p.stock_market, p.stock_symbol)
+                for p in db.query(PaperTradingPosition)
+                .filter(PaperTradingPosition.status == "open")
+                .all()
+            }
             for market in calendar.eligible_markets(markets):
                 if alloc.get(market, 0.0) <= 0:
                     continue
-                signals = (db.query(StrategySignalRun).filter(
-                    StrategySignalRun.status == "active",
-                    StrategySignalRun.stock_market == market,
-                    StrategySignalRun.action.in_(["buy", "add"]),
-                    StrategySignalRun.entry_low.isnot(None),
-                    StrategySignalRun.entry_high.isnot(None),
-                ).order_by(StrategySignalRun.rank_score.desc()).all())
+                allowed_dates = allowed_signal_snapshot_dates(market)
+                if not allowed_dates:
+                    continue
+                raw_signals = (
+                    db.query(StrategySignalRun)
+                    .filter(
+                        StrategySignalRun.status == "active",
+                        StrategySignalRun.stock_market == market,
+                        StrategySignalRun.snapshot_date.in_(allowed_dates),
+                        StrategySignalRun.action.in_(["buy", "add"]),
+                        StrategySignalRun.entry_low.isnot(None),
+                        StrategySignalRun.entry_high.isnot(None),
+                    )
+                    .order_by(
+                        StrategySignalRun.snapshot_date.desc(),
+                        StrategySignalRun.rank_score.desc(),
+                    )
+                    .all()
+                )
+                # 对齐模拟盘入场门禁（允许盘前预演信号，排除已持仓与历史过期快照）
+                signals = [
+                    sig
+                    for sig in raw_signals
+                    if (sig.stock_market, sig.stock_symbol) not in open_keys
+                    and signal_passes_entry_gate(sig, allow_preview=True)[0]
+                ]
+                signals.sort(
+                    key=lambda s: (s.snapshot_date or "", signal_entry_score(s)),
+                    reverse=True,
+                )
                 title, body = _format_premarket_plan(signals, account, english=_report_is_english(),
                     funds=_account_funds(db, account))
                 day = calendar._resolve_date(calendar._to_market_code(market), None)

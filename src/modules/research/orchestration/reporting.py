@@ -88,6 +88,7 @@ def build_report(agent_name, research, *, securities=(), evidence=(), scope=(), 
     constraints = {"buying_power_unverified": tr("币种与结算购买力未核实", "Currency and settled buying power unverified"),
         "account_missing": tr("未配置交易账户", "No trading account configured"), "insufficient_funds": tr("账户可用资金不足", "Insufficient available funds"),
         "sellable_quantity_unverified": tr("可卖数量未核实", "Sellable quantity unverified"),
+        "insufficient_sellable_quantity": tr("可卖数量不足", "Insufficient sellable quantity"),
         "quote_unavailable_or_expired": tr("报价缺失或已过期", "Quote unavailable or expired"),
         "review_required": tr("需人工复核", "Human review required"), "research_incomplete": tr("研究尚未完成", "Research incomplete")}
     outlooks = {"bullish": tr("看多", "Bullish"), "neutral": tr("中性", "Neutral"), "bearish": tr("看空", "Bearish")}

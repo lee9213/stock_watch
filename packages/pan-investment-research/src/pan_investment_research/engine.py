@@ -115,10 +115,11 @@ class InvestmentResearch:
         self.graph = self._run_graph()
         self.fast_graph = build_fast_graph(self, State, Dependencies)
 
-    async def _model(self, role, payload, deps, *, messages=None, tools=None):
+    async def _model(self, role, payload, deps, *, messages=None, tools=None, prepared=None):
         reserve = (0 if role == "strategy" else 1) if deps.policy.graph == "intraday_fast" else {"manager": 3, "strategy": 2, "risk": 1, "decision": 0}.get(role, 4)
         schema = RoleReport.model_json_schema()
-        keys = [s["key"] for s in payload.get("input", {}).get("securities", [])] or [s.key for s in deps.prepared.securities]
+        scoped_prepared = prepared or deps.prepared
+        keys = [s["key"] for s in payload.get("input", {}).get("securities", [])] or [s.key for s in scoped_prepared.securities]
         for name in ("Claim", "Issue", "Recommendation", "SessionNote"):
             schema["$defs"][name]["properties"]["stock_key"]["enum"] = [*keys, "*"] if name == "Issue" else keys
         if role not in {"strategy", "decision"}:
@@ -139,7 +140,7 @@ class InvestmentResearch:
         schema["$defs"]["Recommendation"]["properties"]["quantity"] = {"type": "null", "default": None}
         schema["$defs"]["Recommendation"]["properties"]["execution_constraints"]["maxItems"] = 0
         sources = payload.get("input", {}).get("evidence", []) if role in {"technical", "flow", "events"} else [
-            e.model_dump(mode="json") for e in deps.prepared.evidence + [e for a in deps.artifacts.values() for e in a.evidence]]
+            e.model_dump(mode="json") for e in scoped_prepared.evidence + [e for a in deps.artifacts.values() for e in a.evidence]]
         source_ids = sorted({e["id"] for e in sources if e["domain"] != "portfolio" and e["stock_key"] in {*keys, "*"}})
         if source_ids:
             for name in ("Claim", "Recommendation", "SessionNote"):
@@ -241,28 +242,30 @@ class InvestmentResearch:
         if role in {"manager", "strategy", "risk", "decision"} and report.verdict in {"ready", "pass"} and report.issues:
             raise ValueError("ready/pass cannot leave unresolved issues")
 
-    async def _report(self, role, payload, deps, prepared=None):
-        reply, messages = await self._model(role, payload, deps)
+    async def _report(self, role, payload, deps, prepared=None, *, repair_key=None):
+        scoped_prepared = prepared or deps.prepared
+        reply, messages = await self._model(role, payload, deps, prepared=scoped_prepared)
+        budget_key = repair_key or role
         for attempt in range(2):
             try:
                 report = RoleReport.model_validate_json(strip_code_fence(reply.content))
-                evidence = (prepared or deps.prepared).evidence + [e for a in deps.artifacts.values() for e in a.evidence]
-                self._validate(report, prepared or deps.prepared, evidence, role)
+                evidence = scoped_prepared.evidence + [e for a in deps.artifacts.values() for e in a.evidence]
+                self._validate(report, scoped_prepared, evidence, role)
                 if role == "strategy":
-                    self._validate_session(report, prepared or deps.prepared, deps.policy.profile, evidence)
+                    self._validate_session(report, scoped_prepared, deps.policy.profile, evidence)
                 if role == "decision" and trade_fingerprint(payload["plan"]) != trade_fingerprint(
                     [r.model_dump(mode="json") for r in report.recommendations]
                 ):
                     raise ValueError("final decision changed the approved plan")
                 return report, reply.model
             except ValueError as exc:
-                if attempt or role in deps.repaired:
+                if attempt or budget_key in deps.repaired:
                     raise
-                deps.repaired.add(role)
+                deps.repaired.add(budget_key)
                 messages += [{"role": "assistant", "content": reply.content},
                              {"role": "user", "content": f"Repair this contract error without adding facts: {exc} "
                               "Return only the raw JSON object matching the schema; no Markdown fences or commentary."}]
-                reply, _ = await self._model(role, payload, deps, messages=messages)
+                reply, _ = await self._model(role, payload, deps, messages=messages, prepared=scoped_prepared)
 
     def _validate_session(self, report, prepared, profile, visible_evidence):
         if profile == "intraday":
@@ -417,8 +420,9 @@ class InvestmentResearch:
             if deps.policy.debate_on == "material" and not (any(s.material for s in deps.prepared.signals if s.stock_key in {x["key"] for x in state["prepared"]["securities"]}) or any(a["report"].get("debate_requested") for a in active_artifacts(state["artifacts"]).values())):
                 return {}
             async def position(role):
+                key = f"{state.get('group', 'portfolio')}/{state.get('epoch', 0)}/{role}"
                 report, model = await self._report(role, {"reports": active_artifacts(state["artifacts"])}, deps,
-                                                   ResearchInput.model_validate(state["prepared"]))
+                                                   ResearchInput.model_validate(state["prepared"]), repair_key=key)
                 return self._store(state, role, report, model, deps)["artifacts"]
             tasks = [asyncio.create_task(position(role)) for role in ("bull", "bear")]
             try:
@@ -433,8 +437,9 @@ class InvestmentResearch:
         async def manager(state, runtime: Runtime[Dependencies]):
             deps = runtime.context
             active = active_artifacts(state["artifacts"])
+            key = f"{state.get('group', 'portfolio')}/{state.get('epoch', 0)}/manager"
             report, model = await self._report("manager", {"reports": active,
-                "issues": state.get("issues", [])}, deps, ResearchInput.model_validate(state["prepared"]))
+                "issues": state.get("issues", [])}, deps, ResearchInput.model_validate(state["prepared"]), repair_key=key)
             known = {c["id"] for a in active.values() for c in a["report"]["claims"]}
             if not set(report.accepted_claim_ids) <= known:
                 raise ValueError("manager accepted an unknown claim")
@@ -449,8 +454,10 @@ class InvestmentResearch:
                 respondent = next((i.respondent for i in report.issues if i.respondent), None)
                 if not respondent:
                     raise ValueError("rebuttal needs an identified respondent")
+                scoped_prepared = ResearchInput.model_validate(state["prepared"])
+                key = f"{state.get('group', 'portfolio')}/{epoch}/{respondent}"
                 response, model = await self._report(respondent, {"reports": active_artifacts(state["artifacts"]),
-                    "questions": [i.model_dump() for i in report.issues]}, deps)
+                    "questions": [i.model_dump() for i in report.issues]}, deps, scoped_prepared, repair_key=key)
                 return {**self._store({**state, "epoch": epoch}, respondent, response, model, deps), "epoch": epoch}
             if not report.issues:
                 raise ValueError("evidence request needs a concrete issue")
@@ -515,7 +522,8 @@ class InvestmentResearch:
                 sources = {e.id: e for e in deps.prepared.evidence}
                 sources.update({e.id: e for a in deps.artifacts.values() for e in a.evidence})
                 payload["cited_evidence"] = [sources[i].model_dump(mode="json") for i in sorted(requested)]
-            report, model = await self._report(role, payload, deps)
+            repair_key = f"{state.get('group', 'portfolio')}/{state.get('epoch', 0)}/{role}"
+            report, model = await self._report(role, payload, deps, repair_key=repair_key)
             if role in {"strategy", "decision"}:
                 if role == "strategy":
                     report.recommendations = [r.model_copy(update={"execution_status": "not_applicable" if r.action in {"watch", "hold", "avoid"} else "blocked" if r.review_required else "conditional"}) for r in report.recommendations]
@@ -541,6 +549,13 @@ class InvestmentResearch:
             deps = runtime.context
             # A plan-only revision needs strategy, risk and decision, without new experts.
             await deps.budget.use_feedback(reserve=5 if state["verdict"] == "evidence_needed" else 2)
+            # Subgraph patches advance group-local epochs without modifying outer state["epoch"];
+            # advance strictly past all existing artifacts so artifact identities never collide.
+            max_existing_epoch = max(
+                (a.get("epoch", 0) for a in state.get("artifacts", {}).values()),
+                default=0,
+            )
+            next_epoch = max(state.get("epoch", 0), max_existing_epoch) + 1
             if state["verdict"] == "evidence_needed":
                 # A patch re-runs only the responsible expert and its research manager.
                 if not state["issues"]:
@@ -553,18 +568,25 @@ class InvestmentResearch:
                         continue
                     prepared = deps.prepared.model_copy(update={"securities": stocks,
                         "evidence": [e for e in deps.prepared.evidence if e.stock_key in keys or e.stock_key == "*"]})
+                    group_id = str(index // deps.policy.max_group_size)
                     current = {**state, "prepared": prepared.model_dump(mode="json"),
-                               "group": str(index // deps.policy.max_group_size), "epoch": state.get("epoch", 0) + 1,
+                               "group": group_id, "epoch": next_epoch,
                                "issues": issues, "messages": [], "rounds": 0}
                     for domain in sorted({i["domain"] for i in issues}):
                         result = await self.expert_graph.ainvoke({**current, "role": domain}, context=deps)
                         state = {**state, "artifacts": merge_artifacts(state["artifacts"], result["artifacts"])}
                     active = {k: a for k, a in active_artifacts(state["artifacts"]).items() if k.startswith(current["group"] + "/")}
-                    report, model = await self._report("manager", {"reports": active, "issues": issues}, deps, prepared)
+                    report, model = await self._report(
+                        "manager",
+                        {"reports": active, "issues": issues},
+                        deps,
+                        prepared,
+                        repair_key=f"{group_id}/{next_epoch}/manager",
+                    )
                     if report.verdict not in {"ready", "pass"}:
                         raise ValueError("risk patch left unresolved research")
                     state["artifacts"] = merge_artifacts(state["artifacts"], self._store(current, "manager", report, model, deps)["artifacts"])
-            return {"epoch": state.get("epoch", 0) + 1, "artifacts": state["artifacts"]}
+            return {"epoch": next_epoch, "artifacts": state["artifacts"]}
 
         graph.add_node("dispatch", dispatch)
         graph.add_node("research", research)
@@ -639,6 +661,8 @@ def constrain_execution(prepared, recommendations):
                     limits.append("insufficient_funds")
             elif stock.sellable_quantity is None:
                 limits.append("sellable_quantity_unverified")
+            elif stock.sellable_quantity <= 0:
+                limits.append("insufficient_sellable_quantity")
         limits = list(dict.fromkeys(limits))
         trades = rec.action in {"buy", "add", "reduce", "sell"}
         status = ("blocked" if limits or rec.execution_status == "blocked" else "conditional") if trades else "not_applicable"

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -46,6 +47,31 @@ __all__ = [
 
 DEFAULT_CHANGE_PCT_THRESHOLD = 5.0
 DEFAULT_COOLDOWN_HOURS = 24
+
+# 进程级运行中去重与后台 Task 强引用：
+# 1) 一次 TA 9-Agent 分析耗时 5~30 分钟才会写 AnalysisHistory，落库前仅靠冷却表拦不住重复触发；
+# 2) Python 3.13 仅弱引用活跃 asyncio.Task，未持有引用可能被 GC 提前回收。
+_INFLIGHT_LOCK = threading.Lock()
+_INFLIGHT_SYMBOLS: set[str] = set()
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _is_inflight(stock_symbol: str) -> bool:
+    with _INFLIGHT_LOCK:
+        return stock_symbol in _INFLIGHT_SYMBOLS
+
+
+def _try_acquire_inflight(stock_symbol: str) -> bool:
+    with _INFLIGHT_LOCK:
+        if stock_symbol in _INFLIGHT_SYMBOLS:
+            return False
+        _INFLIGHT_SYMBOLS.add(stock_symbol)
+        return True
+
+
+def _release_inflight(stock_symbol: str) -> None:
+    with _INFLIGHT_LOCK:
+        _INFLIGHT_SYMBOLS.discard(stock_symbol)
 
 
 def _read_auto_trigger_config(db: Session) -> dict | None:
@@ -108,6 +134,9 @@ def should_auto_trigger(
         if abs(change_pct) < cfg["change_pct_threshold"]:
             return False, f"涨跌幅 {change_pct:+.2f}% 未达阈值 {cfg['change_pct_threshold']}%"
 
+        if _is_inflight(stock_symbol):
+            return False, "已有 TradingAgents 深度分析正在运行中"
+
         if _within_cooldown(db, stock_symbol, cfg["cooldown_hours"]):
             return False, f"冷却中(最近 {cfg['cooldown_hours']}h 已触发过)"
 
@@ -124,7 +153,7 @@ def fire_and_forget_trigger(stock: Any, source_agent: str = "intraday_monitor") 
         source_agent: 触发源 agent 名(用于日志/trace_id)
 
     Returns:
-        trace_id 或 None(触发失败)
+        trace_id 或 None(触发失败或该股正在运行中)
     """
     import time as _time
 
@@ -136,6 +165,10 @@ def fire_and_forget_trigger(stock: Any, source_agent: str = "intraday_monitor") 
 
     symbol = getattr(stock, "symbol", None)
     if not symbol:
+        return None
+
+    if not _try_acquire_inflight(symbol):
+        logger.info(f"[auto_trigger] {symbol} 已有运行中的 TA 深度分析,跳过重复触发")
         return None
 
     trace_id = f"auto-{source_agent}-{symbol}-{int(_time.time() * 1000)}"
@@ -158,20 +191,25 @@ def fire_and_forget_trigger(stock: Any, source_agent: str = "intraday_monitor") 
             logger.info(f"[auto_trigger] TA 联动触发完成 - {symbol} (trace={trace_id})")
         except Exception:
             logger.exception(f"[auto_trigger] TA 联动触发失败 - {symbol}")
+        finally:
+            _release_inflight(symbol)
 
     try:
         # 优先在当前事件循环 schedule;无 loop 则起新线程兜底
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            asyncio.create_task(_run())
-        else:
-            import threading
+        loop = asyncio.get_running_loop()
+        task = loop.create_task(_run())
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
+    except RuntimeError:
+        try:
             t = threading.Thread(target=lambda: asyncio.run(_run()), daemon=True)
             t.start()
-    except RuntimeError:
-        import threading
-        t = threading.Thread(target=lambda: asyncio.run(_run()), daemon=True)
-        t.start()
+        except Exception:
+            _release_inflight(symbol)
+            raise
+    except Exception:
+        _release_inflight(symbol)
+        raise
 
     return trace_id
 
@@ -441,7 +479,9 @@ def build_history_comparison(
         for n_days in (1, 5, 20):
             close_n = _find_close_after_n_trading_days(sorted_dates, base_date, n_days, klines_by_date)
             ret[n_days] = (
-                round((close_n - base_close) / base_close * 100, 2) if close_n is not None else None
+                round((close_n - base_close) / base_close * 100, 2)
+                if close_n is not None and base_close and base_close > 0
+                else None
             )
 
         items.append({

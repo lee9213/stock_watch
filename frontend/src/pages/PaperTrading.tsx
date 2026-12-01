@@ -1,6 +1,7 @@
 import { useConfirm } from '@panwatch/base-ui/components/ui/confirm-dialog'
 import { localDateForInstant } from '@panwatch/base-ui'
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
+import { useIntradayAutoRefresh } from '@/hooks/use-intraday-auto-refresh'
 import { RefreshCw, Power, RotateCcw, X, TrendingUp, TrendingDown, Trophy, BarChart3, Wallet, Activity, Play, Bell, SlidersHorizontal } from 'lucide-react'
 import {
   paperTradingApi,
@@ -148,19 +149,45 @@ export default function PaperTradingPage() {
   const [notifyTesting, setNotifyTesting] = useState(false)
 
   const [refreshVersion, setRefreshVersion] = useState(0)
-  const loadData = useCallback(() => { setRefreshVersion(value => value + 1) }, [])
+  const [silentVersion, setSilentVersion] = useState(0)
+  const prevMarketRef = useRef<MarketView>(marketView)
+  const prevRefreshRef = useRef<number>(refreshVersion)
+  const prevTradesKeyRef = useRef<string>(`${marketView}:${tradesPage}:${refreshVersion}`)
+  const loadData = useCallback(() => {
+    setRefreshVersion(value => value + 1)
+  }, [])
+  const loadDataSilent = useCallback(() => {
+    setSilentVersion(value => value + 1)
+  }, [])
+
+  // 盘中每 30 秒静默刷新账户净值、持仓与成交记录（切后台自动暂停，不闪屏、不打断弹窗）
+  useIntradayAutoRefresh(
+    () => {
+      if (loading || scanning || notifyOpen || configOpen) return
+      loadDataSilent()
+    },
+    { intervalMs: 30_000 },
+  )
 
   useEffect(() => {
     let cancelled = false
+    const silent =
+      prevMarketRef.current === marketView &&
+      prevRefreshRef.current === refreshVersion &&
+      silentVersion > 0
+    prevMarketRef.current = marketView
+    prevRefreshRef.current = refreshVersion
     const mkt = marketView === 'ALL' ? undefined : marketView
-    setLoading(true)
-    setAccount(null)
-    setPositions([])
-    setEquityCurve([])
-    setStrategyPerf([])
+    if (!silent) {
+      setLoading(true)
+      setAccount(null)
+      setPositions([])
+      setEquityCurve([])
+      setStrategyPerf([])
+    }
     const publish = <T,>(setter: (value: T) => void) => (value: T) => { if (!cancelled) setter(value) }
     void Promise.allSettled([
-      paperTradingApi.getAccount(mkt).then(publish(setAccount)).finally(() => { if (!cancelled) setLoading(false) }),
+      paperTradingApi.getAccount(mkt).then(publish(setAccount)).finally(() => { if (!cancelled && !silent) setLoading(false) }),
       paperTradingApi.listPositions('open', mkt).then(publish(setPositions)),
       paperTradingApi.getMetrics(mkt).then(metrics => {
         if (cancelled) return
@@ -168,23 +195,28 @@ export default function PaperTradingPage() {
         setStrategyPerf(metrics.strategy_performance || [])
       }),
     ]).then(results => {
-      if (!cancelled && results.some(result => result.status === 'rejected')) toast(message('loadFailed'), 'error')
+      if (!cancelled && !silent && results.some(result => result.status === 'rejected')) toast(message('loadFailed'), 'error')
     })
     return () => { cancelled = true }
-  }, [marketView, refreshVersion])
+  }, [marketView, refreshVersion, silentVersion])
 
   useEffect(() => {
     let cancelled = false
+    const key = `${marketView}:${tradesPage}:${refreshVersion}`
+    const silent = prevTradesKeyRef.current === key && silentVersion > 0
+    prevTradesKeyRef.current = key
     const mkt = marketView === 'ALL' ? undefined : marketView
-    setTrades([])
-    setTradesTotal(0)
+    if (!silent) {
+      setTrades([])
+      setTradesTotal(0)
+    }
     void paperTradingApi.listTrades(tradesPageSize, tradesPage * tradesPageSize, mkt).then(data => {
       if (cancelled) return
       setTrades(data.items)
       setTradesTotal(data.total)
-    }).catch(() => { if (!cancelled) toast(message('loadFailed'), 'error') })
+    }).catch(() => { if (!cancelled && !silent) toast(message('loadFailed'), 'error') })
     return () => { cancelled = true }
-  }, [marketView, tradesPage, refreshVersion])
+  }, [marketView, tradesPage, refreshVersion, silentVersion])
 
   const handleToggle = async () => {
     if (!account) return

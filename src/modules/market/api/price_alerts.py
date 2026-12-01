@@ -172,7 +172,13 @@ def toggle_alert_rule(rule_id: int, body: ToggleBody, db: Session = Depends(get_
     row = db.query(PriceAlertRule).filter(PriceAlertRule.id == rule_id).first()
     if not row:
         raise api_error(404, "price_alert_not_found", "规则不存在")
+    was_enabled = bool(row.enabled)
     row.enabled = bool(body.enabled)
+    # 单次提醒被触发自动停用后，用户手动重新启用应重置触发状态，否则会被 once_triggered 永久拦截
+    if row.enabled and not was_enabled and row.repeat_mode == "once":
+        row.last_trigger_at = None
+        row.trigger_count_today = 0
+        row.trigger_date = ""
     db.commit()
     db.refresh(row)
     return _to_response(row)

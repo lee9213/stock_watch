@@ -255,7 +255,7 @@ def get_strategy_signal_list(
     min_score: float = Query(0, ge=0, le=100),
     limit: int = Query(50, ge=1, le=500),
     snapshot_date: str = Query("", description="快照日期 YYYY-MM-DD，默认最新"),
-    source_pool: str = Query("", description="来源池: market_scan/watchlist/mixed/all"),
+    source_pool: str = Query("", description="来源池: market_scan/event_driven/watchlist/mixed/all"),
     holding: str = Query("", description="持仓过滤: held/unheld/all"),
     strategy_code: str = Query("", description="策略代码"),
     risk_level: str = Query("", description="风险等级: low/medium/high/all"),
@@ -316,7 +316,7 @@ def refresh_strategy_signal_list(
     snapshot_date: str = Query("", description="指定快照日期，不传则用最新"),
     max_inputs: int = Query(500, ge=20, le=2000),
     market_scan_limit: int = Query(80, ge=20, le=500),
-    max_kline_symbols: int = Query(72, ge=0, le=300),
+    max_kline_symbols: int = Query(100, ge=0, le=300),
     limit_candidates: int = Query(2000, ge=50, le=10000),
     wait: bool = Query(False, description="是否同步等待刷新完成（默认后台执行）"),
 ):

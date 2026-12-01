@@ -291,6 +291,9 @@ export default function StocksPage() {
     }
   }
   const searchTimer = useRef<ReturnType<typeof setTimeout>>()
+  const searchSeqRef = useRef(0)
+  const quotesInFlightRef = useRef(0)
+  const schedulePreviewRequestedRef = useRef<Set<string>>(new Set())
   const dropdownRef = useRef<HTMLDivElement>(null)
 
   const buildQuoteItems = useCallback((): QuoteRequestItem[] => {
@@ -387,6 +390,8 @@ export default function StocksPage() {
       statuses.some(status => status.code === item.market && status.is_trading))
     if (items.length === 0) return
 
+    // 自动与手动刷新可能重叠，只有最后一个请求结束才关 loading。
+    quotesInFlightRef.current += 1
     setQuotesLoading(true)
     try {
       const data = await requestQuotes(items, signal)
@@ -395,7 +400,8 @@ export default function StocksPage() {
         setLastRefreshTime(new Date())
       }
     } finally {
-      setQuotesLoading(false)
+      quotesInFlightRef.current -= 1
+      if (quotesInFlightRef.current === 0) setQuotesLoading(false)
     }
   }, [buildQuoteItems, requestQuotes])
 
@@ -703,42 +709,36 @@ export default function StocksPage() {
       if (eff) schedules.set(`${agent.name}|${agentDialogStock?.market}|${eff}`, { schedule: eff, agent: agent.name })
     }
 
-    const toFetch = Array.from(schedules.keys()).filter(s => !schedulePreviewCache[s] && !schedulePreviewLoading[s])
+    // 已请求过的 key 记在 ref 里：放进依赖会让「标记 loading」再次触发本 effect，
+    // cleanup 把进行中的请求判为取消，结果和 loading 复位都会被丢掉。
+    const toFetch = Array.from(schedules.keys()).filter(s => !schedulePreviewRequestedRef.current.has(s))
     if (toFetch.length === 0) return
+    for (const s of toFetch) schedulePreviewRequestedRef.current.add(s)
 
-    let cancelled = false
-    ;(async () => {
-      // Mark loading
+    setSchedulePreviewLoading(prev => {
+      const next = { ...prev }
+      for (const s of toFetch) next[s] = true
+      return next
+    })
+    void (async () => {
+      const pairs = await Promise.all(toFetch.map(async s => {
+        try {
+          const plan = schedules.get(s)!
+          const p = await fetchAPI<SchedulePreview>(`/agents/schedule/preview?schedule=${encodeURIComponent(plan.schedule)}&agent_name=${encodeURIComponent(plan.agent)}&market=${agentDialogStock.market}&count=5`)
+          return [s, p] as const
+        } catch (e) {
+          const msg = e instanceof Error ? e.message : stockT('stocksPage.messages.previewFailed')
+          return [s, { error: msg }] as const
+        }
+      }))
+      setSchedulePreviewCache(prev => ({ ...prev, ...Object.fromEntries(pairs) }))
       setSchedulePreviewLoading(prev => {
         const next = { ...prev }
-        for (const s of toFetch) next[s] = true
+        for (const s of toFetch) next[s] = false
         return next
       })
-      try {
-        const pairs = await Promise.all(toFetch.map(async s => {
-          try {
-            const plan = schedules.get(s)!
-            const p = await fetchAPI<SchedulePreview>(`/agents/schedule/preview?schedule=${encodeURIComponent(plan.schedule)}&agent_name=${encodeURIComponent(plan.agent)}&market=${agentDialogStock.market}&count=5`)
-            return [s, p] as const
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : stockT('stocksPage.messages.previewFailed')
-            return [s, { error: msg }] as const
-          }
-        }))
-        if (cancelled) return
-        setSchedulePreviewCache(prev => ({ ...prev, ...Object.fromEntries(pairs) }))
-      } finally {
-        if (cancelled) return
-        setSchedulePreviewLoading(prev => {
-          const next = { ...prev }
-          for (const s of toFetch) next[s] = false
-          return next
-        })
-      }
     })()
-
-    return () => { cancelled = true }
-  }, [agentDialogStock, agents, schedulePreviewCache, schedulePreviewLoading])
+  }, [agentDialogStock, agents, stockT])
 
   useQuoteRefresh(autoRefresh, refreshInterval, refreshQuotes)
 
@@ -757,15 +757,21 @@ export default function StocksPage() {
 
   // ========== Stock handlers ==========
   const doSearch = async (q: string, market: string = searchMarket) => {
-    if (q.length < 1) { setSearchResults([]); setShowDropdown(false); return }
+    // 序号防乱序：慢返回的旧查询不能覆盖新关键词的结果。
+    const seq = ++searchSeqRef.current
+    if (q.length < 1) { setSearchResults([]); setShowDropdown(false); setSearching(false); return }
     setSearching(true)
     try {
       const marketParam = market ? `&market=${market}` : ''
       const results = await fetchAPI<SearchResult[]>(`/stocks/search?q=${encodeURIComponent(q)}${marketParam}`)
+      if (seq !== searchSeqRef.current) return
       setSearchResults(results)
       setShowDropdown(results.length > 0)
-    } catch { setSearchResults([]) }
-    finally { setSearching(false) }
+    } catch {
+      if (seq === searchSeqRef.current) setSearchResults([])
+    } finally {
+      if (seq === searchSeqRef.current) setSearching(false)
+    }
   }
 
   const handleSearchInput = (value: string) => {

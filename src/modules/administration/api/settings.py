@@ -58,6 +58,7 @@ SETTING_DESCRIPTIONS = {
     "notify_dedupe_ttl_overrides": "通知幂等窗口覆盖（JSON，空为默认）",
     "stock_link_platform": "股票链接平台（点击股票代码跳转的行情网站）",
     "panwatch_base_url": "PanWatch 公开访问地址（用于通知里的分析详情页链接，如 https://panwatch.example.com）",
+    "news_analysis_model_id": "事件驱动新闻分析专用极速模型（留空则跟随全局默认模型，切换 Flash/Mini 小模型可大幅压缩盘中分析延迟）",
 }
 
 SETTING_KEYS = list(SETTING_DESCRIPTIONS.keys())
@@ -74,6 +75,7 @@ def _get_env_defaults() -> dict[str, str]:
         "notify_dedupe_ttl_overrides": s.notify_dedupe_ttl_overrides,
         "stock_link_platform": "xueqiu",
         "panwatch_base_url": os.getenv("PANWATCH_BASE_URL", ""),
+        "news_analysis_model_id": os.getenv("NEWS_ANALYSIS_MODEL_ID", ""),
     }
 
 
@@ -193,6 +195,31 @@ def update_setting(key: str, update: SettingUpdate, db: Session = Depends(get_db
         raise api_error(400, "onboarding_progress_readonly", "引导进度由实际操作记录")
     if key == "ui_language" and update.value not in {"zh-CN", "en-US"}:
         raise api_error(400, "ui_language_invalid", "界面语言仅支持 zh-CN 或 en-US")
+    if key == "notify_quiet_hours":
+        from src.platform.notifications.notify_policy import validate_quiet_hours
+
+        try:
+            validate_quiet_hours(update.value)
+        except ValueError:
+            raise api_error(
+                400,
+                "notify_quiet_hours_invalid",
+                "静默时段格式应为 HH:MM-HH:MM（如 23:00-07:00）或留空",
+            )
+    if key == "news_analysis_model_id":
+        raw_mid = (update.value or "").strip()
+        if raw_mid:
+            from src.platform.persistence.models import AIModel
+
+            try:
+                mid = int(raw_mid)
+            except ValueError:
+                raise api_error(400, "news_analysis_model_invalid", "新闻分析模型 ID 必须为正整数或留空")
+            if mid <= 0 or db.query(AIModel).filter(AIModel.id == mid).first() is None:
+                raise api_error(400, "news_analysis_model_not_found", "所选新闻分析模型不存在")
+            update.value = str(mid)
+        else:
+            update.value = ""
     setting = db.query(AppSettings).filter(AppSettings.key == key).first()
     if not setting:
         desc = SETTING_DESCRIPTIONS.get(key, "")
@@ -209,6 +236,13 @@ def update_setting(key: str, update: SettingUpdate, db: Session = Depends(get_db
         try:
             from server import apply_proxy_env
             apply_proxy_env(update.value)
+        except Exception:
+            pass
+    elif key == "news_analysis_model_id":
+        try:
+            from src.modules.market.news_flow_scheduler import invalidate_analysis_client_cache
+
+            invalidate_analysis_client_cache()
         except Exception:
             pass
 

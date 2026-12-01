@@ -350,7 +350,7 @@ export const recommendationsApi = {
     limit?: number
     refresh?: boolean
     snapshot_date?: string
-    source?: 'market_scan' | 'watchlist' | 'mixed' | 'all'
+    source?: 'market_scan' | 'event_driven' | 'watchlist' | 'mixed' | 'all'
     holding?: 'held' | 'unheld' | 'all'
     strategy?: string
     timeoutMs?: number
@@ -404,7 +404,7 @@ export const recommendationsApi = {
     min_score?: number
     limit?: number
     snapshot_date?: string
-    source_pool?: 'market_scan' | 'watchlist' | 'mixed' | 'all'
+    source_pool?: 'market_scan' | 'event_driven' | 'watchlist' | 'mixed' | 'all'
     holding?: 'held' | 'unheld' | 'all'
     strategy_code?: string
     risk_level?: 'low' | 'medium' | 'high' | 'all'

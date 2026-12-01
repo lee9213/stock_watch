@@ -477,12 +477,15 @@ def maybe_emit_paper_trading_signal(
             )
             .first()
         )
+        conf = float(confidence or 5.0)
         if existing:
             existing.action = action
             existing.action_label = DECISION_LABEL_MAP.get(action, "买入")
             existing.signal = signal_text[:500]
             existing.reason = reason[:1000]
-            existing.confidence = confidence
+            existing.score = conf
+            existing.rank_score = conf * 10
+            existing.confidence = conf / 10
             existing.entry_low = entry_low
             existing.entry_high = entry_high
             existing.stop_loss = stop_loss
@@ -499,9 +502,9 @@ def maybe_emit_paper_trading_signal(
                 strategy_version="v1",
                 risk_level="medium",
                 source_pool="watchlist",
-                score=float(confidence or 5.0),
-                rank_score=float(confidence or 5.0) * 10,  # 给个偏向中等的分数
-                confidence=float(confidence or 5.0) / 10,
+                score=conf,
+                rank_score=conf * 10,  # 给个偏向中等的分数
+                confidence=conf / 10,
                 status="active",
                 action=action,
                 action_label=DECISION_LABEL_MAP.get(action, "买入"),

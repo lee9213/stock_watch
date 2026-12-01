@@ -114,12 +114,13 @@ ENV DOCKER=1
 # 默认时区（可在 docker run 时用 -e TZ=... 覆盖）
 ENV TZ=Asia/Shanghai
 
-# 暴露端口（保持 8000 不变，避免影响存量用户升级）
+# 暴露端口（保持 8000 不变，避免影响存量用户升级；可通过 PORT 环境变量调整）
+ENV PORT=8000
 EXPOSE 8000
 
-# 健康检查（使用 Python）
+# 健康检查（使用 Python，并显式绕过 HTTP_PROXY 避免代理阻断容器内本机探活）
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health')" || exit 1
+    CMD python -c "import os, urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({})); opener.open(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/api/health', timeout=5)" || exit 1
 
 # 启动命令
 CMD ["python", "server.py"]

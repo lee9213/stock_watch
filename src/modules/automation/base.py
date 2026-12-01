@@ -7,7 +7,11 @@ from src.platform.ai.ai_client import AIClient
 from src.platform.notifications.notifier import NotifierManager
 from src.platform.runtime.config import AppConfig, StockConfig
 from src.platform.marketdata.models import MarketCode
-from src.platform.notifications.notify_dedupe import build_notify_dedupe_key, check_and_mark_notify
+from src.platform.notifications.notify_dedupe import (
+    build_notify_dedupe_key,
+    claim_notify_slot,
+    release_notify_slot,
+)
 from src.platform.notifications.notify_policy import NotifyPolicy
 from src.platform.observability.log_context import log_context
 
@@ -304,17 +308,17 @@ class BaseAgent(ABC):
                         pass
 
                 # Global notification dedupe (idempotency):
-                # avoids repeated pushes when an agent is triggered multiple times.
+                # 原子占位后再发送，避免并发触发同时通过检查后重复推送；
+                # 发送被静默跳过、失败或抛异常时释放占位。
                 ttl = self._notify_dedupe_ttl_minutes(context)
                 dedupe_key = build_notify_dedupe_key(
                     self.name, result.title, result.notify_content or result.content
                 )
                 scope = f"__notify__:{dedupe_key}"
-                allowed = check_and_mark_notify(
+                allowed, claim = claim_notify_slot(
                     agent_name=self.name,
                     scope=scope,
                     ttl_minutes=ttl,
-                    mark=False,
                 )
                 if not allowed:
                     with log_context(
@@ -331,12 +335,17 @@ class BaseAgent(ABC):
 
                 with log_context(event="notify_send", notify_status="attempted"):
                     logger.info(f"Agent [{self.display_name}] 开始发送通知")
-                notify_result = await context.notifier.notify_with_result(
-                    result.title,
-                    result.notify_content or result.content,
-                    result.images,
-                )
+                try:
+                    notify_result = await context.notifier.notify_with_result(
+                        result.title,
+                        result.notify_content or result.content,
+                        result.images,
+                    )
+                except Exception:
+                    release_notify_slot(claim)
+                    raise
                 if notify_result.get("skipped"):
+                    release_notify_slot(claim)
                     with log_context(
                         event="notify_skipped",
                         notify_status="skipped",
@@ -356,14 +365,8 @@ class BaseAgent(ABC):
                         notify_status="sent",
                     ):
                         logger.info(f"Agent [{self.display_name}] 通知已发送")
-                    # Mark dedupe only after a successful send.
-                    check_and_mark_notify(
-                        agent_name=self.name,
-                        scope=scope,
-                        ttl_minutes=ttl,
-                        mark=True,
-                    )
                 else:
+                    release_notify_slot(claim)
                     notify_error = notify_result.get("error") or "未知错误"
                     with log_context(
                         event="notify_failed",

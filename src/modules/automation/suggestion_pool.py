@@ -129,7 +129,10 @@ def save_suggestion(
 
                 if same_key and (now - latest_created) <= window:
                     # Extend expiry (keep the first message to avoid churn).
-                    if not latest.expires_at or latest.expires_at < expires_at:
+                    latest_expires = latest.expires_at
+                    if latest_expires is not None and latest_expires.tzinfo is None:
+                        latest_expires = latest_expires.replace(tzinfo=timezone.utc)
+                    if latest_expires is None or latest_expires < expires_at:
                         latest.expires_at = expires_at
                     if not (latest.stock_name or "") and stock_name:
                         latest.stock_name = stock_name
@@ -239,13 +242,23 @@ def get_latest_suggestions(
     """
     db = SessionLocal()
     try:
-        subquery = (
+        now = utc_now()
+        subquery_q = (
             db.query(
                 StockSuggestion.stock_symbol,
                 StockSuggestion.stock_market,
                 func.max(StockSuggestion.id).label("max_id"),
             )
             .filter(StockSuggestion.agent_name.notin_(RETIRED_AGENT_NAMES))
+        )
+        if not include_expired:
+            # 先过滤未过期记录再取最新 id，避免已过期的短有效期建议遮蔽仍在有效期内的旧建议
+            subquery_q = subquery_q.filter(
+                (StockSuggestion.expires_at == None)
+                | (StockSuggestion.expires_at > now)
+            )
+        subquery = (
+            subquery_q
             .group_by(StockSuggestion.stock_symbol, StockSuggestion.stock_market)
             .subquery()
         )
@@ -283,7 +296,6 @@ def get_latest_suggestions(
         elif stock_symbols:
             query = query.filter(StockSuggestion.stock_symbol.in_(stock_symbols))
 
-        now = utc_now()
         if not include_expired:
             query = query.filter(
                 (StockSuggestion.expires_at == None)

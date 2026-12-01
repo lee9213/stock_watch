@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -1211,40 +1212,9 @@ def resolve_notify_channels(
 
 def _build_notifier(channels: list[NotifyChannel]) -> NotifierManager:
     """根据解析后的渠道列表构建 NotifierManager"""
-    settings = Settings()
-    # allow UI override via app_settings
-    quiet_hours = _get_app_setting("notify_quiet_hours") or settings.notify_quiet_hours
-    retry_attempts_raw = _get_app_setting("notify_retry_attempts")
-    backoff_raw = _get_app_setting("notify_retry_backoff_seconds")
-    overrides_raw = (
-        _get_app_setting("notify_dedupe_ttl_overrides")
-        or settings.notify_dedupe_ttl_overrides
-    )
+    from src.platform.notifications.notify_policy import load_notify_policy
 
-    try:
-        retry_attempts = (
-            int(retry_attempts_raw)
-            if retry_attempts_raw
-            else settings.notify_retry_attempts
-        )
-    except Exception:
-        retry_attempts = settings.notify_retry_attempts
-    try:
-        retry_backoff_seconds = (
-            float(backoff_raw) if backoff_raw else settings.notify_retry_backoff_seconds
-        )
-    except Exception:
-        retry_backoff_seconds = settings.notify_retry_backoff_seconds
-
-    from src.platform.notifications.notify_policy import NotifyPolicy, parse_dedupe_overrides
-
-    policy = NotifyPolicy(
-        timezone=settings.app_timezone,
-        quiet_hours=quiet_hours,
-        retry_attempts=retry_attempts,
-        retry_backoff_seconds=retry_backoff_seconds,
-        dedupe_ttl_overrides=parse_dedupe_overrides(overrides_raw),
-    )
+    policy = load_notify_policy()
 
     notifier = NotifierManager(policy=policy)
     for ch in channels:
@@ -1366,8 +1336,19 @@ def register_mcp_log_cleanup(sched: AgentScheduler) -> None:
     logger.info("MCP 日志保留期清理任务已注册")
 
 
+_SCHEDULER_RELOAD_LOCK = threading.Lock()
+
+
 def reload_scheduler() -> bool:
-    """重载调度器（用于配置导入/批量修改后立即生效）"""
+    """重载调度器（用于配置导入/批量修改后立即生效）。
+
+    旧调度器中正在运行的 Agent 协程不会被打断；新调度器的同名任务由 agent_run_guard 防止与之重叠。
+    """
+    with _SCHEDULER_RELOAD_LOCK:
+        return _reload_scheduler_locked()
+
+
+def _reload_scheduler_locked() -> bool:
     global scheduler
     try:
         current = globals().get("scheduler")
@@ -1425,6 +1406,17 @@ def get_agent_config(agent_name: str) -> dict:
 
 
 async def trigger_agent(agent_name: str) -> str:
+    """手动触发 Agent 执行；与同一 Agent 的定时运行互斥。"""
+    from src.modules.automation.agent_run_guard import exclusive_agent_run
+
+    with exclusive_agent_run(agent_name) as acquired:
+        if not acquired:
+            logger.info(f"[触发] Agent={agent_name} 正在运行，跳过本次手动触发")
+            return f"Agent {agent_name} 正在运行中，请等待本次执行结束后再试"
+        return await _run_agent_manually(agent_name)
+
+
+async def _run_agent_manually(agent_name: str) -> str:
     """手动触发 Agent 执行（根据执行模式处理）"""
     start = time.monotonic()
     trace_id = f"man-{agent_name}-{int(time.time() * 1000)}"
@@ -1839,8 +1831,16 @@ if os.path.exists(static_dir):
 
 
 if __name__ == "__main__":
-    print("盯盘侠启动: http://127.0.0.1:8000")
-    print("API 文档: http://127.0.0.1:8000/docs")
+    _raw_port = (os.environ.get("PORT") or os.environ.get("PANWATCH_PORT") or "8000").strip()
+    try:
+        _port = int(_raw_port)
+        if not (1 <= _port <= 65535):
+            raise ValueError(_raw_port)
+    except ValueError:
+        logger.warning("无效的端口配置 %r，回退到默认端口 8000", _raw_port)
+        _port = 8000
+    print(f"盯盘侠启动: http://127.0.0.1:{_port}")
+    print(f"API 文档: http://127.0.0.1:{_port}/docs")
     # 生产(Docker `python server.py`)不应开 reload:uvicorn 文件监听会多起一个 reloader
     # 子进程、浪费资源,且监听 data/ 写入易误触发重启。本地热重载用 `make dev-api`
     # (uvicorn --reload),或显式设 DEV_RELOAD=1。
@@ -1848,7 +1848,7 @@ if __name__ == "__main__":
     uvicorn.run(
         "server:app",
         host="0.0.0.0",
-        port=8888,
+        port=_port,
         reload=_dev_reload,
         reload_dirs=["src", "."] if _dev_reload else None,
         reload_excludes=["data/*", "frontend/*", ".claude/*"] if _dev_reload else None,

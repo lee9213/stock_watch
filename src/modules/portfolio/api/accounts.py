@@ -28,6 +28,16 @@ _usd_rate_cache: dict = {"rate": 7.25, "ts": 0}  # 美元默认汇率 7.25
 EXCHANGE_RATE_TTL = 3600  # 1 小时缓存
 
 
+def cached_fx_rate(market: str) -> float:
+    """读取进程内已缓存的汇率（不触发外网请求，供 DB-only 汇总复用）。"""
+    code = (market or "CN").strip().upper() or "CN"
+    if code == "HK":
+        return float(_hkd_rate_cache["rate"])
+    if code == "US":
+        return float(_usd_rate_cache["rate"])
+    return 1.0
+
+
 def get_hkd_cny_rate() -> float:
     """获取港币兑人民币汇率"""
     global _hkd_rate_cache
@@ -444,16 +454,20 @@ def get_portfolio_summary(
 
     # 计算各账户持仓
     account_summaries = []
-    grand_total_market_value = 0
-    grand_total_cost = 0
-    grand_available_funds = 0
-    grand_daily_pnl = 0
+    grand_total_market_value = 0.0
+    grand_total_cost = 0.0
+    grand_quoted_market_value = 0.0
+    grand_quoted_cost = 0.0
+    grand_available_funds = 0.0
+    grand_daily_pnl = 0.0
 
     for acc in accounts:
         positions_data = []
-        acc_market_value = 0
-        acc_cost = 0
-        acc_daily_pnl = 0
+        acc_market_value = 0.0
+        acc_cost = 0.0
+        acc_quoted_market_value = 0.0
+        acc_quoted_cost = 0.0
+        acc_daily_pnl = 0.0
 
         positions_sorted = sorted(
             list(acc.positions or []),
@@ -501,9 +515,14 @@ def get_portfolio_summary(
                 market_value = current_price * pos.quantity  # 原币种市值
                 market_value_cny = market_value * rate  # 人民币市值
                 pnl = market_value_cny - cost_cny
-                pnl_pct = (pnl / cost_cny * 100) if cost_cny > 0 else 0
+                pnl_pct = (pnl / cost_cny * 100) if cost_cny > 0 else 0.0
 
                 acc_market_value += market_value_cny
+                acc_quoted_market_value += market_value_cny
+                acc_quoted_cost += cost_cny
+            elif include_quotes:
+                # 偶发行情缺失时按成本价估算市值，避免把该持仓算成 -100% 归零亏损
+                acc_market_value += cost_cny
 
             positions_data.append({
                 "id": pos.id,
@@ -518,12 +537,12 @@ def get_portfolio_summary(
                 "sort_order": pos.sort_order or 0,
                 "trading_style": pos.trading_style,
                 "current_price": current_price,
-                "current_price_cny": round(current_price * rate, 2) if current_price else None,
+                "current_price_cny": round(current_price * rate, 2) if current_price is not None else None,
                 "change_pct": change_pct,
-                "market_value": round(market_value, 2) if market_value else None,
-                "market_value_cny": round(market_value_cny, 2) if market_value_cny else None,
-                "pnl": round(pnl, 2) if pnl else None,
-                "pnl_pct": round(pnl_pct, 2) if pnl_pct else None,
+                "market_value": round(market_value, 2) if market_value is not None else None,
+                "market_value_cny": round(market_value_cny, 2) if market_value_cny is not None else None,
+                "pnl": round(pnl, 2) if pnl is not None else None,
+                "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
                 "daily_pnl": round(daily_pnl, 2) if daily_pnl is not None else None,
                 "daily_pnl_pct": round(daily_pnl_pct, 2) if daily_pnl_pct is not None else None,
                 "exchange_rate": rate if is_foreign else None,
@@ -532,8 +551,8 @@ def get_portfolio_summary(
             })
 
         if include_quotes:
-            acc_pnl = acc_market_value - acc_cost
-            acc_pnl_pct = (acc_pnl / acc_cost * 100) if acc_cost > 0 else 0
+            acc_pnl = acc_quoted_market_value - acc_quoted_cost
+            acc_pnl_pct = (acc_pnl / acc_quoted_cost * 100) if acc_quoted_cost > 0 else 0.0
             acc_total_assets = acc_market_value + acc.available_funds
         else:
             acc_pnl = 0
@@ -555,12 +574,14 @@ def get_portfolio_summary(
 
         grand_total_market_value += acc_market_value
         grand_total_cost += acc_cost
+        grand_quoted_market_value += acc_quoted_market_value
+        grand_quoted_cost += acc_quoted_cost
         grand_available_funds += acc.available_funds
         grand_daily_pnl += acc_daily_pnl
 
     if include_quotes:
-        grand_pnl = grand_total_market_value - grand_total_cost
-        grand_pnl_pct = (grand_pnl / grand_total_cost * 100) if grand_total_cost > 0 else 0
+        grand_pnl = grand_quoted_market_value - grand_quoted_cost
+        grand_pnl_pct = (grand_pnl / grand_quoted_cost * 100) if grand_quoted_cost > 0 else 0.0
         grand_total_assets = grand_total_market_value + grand_available_funds
     else:
         grand_pnl = 0

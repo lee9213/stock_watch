@@ -14,14 +14,11 @@ function Invoke-CheckedCommand {
     }
 }
 
-foreach ($command in "node", "pnpm", "docker") {
-    if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
-        throw "需要 $command"
-    }
+if (-not (Get-Command "docker" -ErrorAction SilentlyContinue)) {
+    throw "需要 docker"
 }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$staticDirectory = Join-Path $projectRoot "static"
 $imageName = "sunxiao0721/panwatch"
 $fullImage = "${imageName}:$Version"
 
@@ -29,21 +26,6 @@ Push-Location $projectRoot
 try {
     Write-Host "🚀 PanWatch 构建脚本"
     Write-Host "版本: $Version"
-
-    Write-Host "📦 构建前端..."
-    Push-Location "frontend"
-    try {
-        Invoke-CheckedCommand "pnpm" @("install", "--frozen-lockfile")
-        Invoke-CheckedCommand "pnpm" @("build")
-    }
-    finally {
-        Pop-Location
-    }
-
-    Write-Host "📁 复制静态文件..."
-    Remove-Item -LiteralPath $staticDirectory -Recurse -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Path $staticDirectory | Out-Null
-    Copy-Item -Path (Join-Path $projectRoot "frontend\dist\*") -Destination $staticDirectory -Recurse -Force
 
     Write-Host "🐳 构建 Docker 镜像 (linux/amd64)..."
     Invoke-CheckedCommand "docker" @("build", "--platform", "linux/amd64", "--build-arg", "VERSION=$Version", "-t", $fullImage, ".")
@@ -57,6 +39,5 @@ try {
     }
 }
 finally {
-    Remove-Item -LiteralPath $staticDirectory -Recurse -Force -ErrorAction SilentlyContinue
     Pop-Location
 }

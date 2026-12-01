@@ -62,7 +62,8 @@ def build_fast_graph(engine, state_schema, context_schema):
                    for k, a in state["artifacts"].items() if a["role"] in deps.policy.specialists}
         from .engine import compact_input
         payload = {"input": compact_input(prepared), "reports": reports, "plan": []}
-        report, model = await engine._report("strategy", payload, deps, prepared)
+        repair_key = f"{state.get('group', 'portfolio')}/{state.get('epoch', 0)}/strategy"
+        report, model = await engine._report("strategy", payload, deps, prepared, repair_key=repair_key)
         deps.plan = report.recommendations
         return {**engine._store(state, "strategy", report, model, deps),
                 "plan": [r.model_dump(mode="json") for r in report.recommendations]}

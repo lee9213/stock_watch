@@ -3097,6 +3097,24 @@ _DEDUPE_ROUNDUP_MARKERS = (
 )
 
 
+def _ensure_market_news_discards_audit_columns(conn: Connection) -> None:
+    """兜底补齐 market_news_discards 的 digest / reason 审计列（历史库在 v151 建表时不含这两列）。"""
+    if not _has_table(conn, "market_news_discards"):
+        return
+    _add_column_if_missing(
+        conn,
+        "market_news_discards",
+        "digest",
+        "ALTER TABLE market_news_discards ADD COLUMN digest TEXT DEFAULT ''",
+    )
+    _add_column_if_missing(
+        conn,
+        "market_news_discards",
+        "reason",
+        "ALTER TABLE market_news_discards ADD COLUMN reason VARCHAR DEFAULT ''",
+    )
+
+
 def _m166_merge_duplicate_news(conn: Connection) -> None:
     """清理存量重复新闻：12 小时窗口内正文判重，每簇保留信息量最大的一条。
 
@@ -3114,6 +3132,7 @@ def _m166_merge_duplicate_news(conn: Connection) -> None:
     """
     if not _has_table(conn, "market_news"):
         return
+    _ensure_market_news_discards_audit_columns(conn)
     # 延迟导入：news_store 依赖 database 模块，顶层导入会形成循环。
     from src.modules.market.news_store import merge_stocks
 
@@ -3577,6 +3596,7 @@ def _m172_discard_exhausted_rows(conn: Connection) -> None:
     """
     if not _has_table(conn, "market_news") or not _has_table(conn, "market_news_discards"):
         return
+    _ensure_market_news_discards_audit_columns(conn)
     discarded = conn.execute(
         text(
             "INSERT INTO market_news_discards "
@@ -3696,7 +3716,9 @@ def has_pending_migrations(engine: Engine) -> bool:
             return True
         for m in MIGRATIONS:
             rec = _get_applied(conn, m.version)
-            if not rec or rec[2] != 1 or rec[1] != m.checksum:
+            # 已成功的迁移只要 version 在就不算待执行：checksum 取自 runner 源码，
+            # 格式化/注释改动也会变，不能据此重跑（也不能因此每次启动都全库备份）。
+            if not rec or rec[2] != 1:
                 return True
     return False
 
@@ -3709,7 +3731,18 @@ def run_versioned_migrations(engine: Engine) -> None:
         with engine.begin() as conn:
             _ensure_schema_table(conn)
             rec = _get_applied(conn, m.version)
-            if rec and rec[2] == 1 and rec[1] == m.checksum:
+            if rec and rec[2] == 1:
+                if rec[1] != m.checksum:
+                    # 已发布迁移不可改；改动只告警并更新记录，需要新逻辑请加新 version。
+                    logger.warning(
+                        "Migration v%s (%s) 源码在应用后被修改，跳过重跑；如需生效请新增迁移版本",
+                        m.version,
+                        m.name,
+                    )
+                    conn.execute(
+                        text("UPDATE schema_migrations SET checksum = :checksum WHERE version = :version"),
+                        {"checksum": m.checksum, "version": m.version},
+                    )
                 continue
 
             conn.execute(

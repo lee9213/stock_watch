@@ -53,6 +53,7 @@ from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import (
     EntryCandidate,
     EntryCandidateOutcome,
+    MarketNews,
     MarketScanSnapshot,
     PaperTradingPosition,
     Position,
@@ -68,14 +69,22 @@ AGENT_LABELS: dict[str, str] = {
     "intraday_monitor": "盘中监测",
     "daily_report": "收盘复盘",
     "market_scan": "市场扫描",
+    "news_flow": "事件驱动",
 }
 
 
 CANDIDATE_SOURCE_LABELS: dict[str, str] = {
     "watchlist": "关注池",
     "market_scan": "市场池",
+    "event_driven": "事件驱动",
     "mixed": "市场+关注",
 }
+
+EVENT_DRIVEN_LOOKBACK_HOURS = 72
+EVENT_DRIVEN_MIN_RELATION = 5
+EVENT_DRIVEN_MIN_BULLISH = 3
+EVENT_DRIVEN_MAX_FANOUT = 3
+EVENT_DRIVEN_LIMIT = 40
 
 
 STRATEGY_LABELS: dict[str, str] = {
@@ -367,7 +376,11 @@ def _load_quote_fallbacks(
 
 
 def _load_kline_fallbacks(
-    keys: set[str], *, lookback_days: int = 7, max_rows: int = 6000
+    keys: set[str],
+    *,
+    lookback_days: int = 7,
+    max_rows: int = 6000,
+    exact_snapshot_date: str | None = None,
 ) -> dict[str, dict]:
     if not keys:
         return {}
@@ -381,13 +394,13 @@ def _load_kline_fallbacks(
 
     db = SessionLocal()
     try:
+        q = db.query(EntryCandidate).filter(EntryCandidate.stock_symbol.in_(symbols))
+        if exact_snapshot_date:
+            q = q.filter(EntryCandidate.snapshot_date == exact_snapshot_date)
+        else:
+            q = q.filter(EntryCandidate.snapshot_date >= cutoff_day)
         rows = (
-            db.query(EntryCandidate)
-            .filter(
-                EntryCandidate.stock_symbol.in_(symbols),
-                EntryCandidate.snapshot_date >= cutoff_day,
-            )
-            .order_by(EntryCandidate.snapshot_date.desc(), EntryCandidate.updated_at.desc())
+            q.order_by(EntryCandidate.snapshot_date.desc(), EntryCandidate.updated_at.desc())
             .limit(max_rows)
             .all()
         )
@@ -401,6 +414,9 @@ def _load_kline_fallbacks(
             fallback[key] = kline
             if len(fallback) >= len(keys):
                 return fallback
+
+        if exact_snapshot_date:
+            return fallback
 
         srows = (
             db.query(StockSuggestion)
@@ -920,7 +936,7 @@ def normalize_stock_name(name: str | None) -> str:
 
 
 def cn_limit_pct(symbol: str | None) -> float:
-    """A 股涨跌停幅度：主板 10、创业/科创 20、北交 30。"""
+    """A 股涨跌停幅度：主板（含 ST）10、创业/科创 20、北交 30。"""
     code = (symbol or "").strip()
     if code.startswith("688") or code.startswith(("300", "301")):
         return 20.0
@@ -1023,6 +1039,8 @@ def _compact_seed_meta(meta: dict | None) -> dict:
         "fill_source",
         "collected_at",
         "fallback_snapshot_date",
+        "event_news",
+        "source_mix",
     ):
         value = raw.get(key)
         if value is None:
@@ -1092,7 +1110,11 @@ def has_intraday_confirm(
 
 
 def _derive_market_scan_decision(
-    quote: dict | None, kline: dict | None, *, symbol: str = ""
+    quote: dict | None,
+    kline: dict | None,
+    *,
+    symbol: str = "",
+    event_news: dict | None = None,
 ) -> dict:
     q = quote or {}
     k = kline or {}
@@ -1119,6 +1141,8 @@ def _derive_market_scan_decision(
 
     pct = _safe_float(q.get("change_pct"))
     vol_ratio = _safe_float(k.get("volume_ratio"))
+    if vol_ratio is None:
+        vol_ratio = _safe_float(q.get("volume_ratio"))
     if vol_ratio is not None:
         if vol_ratio >= 1.8 and (pct is None or pct > 0):
             points += 1
@@ -1156,6 +1180,14 @@ def _derive_market_scan_decision(
         points += 1
         tags.append("pullback")
         reasons.append("回踩支撑附近")
+
+    # 直接正向强事件催化：技术面已偏多（points >= 2）且无硬否决时补足 1 点，不绕过任何风控门禁
+    if isinstance(event_news, dict) and not (overheated or crashed or thin_tape):
+        ev_rel = int(event_news.get("relation_level") or 0)
+        ev_bull = int(event_news.get("bullish_level") or 0)
+        if ev_rel >= 7 and ev_bull >= 5 and points >= 2:
+            points += 1
+            reasons.append(f"直接强利好催化(利好{ev_bull}/关联{ev_rel})")
 
     action = "watch"
     action_label = "观望"
@@ -1777,17 +1809,155 @@ def _format_candidate_row(row: EntryCandidate) -> dict:
     }
 
 
+def _load_event_driven_inputs(
+    *,
+    markets: list[str] | None = None,
+    lookback_hours: int = EVENT_DRIVEN_LOOKBACK_HOURS,
+    limit: int = EVENT_DRIVEN_LIMIT,
+    symbols: set[str] | list[str] | tuple[str, ...] | None = None,
+) -> dict[str, dict]:
+    """第 3 路候选来源：近 N 小时内经事件驱动 LLM 分析的直接正向个股催化标的。
+
+    只收明确关联个股（relation_level >= 5、fanout <= 3、bullish_level >= 3）的 A 股，
+    避免把泛板块综述或利空新闻拉进候选池；后续仍会经历完整行情/K线/盈亏比/风控筛选。
+    传入 ``symbols`` 时仅保留指定股票集合（供盘中单票快车道增量刷新使用）。
+    """
+    target_markets = list(OPPORTUNITY_MARKETS if markets is None else markets)
+    if "CN" not in target_markets or limit <= 0:
+        return {}
+    symbol_filter: set[str] | None = None
+    if symbols is not None:
+        symbol_filter = {
+            str(s or "").strip().upper()
+            for s in symbols
+            if str(s or "").strip() and is_cn_list_symbol(str(s or "").strip().upper())
+        }
+        if not symbol_filter:
+            return {}
+
+    cutoff = utc_now() - timedelta(hours=max(1, int(lookback_hours)))
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(MarketNews)
+            .filter(
+                MarketNews.news_time >= cutoff,
+                MarketNews.analyzed == 1,
+                MarketNews.relation_level >= EVENT_DRIVEN_MIN_RELATION,
+                MarketNews.bullish_level >= EVENT_DRIVEN_MIN_BULLISH,
+            )
+            .order_by(MarketNews.news_time.desc())
+            .limit(400)
+            .all()
+        )
+    except Exception as e:
+        logger.warning(f"加载事件驱动候选失败: {e}")
+        return {}
+    finally:
+        db.close()
+
+    by_symbol: dict[str, dict] = {}
+    for n in rows:
+        rel_items = [x for x in (n.relations_stocks or []) if isinstance(x, dict)]
+        codes: list[tuple[str, str]] = []
+        seen_codes: set[str] = set()
+        for item in rel_items:
+            code = str(item.get("code") or "").strip().upper()
+            if not code or code in seen_codes:
+                continue
+            seen_codes.add(code)
+            codes.append((code, str(item.get("name") or "").strip()))
+        if not codes or len(codes) > EVENT_DRIVEN_MAX_FANOUT:
+            continue
+
+        rel_lvl = int(n.relation_level or 0)
+        bull_lvl = int(n.bullish_level or 0)
+        digest = str(n.digest or "").strip()
+        news_ts = n.news_time.timestamp() if n.news_time else 0.0
+        strength = rel_lvl * 10 + bull_lvl * 12
+
+        for code, stock_name in codes:
+            if not is_cn_list_symbol(code) or _is_st_name(stock_name):
+                continue
+            if symbol_filter is not None and code not in symbol_filter:
+                continue
+            prev = by_symbol.get(code)
+            if prev is None:
+                by_symbol[code] = {
+                    "symbol": code,
+                    "stock_name": stock_name or code,
+                    "relation_level": rel_lvl,
+                    "bullish_level": bull_lvl,
+                    "news_count": 1,
+                    "digest": digest,
+                    "latest_ts": news_ts,
+                    "strength": strength,
+                }
+            else:
+                prev["news_count"] += 1
+                if stock_name and prev["stock_name"] == code:
+                    prev["stock_name"] = stock_name
+                if strength > prev["strength"] or (
+                    strength == prev["strength"] and news_ts > prev["latest_ts"]
+                ):
+                    prev["relation_level"] = rel_lvl
+                    prev["bullish_level"] = bull_lvl
+                    prev["digest"] = digest or prev["digest"]
+                    prev["latest_ts"] = max(prev["latest_ts"], news_ts)
+                    prev["strength"] = strength
+
+    ranked = sorted(
+        by_symbol.values(),
+        key=lambda x: (-x["strength"], -x["news_count"], -x["latest_ts"], x["symbol"]),
+    )[: max(1, int(limit))]
+
+    out: dict[str, dict] = {}
+    for item in ranked:
+        sym = item["symbol"]
+        key = f"CN:{sym}"
+        out[key] = {
+            "symbol": sym,
+            "market": "CN",
+            "stock_name": item["stock_name"],
+            "candidate_source": "event_driven",
+            "source_agent": "news_flow",
+            "source_suggestion_id": None,
+            "source_trace_id": "",
+            "quote_seed": {},
+            "score_seed": float(item["strength"]),
+            "meta": {
+                "source": "news_flow",
+                "fill_source": "live",
+                "event_news": {
+                    "relation_level": item["relation_level"],
+                    "bullish_level": item["bullish_level"],
+                    "news_count": item["news_count"],
+                    "digest": item["digest"][:160],
+                },
+            },
+        }
+    return out
+
+
 def _load_latest_suggestions(limit: int = 300) -> list[StockSuggestion]:
     db = SessionLocal()
     try:
         now = utc_now()
+        # 必须先把未过期过滤下推到 max(id) 子查询，否则某标的较新的一条短效建议
+        # 过期后，会遮蔽此前同标的仍未过期的有效建议。
         subquery = (
             db.query(
                 StockSuggestion.stock_symbol,
                 StockSuggestion.stock_market,
                 func.max(StockSuggestion.id).label("max_id"),
             )
-            .filter(StockSuggestion.agent_name.notin_(RETIRED_AGENT_NAMES))
+            .filter(
+                StockSuggestion.agent_name.notin_(RETIRED_AGENT_NAMES),
+                or_(
+                    StockSuggestion.expires_at.is_(None),
+                    StockSuggestion.expires_at > now,
+                ),
+            )
             .group_by(StockSuggestion.stock_symbol, StockSuggestion.stock_market)
             .subquery()
         )
@@ -1800,12 +1970,6 @@ def _load_latest_suggestions(limit: int = 300) -> list[StockSuggestion]:
                     StockSuggestion.stock_symbol == subquery.c.stock_symbol,
                     StockSuggestion.stock_market == subquery.c.stock_market,
                 ),
-            )
-            .filter(
-                or_(
-                    StockSuggestion.expires_at.is_(None),
-                    StockSuggestion.expires_at > now,
-                )
             )
             .order_by(StockSuggestion.created_at.desc(), StockSuggestion.id.desc())
             .limit(max(1, limit))
@@ -1837,9 +2001,25 @@ def refresh_entry_candidates(
     scan_kwargs = {"markets": markets}
     market_scan_map = _load_market_scan_inputs(limit_per_market=max(20, int(market_scan_limit)), **scan_kwargs)
     _persist_market_scan_snapshot(snapshot, market_scan_map, **scan_kwargs)
+    event_driven_map = _load_event_driven_inputs(markets=markets)
     holding_keys = _load_holding_keys()
 
     input_map: dict[str, dict] = dict(market_scan_map)
+    for key, ev in event_driven_map.items():
+        if key in input_map:
+            base = input_map[key]
+            base_meta = dict(base.get("meta") if isinstance(base.get("meta"), dict) else {})
+            ev_meta = ev.get("meta") if isinstance(ev.get("meta"), dict) else {}
+            if ev_meta.get("event_news"):
+                base_meta["event_news"] = ev_meta["event_news"]
+            mix = list(base_meta.get("source_mix") or ["market_scan"])
+            if "event_driven" not in mix:
+                mix.append("event_driven")
+            base_meta["source_mix"] = mix
+            base["meta"] = to_jsonable(base_meta)
+        else:
+            input_map[key] = ev
+
     for s in suggestions:
         market = _to_market(s.stock_market).value
         symbol = (s.stock_symbol or "").strip()
@@ -1851,7 +2031,7 @@ def refresh_entry_candidates(
             "symbol": symbol,
             "market": market,
             "stock_name": (s.stock_name or symbol).strip(),
-            "candidate_source": "mixed" if key in market_scan_map else "watchlist",
+            "candidate_source": "mixed" if key in input_map else "watchlist",
             "source_agent": s.agent_name or "",
             "source_suggestion_id": s.id,
             "source_trace_id": str((s.meta or {}).get("trace_id") or ""),
@@ -1871,15 +2051,15 @@ def refresh_entry_candidates(
             seed["candidate_source"] = "mixed"
             if not seed.get("plan_seed") and isinstance(base.get("plan_seed"), dict):
                 seed["plan_seed"] = base.get("plan_seed")
+            base_meta = base.get("meta") if isinstance(base.get("meta"), dict) else {}
+            prev_mix = list(base_meta.get("source_mix") or [base.get("candidate_source") or "market_scan"])
+            if "watchlist" not in prev_mix:
+                prev_mix.append("watchlist")
             seed["meta"] = to_jsonable(
                 {
-                    **(
-                        base.get("meta")
-                        if isinstance(base.get("meta"), dict)
-                        else {}
-                    ),
+                    **base_meta,
                     **(seed.get("meta") or {}),
-                    "source_mix": ["market_scan", "watchlist"],
+                    "source_mix": prev_mix,
                 }
             )
         input_map[key] = seed
@@ -1887,83 +2067,12 @@ def refresh_entry_candidates(
     if not input_map:
         return {"snapshot_date": snapshot, "count": 0, "items": []}
 
-    key_set = set(input_map.keys())
-    by_market: dict[MarketCode, list[str]] = {}
-    for key in key_set:
-        market, symbol = key.split(":", 1)
-        by_market.setdefault(_to_market(market), []).append(symbol)
-
-    quotes: dict[str, dict] = {}
-    for market, symbols in by_market.items():
-        uniq = sorted(set([x for x in symbols if x]))
-        if not uniq:
-            continue
-        try:
-            rows = md_stock_data(uniq, market.value)
-        except Exception as e:
-            logger.warning(f"入场候选行情采集失败({market.value}): {e}")
-            rows = []
-        for q in rows or []:
-            quotes[f"{market.value}:{q.symbol}"] = {
-                "current_price": getattr(q, "current_price", None),
-                "change_pct": getattr(q, "change_pct", None),
-                "turnover": getattr(q, "turnover", None),
-            }
-
-    quote_fallbacks = _load_quote_fallbacks(key_set)
-    for key, value in quote_fallbacks.items():
-        current = quotes.get(key) or {}
-        if _safe_float(current.get("current_price")) is None:
-            quotes[key] = value
-
-    for key, seed in input_map.items():
-        current = quotes.get(key) or {}
-        if _safe_float(current.get("current_price")) is None:
-            seed_quote = seed.get("quote_seed") if isinstance(seed.get("quote_seed"), dict) else {}
-            if _safe_float(seed_quote.get("current_price")) is not None:
-                quotes[key] = dict(seed_quote)
-
-    kline_summary_map: dict[str, dict] = _load_kline_fallbacks(
-        key_set,
-        lookback_days=7,
-        max_rows=8000,
+    quotes, kline_summary_map = _fetch_quotes_and_klines(
+        input_map,
+        snapshot=snapshot,
+        market_phases=market_phases,
+        max_kline_symbols=max_kline_symbols,
     )
-    fetch_candidates = [k for k in key_set if k not in kline_summary_map]
-    if fetch_candidates:
-        safe_cap = max(0, int(max_kline_symbols))
-        fetch_candidates.sort(
-            key=lambda k: (
-                0 if input_map.get(k, {}).get("source_suggestion_id") else 1,
-                _candidate_sort_key(input_map.get(k) or {}),
-                k,
-            )
-        )
-        if safe_cap > 0:
-            fetch_candidates = fetch_candidates[:safe_cap]
-
-        # 日 K 原来逐只串行拉，首轮刷新要 20-40s。KlineCollector 内部自带按标的
-        # 的并发合并锁与正/负缓存，这里用少量线程并发即可，不需要额外去重。
-        def _fetch_one(key: str) -> tuple[str, dict]:
-            market, symbol = key.split(":", 1)
-            try:
-                return key, KlineCollector(_to_market(market)).get_kline_summary(symbol)
-            except Exception:
-                return key, {}
-
-        workers = max(1, min(int(KLINE_FETCH_WORKERS), len(fetch_candidates)))
-        if workers <= 1:
-            for key in fetch_candidates:
-                k, summary = _fetch_one(key)
-                kline_summary_map[k] = summary
-        else:
-            from concurrent.futures import ThreadPoolExecutor
-
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kline") as pool:
-                for k, summary in pool.map(_fetch_one, fetch_candidates):
-                    kline_summary_map[k] = summary
-    for key in key_set:
-        if key not in kline_summary_map:
-            kline_summary_map[key] = {}
 
     db = SessionLocal()
     items: list[dict] = []
@@ -1991,255 +2100,17 @@ def refresh_entry_candidates(
                 db.delete(drop)
             else:
                 existing_by_key[ek] = row
-        touched_keys: set[str] = set()
 
-        for key, inp in input_map.items():
-            market, symbol = key.split(":", 1)
-            quote = dict(quotes.get(key, {}) or {})
-            if _safe_float(quote.get("current_price")) is None:
-                quote.update(
-                    {
-                        k: v
-                        for k, v in _extract_price_from_meta(inp.get("meta") or {}).items()
-                        if v is not None and quote.get(k) is None
-                    }
-                )
-            kline = kline_summary_map.get(key, {}) or {}
-            candidate_source = (inp.get("candidate_source") or "watchlist").strip()
-            is_holding = key in holding_keys
-
-            suggestion_obj = inp.get("suggestion_obj")
-            strategy_tags: list[str] = list(inp.get("strategy_tags_seed") or [])
-            if suggestion_obj is not None:
-                action = (inp.get("action") or "watch").strip().lower()
-                action_label = (inp.get("action_label") or "观望").strip()
-                signal = (inp.get("signal") or "").strip()
-                reason = (inp.get("reason") or "").strip()
-                # 从 K 线反推的策略标签要先补齐再打分：两个候选池共用同一张
-                # 结构信号权重表，标签也是其中一项，否则自选池的标签不参与计分、
-                # 热榜池参与，尺度又分叉了。
-                if (kline.get("trend") or "").strip() == "多头排列":
-                    strategy_tags.append("trend_follow")
-                if (kline.get("macd_cross") or "").strip() == "金叉":
-                    strategy_tags.append("macd_golden")
-                if (_safe_float(kline.get("volume_ratio")) or 0) >= 1.8:
-                    strategy_tags.append("volume_breakout")
-                score, evidence = _score_suggestion(
-                    action=action,
-                    suggestion=suggestion_obj,
-                    quote=quote,
-                    kline=kline,
-                    strategy_tags=strategy_tags,
-                    symbol=symbol,
-                )
-            else:
-                seeded_action = (inp.get("action") or "").strip().lower()
-                decision = _derive_market_scan_decision(
-                    quote=quote, kline=kline, symbol=symbol
-                )
-                if seeded_action in ACTION_BASE_SCORE:
-                    action = seeded_action
-                    action_label = (inp.get("action_label") or decision.get("action_label") or "观望").strip()
-                    signal = (inp.get("signal") or decision.get("signal") or "").strip()
-                    reason = (inp.get("reason") or decision.get("reason") or "").strip()
-                    strategy_tags = list(
-                        dict.fromkeys(
-                            [
-                                x
-                                for x in (
-                                    inp.get("strategy_tags_seed")
-                                    or decision.get("strategy_tags")
-                                    or []
-                                )
-                                if x
-                            ]
-                        )
-                    )
-                else:
-                    action = decision["action"]
-                    action_label = decision["action_label"]
-                    signal = decision["signal"]
-                    reason = decision["reason"]
-                    strategy_tags = list(decision.get("strategy_tags") or [])
-                score, evidence = _score_market_scan_candidate(
-                    action=action,
-                    quote=quote,
-                    kline=kline,
-                    strategy_tags=strategy_tags,
-                    symbol=symbol,
-                )
-
-            if is_holding and action in ("buy", "add"):
-                action = "add"
-                action_label = "持有/加仓"
-            if (not is_holding) and action == "add":
-                action = "buy"
-                action_label = "建仓"
-
-            strategy_tags = list(dict.fromkeys([x for x in strategy_tags if x]))
-            change_pct = _safe_float(quote.get("change_pct"))
-            # 放量只在当日上涨时算突破；下跌放量是出货，不打 volume_breakout
-            if change_pct is not None and change_pct <= 0:
-                strategy_tags = [x for x in strategy_tags if x != "volume_breakout"]
-            plan = _build_plan(
-                action=action,
-                quote=quote,
-                kline=kline,
-                suggestion_meta=(inp.get("meta") or {}),
-            )
-            seed_plan = inp.get("plan_seed") if isinstance(inp.get("plan_seed"), dict) else {}
-            if seed_plan and _plan_quality(plan, quote=quote) < 90:
-                merged = dict(seed_plan)
-                for k, v in (plan or {}).items():
-                    if v is None:
-                        continue
-                    if isinstance(v, str) and not v.strip():
-                        continue
-                    merged[k] = v
-                plan = merged
-            quality = _plan_quality(plan, quote=quote)
-            confidence = round(score / 100.0, 3)
-
-            phase = market_phases.get(market, "unknown")
-            quote_stale = quote_is_stale(quote, inp.get("meta") or {})
-
-            # 过热/大跌/薄票硬否决：即使上游 seed 给了 buy，也不进 active
-            veto = None
-            turnover = _safe_float(quote.get("turnover"))
-            if change_pct is not None and change_pct >= float(overheat_change_pct(symbol)):
-                veto = ("过热观望", f"涨幅过热({change_pct:+.2f}%)")
-            elif change_pct is not None and change_pct <= float(CRASH_CHANGE_PCT):
-                veto = ("大跌观望", f"当日大跌({change_pct:+.2f}%)")
-            elif turnover is not None and turnover < float(MIN_TURNOVER_FOR_BUY):
-                veto = ("流动性观望", f"成交额过低({turnover / 1e8:.2f}亿)")
-            elif quote_stale and phase_has_intraday_data(phase):
-                # 只在"本该有当日行情"的时段判定过期：盘前/非交易日的补位行情
-                # 天然是上一交易日的，不能据此否决。
-                veto = ("行情过期", f"行情超过 {int(STALE_QUOTE_MINUTES)} 分钟未更新")
-            elif phase_has_intraday_data(phase) and not has_intraday_confirm(
-                strategy_tags, quote, kline
-            ):
-                # 只在当日已有盘口数据时要求确认：盘前/非交易日拿到的是上一交易日
-                # 的残留数据，用它否决会让 09:15 那轮永远 0 条机会。
-                veto = ("盘中未确认", "日K形态缺少当日盘口确认")
-            fill_source = str((inp.get("meta") or {}).get("fill_source") or "live")
-            if fill_source != "live" and action in ("buy", "add"):
-                veto = ("补位观望", "历史/种子补位不作为买入机会")
-            if veto and action in ("buy", "add"):
-                action = "watch"
-                action_label = veto[0]
-                evidence = list(evidence or [])
-                if veto[1] not in evidence:
-                    evidence.append(veto[1])
-
-            # 盘前轮次：保留为"今日预演"名单（标注待确认），不写 frozen，
-            # 开盘后由后一轮刷新重新判定；paper trading 侧另有 preview 拦截。
-            preview = phase == "pre_market" and action in ("buy", "add")
-
-            status = "inactive"
-            threshold = (
-                ACTIVE_SCORE_MARKET_SCAN
-                if candidate_source in ("market_scan", "mixed")
-                else ACTIVE_SCORE_WATCHLIST
-            )
-            if (
-                action in ("buy", "add")
-                and quality >= MIN_PLAN_QUALITY_FOR_ACTIVE
-                and score >= threshold
-            ):
-                status = "active"
-                if preview:
-                    action_label = f"{action_label}(盘前待确认)"
-                    evidence = list(evidence or [])
-                    if "盘前预演：开盘后需当日盘口确认" not in evidence:
-                        evidence.append("盘前预演：开盘后需当日盘口确认")
-
-            row = existing_by_key.get(key)
-            if row is None:
-                row = EntryCandidate(
-                    stock_symbol=symbol,
-                    stock_market=market,
-                    snapshot_date=snapshot,
-                )
-                db.add(row)
-                existing_by_key[key] = row
-
-            row.stock_symbol = symbol
-            row.stock_market = market
-            row.stock_name = (inp.get("stock_name") or symbol).strip()
-            row.snapshot_date = snapshot
-            row.status = status
-            row.score = score
-            row.confidence = confidence
-            row.action = action
-            row.action_label = action_label
-            row.signal = signal
-            row.reason = reason
-            row.candidate_source = candidate_source
-            row.strategy_tags = to_jsonable(strategy_tags)
-            row.is_holding_snapshot = bool(is_holding)
-            row.plan_quality = quality
-            row.entry_low = _safe_float(plan.get("entry_low"))
-            row.entry_high = _safe_float(plan.get("entry_high"))
-            row.stop_loss = _safe_float(plan.get("stop_loss"))
-            row.target_price = _safe_float(plan.get("target_price"))
-            row.invalidation = str(plan.get("invalidation") or "")
-            row.source_agent = (inp.get("source_agent") or "")
-            row.source_suggestion_id = inp.get("source_suggestion_id")
-            row.source_trace_id = str(inp.get("source_trace_id") or "")
-            row.evidence = to_jsonable(evidence)
-            row.plan = to_jsonable(plan)
-            row.meta = to_jsonable(
-                {
-                    "candidate_source": candidate_source,
-                    "fill_source": fill_source,
-                    "quote": quote,
-                    "kline": {
-                        "trend": kline.get("trend"),
-                        "macd_cross": kline.get("macd_cross"),
-                        "rsi_status": kline.get("rsi_status"),
-                        "kdj_status": kline.get("kdj_status"),
-                        "volume_ratio": kline.get("volume_ratio"),
-                        "support": kline.get("support"),
-                        "resistance": kline.get("resistance"),
-                        # 策略层 alpha 因子要用独立量价信息，不能再拿 base_score 线性映射：
-                        # 这几个字段是 alpha 的原料，缺了就只能退化成"候选分的拷贝"。
-                        "atr_pct": kline.get("atr_pct"),
-                        "change_5d": kline.get("change_5d"),
-                        "change_20d": kline.get("change_20d"),
-                        "ma20": kline.get("ma20"),
-                    },
-                    "strategy_tags": strategy_tags,
-                    "is_holding_snapshot": bool(is_holding),
-                    "phase": phase,
-                    "preview": bool(preview),
-                    "quote_stale": bool(quote_stale),
-                    "source_meta": _compact_seed_meta(inp.get("meta")),
-                }
-            )
-            # point-in-time 冻结：只认当日首个"盘中轮次"的最终可执行状态，
-            # 盘前/收盘后都不写，后验评估因此不会吃到收盘后才成立的信息。
-            if not isinstance(row.frozen, dict) or not row.frozen:
-                if phase_allows_freeze(phase) and status == "active":
-                    row.frozen = to_jsonable(
-                        {
-                            "status": status,
-                            "action": action,
-                            "action_label": action_label,
-                            "score": round(float(score or 0.0), 4),
-                            "plan_quality": int(quality),
-                            "entry_low": _safe_float(plan.get("entry_low")),
-                            "entry_high": _safe_float(plan.get("entry_high")),
-                            "stop_loss": _safe_float(plan.get("stop_loss")),
-                            "target_price": _safe_float(plan.get("target_price")),
-                            "phase": phase,
-                            "snapshot_date": snapshot,
-                            "frozen_at": to_iso_with_tz(utc_now()),
-                        }
-                    )
-            row.updated_at = utc_now()
-            touched_keys.add(key)
-            items.append(_format_candidate_row(row))
+        touched_keys, items = _upsert_candidate_rows(
+            db,
+            snapshot=snapshot,
+            input_map=input_map,
+            quotes=quotes,
+            kline_summary_map=kline_summary_map,
+            holding_keys=holding_keys,
+            market_phases=market_phases,
+            existing_by_key=existing_by_key,
+        )
 
         stale_ids = [
             int(row.id)
@@ -2262,7 +2133,7 @@ def refresh_entry_candidates(
     items.sort(
         key=lambda x: (
             0
-            if x.get("candidate_source") == "market_scan"
+            if x.get("candidate_source") in ("market_scan", "event_driven")
             else 1
             if x.get("candidate_source") == "mixed"
             else 2,
@@ -2271,6 +2142,553 @@ def refresh_entry_candidates(
             x.get("stock_symbol") or "",
         )
     )
+    return {"snapshot_date": snapshot, "count": len(items), "items": items}
+
+
+def _fetch_quotes_and_klines(
+    input_map: dict[str, dict],
+    *,
+    snapshot: str,
+    market_phases: dict[str, str],
+    max_kline_symbols: int,
+    force_refresh_kline: bool = False,
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    """为候选输入集合批量拉取实时行情与日 K 线汇总（全量与快车道共用）。"""
+    key_set = set(input_map.keys())
+    by_market: dict[MarketCode, list[str]] = {}
+    for key in key_set:
+        market, symbol = key.split(":", 1)
+        by_market.setdefault(_to_market(market), []).append(symbol)
+
+    quotes: dict[str, dict] = {}
+    for market, symbols in by_market.items():
+        uniq = sorted(set([x for x in symbols if x]))
+        if not uniq:
+            continue
+        try:
+            rows = md_stock_data(uniq, market.value)
+        except Exception as e:
+            logger.warning(f"入场候选行情采集失败({market.value}): {e}")
+            rows = []
+        for q in rows or []:
+            quotes[f"{market.value}:{q.symbol}"] = {
+                "current_price": getattr(q, "current_price", None),
+                "change_pct": getattr(q, "change_pct", None),
+                "turnover": getattr(q, "turnover", None),
+                "volume_ratio": getattr(q, "volume_ratio", None),
+            }
+
+    quote_fallbacks = _load_quote_fallbacks(key_set)
+    for key, value in quote_fallbacks.items():
+        current = quotes.get(key) or {}
+        if _safe_float(current.get("current_price")) is None:
+            quotes[key] = value
+
+    for key, seed in input_map.items():
+        current = quotes.get(key) or {}
+        if _safe_float(current.get("current_price")) is None:
+            seed_quote = seed.get("quote_seed") if isinstance(seed.get("quote_seed"), dict) else {}
+            if _safe_float(seed_quote.get("current_price")) is not None:
+                quotes[key] = dict(seed_quote)
+
+    # 盘中交易时段不从 DB 复用当日旧 K 线（避免 09:15 盘前落库的昨日日 K 锁死全天盘中），
+    # 直接走 KlineCollector（内部已有 180s 缓存与并发合并锁）；非盘中时段先复用当日落库 K 线。
+    # 真正拉取失败或超出配额时，再回退到近 7 日历史 K 线兜底。
+    non_intraday_keys = {
+        k
+        for k in key_set
+        if not phase_has_intraday_data(market_phases.get(k.split(":", 1)[0], "unknown"))
+    }
+    kline_summary_map: dict[str, dict] = (
+        _load_kline_fallbacks(
+            non_intraday_keys,
+            lookback_days=1,
+            max_rows=4000,
+            exact_snapshot_date=snapshot,
+        )
+        if non_intraday_keys
+        else {}
+    )
+    fetch_candidates = [k for k in key_set if k not in kline_summary_map]
+    if fetch_candidates:
+        safe_cap = max(0, int(max_kline_symbols))
+        fetch_candidates.sort(
+            key=lambda k: (
+                0
+                if (
+                    input_map.get(k, {}).get("source_suggestion_id")
+                    or input_map.get(k, {}).get("candidate_source") == "event_driven"
+                    or bool((input_map.get(k, {}).get("meta") or {}).get("event_news"))
+                )
+                else 1,
+                _candidate_sort_key(input_map.get(k) or {}),
+                k,
+            )
+        )
+        if safe_cap > 0:
+            fetch_candidates = fetch_candidates[:safe_cap]
+
+        def _fetch_one(key: str) -> tuple[str, dict]:
+            market, symbol = key.split(":", 1)
+            try:
+                collector = KlineCollector(_to_market(market))
+                if force_refresh_kline:
+                    try:
+                        return key, collector.get_kline_summary(symbol, force_refresh=True)
+                    except TypeError:
+                        return key, collector.get_kline_summary(symbol)
+                return key, collector.get_kline_summary(symbol)
+            except Exception:
+                return key, {}
+
+        workers = max(1, min(int(KLINE_FETCH_WORKERS), len(fetch_candidates)))
+        if workers <= 1:
+            for key in fetch_candidates:
+                k, summary = _fetch_one(key)
+                if summary:
+                    kline_summary_map[k] = summary
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kline") as pool:
+                for k, summary in pool.map(_fetch_one, fetch_candidates):
+                    if summary:
+                        kline_summary_map[k] = summary
+
+    missing_kline_keys = {k for k in key_set if not kline_summary_map.get(k)}
+    if missing_kline_keys:
+        hist_fallbacks = _load_kline_fallbacks(
+            missing_kline_keys,
+            lookback_days=7,
+            max_rows=8000,
+        )
+        for k, summary in hist_fallbacks.items():
+            if summary and not kline_summary_map.get(k):
+                kline_summary_map[k] = summary
+
+    for key in key_set:
+        if key not in kline_summary_map:
+            kline_summary_map[key] = {}
+
+    return quotes, kline_summary_map
+
+
+def _upsert_candidate_rows(
+    db,
+    *,
+    snapshot: str,
+    input_map: dict[str, dict],
+    quotes: dict[str, dict],
+    kline_summary_map: dict[str, dict],
+    holding_keys: set[str],
+    market_phases: dict[str, str],
+    existing_by_key: dict[str, EntryCandidate],
+) -> tuple[set[str], list[dict]]:
+    """将 input_map 打分、硬风控、生成交易计划并 upsert 至 EntryCandidate（全量与快车道共用）。"""
+    touched_keys: set[str] = set()
+    items: list[dict] = []
+
+    for key, inp in input_map.items():
+        market, symbol = key.split(":", 1)
+        quote = dict(quotes.get(key, {}) or {})
+        if _safe_float(quote.get("current_price")) is None:
+            quote.update(
+                {
+                    k: v
+                    for k, v in _extract_price_from_meta(inp.get("meta") or {}).items()
+                    if v is not None and quote.get(k) is None
+                }
+            )
+        kline = kline_summary_map.get(key, {}) or {}
+        candidate_source = (inp.get("candidate_source") or "watchlist").strip()
+        is_holding = key in holding_keys
+
+        suggestion_obj = inp.get("suggestion_obj")
+        strategy_tags: list[str] = list(inp.get("strategy_tags_seed") or [])
+        if suggestion_obj is not None:
+            action = (inp.get("action") or "watch").strip().lower()
+            action_label = (inp.get("action_label") or "观望").strip()
+            signal = (inp.get("signal") or "").strip()
+            reason = (inp.get("reason") or "").strip()
+            if (kline.get("trend") or "").strip() == "多头排列":
+                strategy_tags.append("trend_follow")
+            if (kline.get("macd_cross") or "").strip() == "金叉":
+                strategy_tags.append("macd_golden")
+            if (_safe_float(kline.get("volume_ratio")) or 0) >= 1.8:
+                strategy_tags.append("volume_breakout")
+            score, evidence = _score_suggestion(
+                action=action,
+                suggestion=suggestion_obj,
+                quote=quote,
+                kline=kline,
+                strategy_tags=strategy_tags,
+                symbol=symbol,
+            )
+        else:
+            seeded_action = (inp.get("action") or "").strip().lower()
+            ev_news = (
+                (inp.get("meta") or {}).get("event_news")
+                if isinstance(inp.get("meta"), dict)
+                else None
+            )
+            decision = _derive_market_scan_decision(
+                quote=quote, kline=kline, symbol=symbol, event_news=ev_news
+            )
+            if seeded_action in ACTION_BASE_SCORE:
+                action = seeded_action
+                action_label = (inp.get("action_label") or decision.get("action_label") or "观望").strip()
+                signal = (inp.get("signal") or decision.get("signal") or "").strip()
+                reason = (inp.get("reason") or decision.get("reason") or "").strip()
+                strategy_tags = list(
+                    dict.fromkeys(
+                        [
+                            x
+                            for x in (
+                                inp.get("strategy_tags_seed")
+                                or decision.get("strategy_tags")
+                                or []
+                            )
+                            if x
+                        ]
+                    )
+                )
+            else:
+                action = decision["action"]
+                action_label = decision["action_label"]
+                signal = decision["signal"]
+                reason = decision["reason"]
+                strategy_tags = list(decision.get("strategy_tags") or [])
+            score, evidence = _score_market_scan_candidate(
+                action=action,
+                quote=quote,
+                kline=kline,
+                strategy_tags=strategy_tags,
+                symbol=symbol,
+            )
+
+        if is_holding and action in ("buy", "add"):
+            action = "add"
+            action_label = "持有/加仓"
+        if (not is_holding) and action == "add":
+            action = "buy"
+            action_label = "建仓"
+
+        strategy_tags = list(dict.fromkeys([x for x in strategy_tags if x]))
+        change_pct = _safe_float(quote.get("change_pct"))
+        # 放量只在当日上涨时算突破；下跌放量是出货，不打 volume_breakout
+        if change_pct is not None and change_pct <= 0:
+            strategy_tags = [x for x in strategy_tags if x != "volume_breakout"]
+        plan = _build_plan(
+            action=action,
+            quote=quote,
+            kline=kline,
+            suggestion_meta=(inp.get("meta") or {}),
+        )
+        seed_plan = inp.get("plan_seed") if isinstance(inp.get("plan_seed"), dict) else {}
+        if seed_plan and _plan_quality(plan, quote=quote) < 90:
+            merged = dict(seed_plan)
+            for k, v in (plan or {}).items():
+                if v is None:
+                    continue
+                if isinstance(v, str) and not v.strip():
+                    continue
+                merged[k] = v
+            plan = merged
+        quality = _plan_quality(plan, quote=quote)
+        confidence = round(score / 100.0, 3)
+
+        phase = market_phases.get(market, "unknown")
+        quote_stale = quote_is_stale(quote, inp.get("meta") or {})
+
+        # 过热/大跌/薄票硬否决：即使上游 seed 给了 buy，也不进 active
+        veto = None
+        turnover = _safe_float(quote.get("turnover"))
+        if change_pct is not None and change_pct >= float(overheat_change_pct(symbol)):
+            veto = ("过热观望", f"涨幅过热({change_pct:+.2f}%)")
+        elif change_pct is not None and change_pct <= float(CRASH_CHANGE_PCT):
+            veto = ("大跌观望", f"当日大跌({change_pct:+.2f}%)")
+        elif turnover is not None and turnover < float(MIN_TURNOVER_FOR_BUY):
+            veto = ("流动性观望", f"成交额过低({turnover / 1e8:.2f}亿)")
+        elif quote_stale and phase_has_intraday_data(phase):
+            veto = ("行情过期", f"行情超过 {int(STALE_QUOTE_MINUTES)} 分钟未更新")
+        elif phase_has_intraday_data(phase) and not has_intraday_confirm(
+            strategy_tags, quote, kline
+        ):
+            veto = ("盘中未确认", "日K形态缺少当日盘口确认")
+        fill_source = str((inp.get("meta") or {}).get("fill_source") or "live")
+        if fill_source != "live" and action in ("buy", "add"):
+            veto = ("补位观望", "历史/种子补位不作为买入机会")
+        if veto and action in ("buy", "add"):
+            action = "watch"
+            action_label = veto[0]
+            evidence = list(evidence or [])
+            if veto[1] not in evidence:
+                evidence.append(veto[1])
+
+        preview = phase == "pre_market" and action in ("buy", "add")
+
+        status = "inactive"
+        threshold = (
+            ACTIVE_SCORE_MARKET_SCAN
+            if candidate_source in ("market_scan", "mixed", "event_driven")
+            else ACTIVE_SCORE_WATCHLIST
+        )
+        if (
+            action in ("buy", "add")
+            and quality >= MIN_PLAN_QUALITY_FOR_ACTIVE
+            and score >= threshold
+        ):
+            status = "active"
+            if preview:
+                action_label = f"{action_label}(盘前待确认)"
+                evidence = list(evidence or [])
+                if "盘前预演：开盘后需当日盘口确认" not in evidence:
+                    evidence.append("盘前预演：开盘后需当日盘口确认")
+
+        row = existing_by_key.get(key)
+        if row is None:
+            row = EntryCandidate(
+                stock_symbol=symbol,
+                stock_market=market,
+                snapshot_date=snapshot,
+            )
+            db.add(row)
+            existing_by_key[key] = row
+
+        row.stock_symbol = symbol
+        row.stock_market = market
+        row.stock_name = (inp.get("stock_name") or symbol).strip()
+        row.snapshot_date = snapshot
+        row.status = status
+        row.score = score
+        row.confidence = confidence
+        row.action = action
+        row.action_label = action_label
+        row.signal = signal
+        row.reason = reason
+        row.candidate_source = candidate_source
+        row.strategy_tags = to_jsonable(strategy_tags)
+        row.is_holding_snapshot = bool(is_holding)
+        row.plan_quality = quality
+        row.entry_low = _safe_float(plan.get("entry_low"))
+        row.entry_high = _safe_float(plan.get("entry_high"))
+        row.stop_loss = _safe_float(plan.get("stop_loss"))
+        row.target_price = _safe_float(plan.get("target_price"))
+        row.invalidation = str(plan.get("invalidation") or "")
+        row.source_agent = (inp.get("source_agent") or "")
+        row.source_suggestion_id = inp.get("source_suggestion_id")
+        row.source_trace_id = str(inp.get("source_trace_id") or "")
+        row.evidence = to_jsonable(evidence)
+        row.plan = to_jsonable(plan)
+        row.meta = to_jsonable(
+            {
+                "candidate_source": candidate_source,
+                "fill_source": fill_source,
+                "quote": quote,
+                "kline": {
+                    "trend": kline.get("trend"),
+                    "macd_cross": kline.get("macd_cross"),
+                    "rsi_status": kline.get("rsi_status"),
+                    "kdj_status": kline.get("kdj_status"),
+                    "volume_ratio": kline.get("volume_ratio"),
+                    "support": kline.get("support"),
+                    "resistance": kline.get("resistance"),
+                    "atr_pct": kline.get("atr_pct"),
+                    "change_5d": kline.get("change_5d"),
+                    "change_20d": kline.get("change_20d"),
+                    "ma20": kline.get("ma20"),
+                },
+                "strategy_tags": strategy_tags,
+                "is_holding_snapshot": bool(is_holding),
+                "phase": phase,
+                "preview": bool(preview),
+                "quote_stale": bool(quote_stale),
+                "source_meta": _compact_seed_meta(inp.get("meta")),
+            }
+        )
+        if not isinstance(row.frozen, dict) or not row.frozen:
+            if phase_allows_freeze(phase) and status == "active":
+                row.frozen = to_jsonable(
+                    {
+                        "status": status,
+                        "action": action,
+                        "action_label": action_label,
+                        "score": round(float(score or 0.0), 4),
+                        "plan_quality": int(quality),
+                        "entry_low": _safe_float(plan.get("entry_low")),
+                        "entry_high": _safe_float(plan.get("entry_high")),
+                        "stop_loss": _safe_float(plan.get("stop_loss")),
+                        "target_price": _safe_float(plan.get("target_price")),
+                        "phase": phase,
+                        "snapshot_date": snapshot,
+                        "frozen_at": to_iso_with_tz(utc_now()),
+                    }
+                )
+        row.updated_at = utc_now()
+        touched_keys.add(key)
+        items.append(_format_candidate_row(row))
+
+    return touched_keys, items
+
+
+def refresh_event_driven_candidates(
+    symbols: list[str] | set[str] | tuple[str, ...],
+    *,
+    snapshot_date: str | None = None,
+) -> dict:
+    """盘中事件驱动「单票快车道」：仅对指定 1~N 只正向催化 A 股做增量候选刷新。
+
+    - 不扫描全市场热榜，只拉这几只票的实时行情与日 K（通常 1-2 秒完成）；
+    - 与全量刷新 100% 共享打分、计划生成、硬风控否决与 point-in-time 冻结逻辑；
+    - 仅 upsert 这几只标的，绝不删除当日快照里的其他候选。
+    """
+    from src.modules.strategy.opportunity_markets import resolve_opportunity_markets
+
+    markets = resolve_opportunity_markets(["CN"])
+    snapshot = (snapshot_date or app_now().date().strftime("%Y-%m-%d")).strip()
+    if markets == []:
+        return {"snapshot_date": snapshot, "count": 0, "items": []}
+
+    norm_symbols = sorted(
+        {
+            str(s or "").strip().upper()
+            for s in (symbols or [])
+            if str(s or "").strip() and is_cn_list_symbol(str(s or "").strip().upper())
+        }
+    )
+    if not norm_symbols:
+        return {"snapshot_date": snapshot, "count": 0, "items": []}
+
+    event_inputs = _load_event_driven_inputs(
+        markets=["CN"],
+        symbols=norm_symbols,
+        limit=max(len(norm_symbols), 10),
+    )
+    if not event_inputs:
+        return {"snapshot_date": snapshot, "count": 0, "items": []}
+
+    # 若目标标的在自选池已有未过期建议，保持与全量刷新相同的 mixed 合并口径
+    holding_keys = _load_holding_keys()
+    input_map: dict[str, dict] = {}
+    db_sug = SessionLocal()
+    try:
+        now = utc_now()
+        latest_sub = (
+            db_sug.query(
+                StockSuggestion.stock_symbol,
+                StockSuggestion.stock_market,
+                func.max(StockSuggestion.id).label("max_id"),
+            )
+            .filter(
+                StockSuggestion.stock_market == "CN",
+                StockSuggestion.stock_symbol.in_(norm_symbols),
+                or_(StockSuggestion.expires_at.is_(None), StockSuggestion.expires_at > now),
+            )
+            .group_by(StockSuggestion.stock_symbol, StockSuggestion.stock_market)
+            .subquery()
+        )
+        suggestions = (
+            db_sug.query(StockSuggestion)
+            .join(latest_sub, StockSuggestion.id == latest_sub.c.max_id)
+            .all()
+        )
+        for s in suggestions:
+            sym = (s.stock_symbol or "").strip().upper()
+            if not sym:
+                continue
+            key = f"CN:{sym}"
+            meta = s.meta if isinstance(s.meta, dict) else {}
+            input_map[key] = {
+                "symbol": sym,
+                "market": "CN",
+                "stock_name": (s.stock_name or sym).strip(),
+                "action": (s.action or "watch").strip().lower(),
+                "action_label": (s.action_label or "观望").strip(),
+                "signal": (s.signal or "").strip(),
+                "reason": (s.reason or "").strip(),
+                "source_agent": (s.agent_name or "").strip(),
+                "source_suggestion_id": s.id,
+                "source_trace_id": str(meta.get("trace_id") or "").strip(),
+                "suggestion_obj": s,
+                "meta": meta,
+                "candidate_source": "watchlist",
+            }
+    except Exception as e:
+        logger.debug(f"快车道读取目标自选建议失败，降级纯事件驱动: {e}")
+    finally:
+        db_sug.close()
+
+    for key, seed in event_inputs.items():
+        if key in input_map:
+            existing_inp = input_map[key]
+            existing_inp["candidate_source"] = "mixed"
+            base_meta = dict(existing_inp.get("meta") or {})
+            prev_mix = list(base_meta.get("source_mix") or ["watchlist"])
+            if "event_driven" not in prev_mix:
+                prev_mix.append("event_driven")
+            existing_inp["meta"] = to_jsonable(
+                {
+                    **base_meta,
+                    "event_news": (seed.get("meta") or {}).get("event_news"),
+                    "source_mix": prev_mix,
+                }
+            )
+            continue
+        input_map[key] = seed
+
+    market_phases = {"CN": market_phase("CN")}
+    quotes, kline_summary_map = _fetch_quotes_and_klines(
+        input_map,
+        snapshot=snapshot,
+        market_phases=market_phases,
+        max_kline_symbols=len(input_map),
+        # 单票突发事件快车道只涉及 1~3 只票，盘中强制穿透 180s 内存缓存以获取最新量价形态
+        force_refresh_kline=phase_has_intraday_data(market_phases["CN"]),
+    )
+
+    db = SessionLocal()
+    try:
+        existing_rows = (
+            db.query(EntryCandidate)
+            .filter(
+                EntryCandidate.snapshot_date == snapshot,
+                EntryCandidate.stock_market == "CN",
+                EntryCandidate.stock_symbol.in_(norm_symbols),
+            )
+            .all()
+        )
+        existing_by_key: dict[str, EntryCandidate] = {}
+        for row in existing_rows:
+            ek = f"{(row.stock_market or 'CN').strip()}:{(row.stock_symbol or '').strip()}"
+            if ek in existing_by_key and row.id and existing_by_key[ek].id:
+                prev = existing_by_key[ek]
+                prev_ts = prev.updated_at.timestamp() if prev.updated_at else 0.0
+                row_ts = row.updated_at.timestamp() if row.updated_at else 0.0
+                drop = row if row_ts < prev_ts else prev
+                keep = prev if drop is row else row
+                existing_by_key[ek] = keep
+                db.delete(drop)
+            else:
+                existing_by_key[ek] = row
+
+        _, items = _upsert_candidate_rows(
+            db,
+            snapshot=snapshot,
+            input_map=input_map,
+            quotes=quotes,
+            kline_summary_map=kline_summary_map,
+            holding_keys=holding_keys,
+            market_phases=market_phases,
+            existing_by_key=existing_by_key,
+        )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"事件驱动快车道刷新候选失败: {e}")
+        raise
+    finally:
+        db.close()
+
     return {"snapshot_date": snapshot, "count": len(items), "items": items}
 
 
@@ -2312,7 +2730,7 @@ def list_entry_candidates(
             src = (source or "").strip().lower()
             if src and src != "all":
                 if src == "market_scan":
-                    q = q.filter(EntryCandidate.candidate_source.in_(("market_scan", "mixed")))
+                    q = q.filter(EntryCandidate.candidate_source.in_(("market_scan", "event_driven", "mixed")))
                 elif src == "watchlist":
                     q = q.filter(EntryCandidate.candidate_source == "watchlist")
                 else:
@@ -2336,7 +2754,7 @@ def list_entry_candidates(
             rows = (
                 q.order_by(
                     case(
-                        (EntryCandidate.candidate_source == "market_scan", 0),
+                        (EntryCandidate.candidate_source.in_(("market_scan", "event_driven")), 0),
                         (EntryCandidate.candidate_source == "mixed", 1),
                         else_=2,
                     ),
@@ -2681,7 +3099,7 @@ def get_entry_candidate_stats(*, days: int = 30) -> dict:
                 .filter(
                     EntryCandidate.snapshot_date == latest_snapshot,
                     EntryCandidate.status == "active",
-                    EntryCandidate.candidate_source.in_(("market_scan", "mixed")),
+                    EntryCandidate.candidate_source.in_(("market_scan", "event_driven", "mixed")),
                 )
                 .scalar()
             ) or 0

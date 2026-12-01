@@ -34,9 +34,16 @@ SYSTEM_JOB_CATALOG: tuple[JobSpec, ...] = (
     JobSpec(
         "news_flow",
         "news_flow_ingest",
-        "新闻采集(盘中)",
+        "新闻采集(盘中全源)",
         "*/3 9-14 * * *",
-        description="交易时段 09:00-14:57 每3分钟拉取同花顺/华尔街见闻等",
+        description="交易时段 09:00-14:57 每3分钟全量拉取所有启用快讯源",
+    ),
+    JobSpec(
+        "news_flow",
+        "news_flow_ingest_fast",
+        "新闻采集(盘中极速快讯)",
+        "interval:30s",
+        description="交易时段(含09:15起盘前)每30秒轮询高频主源(默认财联社+东财)，压缩事件发现延迟",
     ),
     JobSpec(
         "news_flow",

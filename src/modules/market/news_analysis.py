@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -39,13 +40,23 @@ _PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
 # 关联股票上限：merge_stocks 已做去重并在 10 只封顶，这里设 8 留余量给 enrich 回填。
 # 板块综述（多只股票同事件）恰恰是高价值信号——不截断、不降级 relation_level。
 MAX_RELATIONS_STOCKS = 8
-# 分析队列 worker 数。实测新闻到达约 5 条/小时、每轮采集 0.25 条，单 worker
-# 的处理能力（约 6 条/分钟）已经远超供给；4 个 worker 只是空转，还各自持有一份
-# 60s 过期的模型客户端缓存（每分钟各重载一次 DB 会话）。留 2 个用于覆盖
-# 补扫与突发，够用。
-INGEST_ANALYZE_CONCURRENCY = 2
-# 一次 LLM 调用最多分析几条新闻（固定指令只发一次，实测省约 45% token）。
-BATCH_ANALYZE_SIZE = 5
+def _env_int_clamped(name: str, default: int, lo: int, hi: int) -> int:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return max(lo, min(hi, int(raw)))
+    except ValueError:
+        return default
+
+
+# 分析队列 worker 数（默认 2，可通过 NEWS_ANALYZE_CONCURRENCY 调至 1..8，换极速小模型后可提高并发）。
+INGEST_ANALYZE_CONCURRENCY = _env_int_clamped("NEWS_ANALYZE_CONCURRENCY", 2, 1, 8)
+# 一次 LLM 调用最多分析几条新闻（默认 5 省 ~45% 固定指令 token；盘中可设 NEWS_ANALYZE_BATCH_SIZE_TRADING=3 压缩单批延迟）。
+BATCH_ANALYZE_SIZE = _env_int_clamped("NEWS_ANALYZE_BATCH_SIZE", 5, 1, 10)
+BATCH_ANALYZE_SIZE_TRADING = _env_int_clamped(
+    "NEWS_ANALYZE_BATCH_SIZE_TRADING", BATCH_ANALYZE_SIZE, 1, 10
+)
 # 定时扫遗漏：只捞入库超过 CATCHUP_MIN_AGE_MINUTES 仍未分析的。
 CATCHUP_ANALYZE_LIMIT = 8
 CATCHUP_MIN_AGE_MINUTES = 5
@@ -376,6 +387,33 @@ def _merge_known(result: dict, known: list, *, text: str = "") -> dict:
     return result
 
 
+def _build_analysis_extra_kwargs(model_name: str) -> dict:
+    """为结构化新闻分析构造低延迟/低思考推理参数（仅对已知支持模型生效）。
+
+    可通过环境变量 ``NEWS_ANALYSIS_REASONING_EFFORT`` 调整（默认 ``low``；
+    设为 ``off``/``none``/空字符串时不传 ``reasoning_effort``）。
+    """
+    m = (model_name or "").strip().lower()
+    if not m:
+        return {}
+    effort = (os.getenv("NEWS_ANALYSIS_REASONING_EFFORT", "low") or "").strip().lower()
+    extra: dict = {}
+    if m.startswith("glm-5.3"):
+        if effort and effort not in ("off", "none", "0", "false"):
+            extra["reasoning_effort"] = effort
+        extra["response_format"] = {"type": "json_object"}
+        return extra
+    if effort and effort not in ("off", "none", "0", "false"):
+        # 主流支持 reasoning_effort 的低思考模型族：降思考预算可省 40%-70% 时延
+        if (
+            m.startswith(("glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5"))
+            or "gemini-2.5" in m
+            or "qwen3" in m
+        ):
+            extra["reasoning_effort"] = effort
+    return extra
+
+
 async def _complete_analysis(client, prompt: str) -> str:
     from src.platform.ai.usage_recorder import llm_usage_context
 
@@ -383,13 +421,36 @@ async def _complete_analysis(client, prompt: str) -> str:
         {"role": "system", "content": ANALYSIS_SYSTEM},
         {"role": "user", "content": prompt},
     ]
-    extra: dict = {}
-    if str(getattr(client, "model", "") or "").startswith("glm-5.3"):
-        extra["reasoning_effort"] = "low"
-        extra["response_format"] = {"type": "json_object"}
+    model_name = str(getattr(client, "model", "") or "")
+    extra = _build_analysis_extra_kwargs(model_name)
     with llm_usage_context(scene="news_analysis"):
         if hasattr(client, "chat_multi"):
-            return await client.chat_multi(messages, temperature=0.2, **extra)
+            if not extra:
+                return await client.chat_multi(messages, temperature=0.2)
+            try:
+                return await client.chat_multi(messages, temperature=0.2, **extra)
+            except Exception as e:
+                # 部分中转站/自定义网关不识别 reasoning_effort 或 response_format：
+                # 仅在明显属于参数不支持时安全回退无 extra 调用，避免影响主流程。
+                msg = str(e).lower()
+                if any(
+                    k in msg
+                    for k in (
+                        "reasoning_effort",
+                        "response_format",
+                        "unrecognized",
+                        "unknown parameter",
+                        "extra_forbidden",
+                        "unexpected keyword",
+                    )
+                ):
+                    logger.info(
+                        "事件驱动分析模型不支持额外低延迟参数，回退标准调用 model=%s err=%s",
+                        model_name,
+                        e,
+                    )
+                    return await client.chat_multi(messages, temperature=0.2)
+                raise
         return await client.chat(ANALYSIS_SYSTEM, prompt, temperature=0.2)
 
 

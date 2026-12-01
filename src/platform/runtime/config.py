@@ -56,6 +56,13 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("TUSHARE_TOKEN", "tushare_token"),
     )
 
+    # 默认自选股（逗号分隔，支持「代码:名称」、纯代码或纯名称）
+    # 启动时幂等补齐到 stocks 表，不重复插入、不删除已有自选股
+    default_watchlist: str = Field(
+        default="",
+        validation_alias=AliasChoices("DEFAULT_WATCHLIST", "WATCHLIST_STOCKS"),
+    )
+
     # 调度
     # day_of_week 使用 POSIX cron 语义(1-5=周一到周五)
     daily_report_cron: str = "30 15 * * 1-5"

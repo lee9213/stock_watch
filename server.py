@@ -371,9 +371,9 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "name": "东方财富 K线",
             "type": "kline",
             "provider": "eastmoney",
-            "config": {"description": "东方财富日线,A股/港股长历史兜底(免 key)。"},
+            "config": {"description": "东方财富日线,A股长历史兜底(免 key)。"},
             "enabled": True,
-            "priority": 5,   # 腾讯(0)之后、Tushare(10)之前 → CN/HK 兜底
+            "priority": 5,   # 腾讯(0)之后、Tushare(10)之前 → CN 兜底
             "supports_batch": False,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
@@ -391,35 +391,11 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
         {
-            "name": "Stooq K线",
-            "type": "kline",
-            "provider": "stooq",
-            "config": {"description": "Stooq 美股日线兜底(免 key)。"},
-            "enabled": True,
-            "priority": 15,  # US 兜底(腾讯 0 之后)
-            "supports_batch": False,
-            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
-        },
-        {
-            "name": "Yahoo K线",
-            "type": "kline",
-            "provider": "yahoo",
-            "config": {
-                "description": "Yahoo chart v8 日线(US/HK,免 key 免 crumb)。国内访问通常需代理,"
-                "在 config.proxy 填写代理地址后启用,作港股 K线第二源/美股更稳兜底。",
-                "proxy": "",
-            },
-            "enabled": False,  # 需代理,默认关(同 YFinance 口径),用户配好 proxy 再开
-            "priority": 20,  # US/HK 最后兜底
-            "supports_batch": False,
-            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
-        },
-        {
             "name": "百度K线",
             "type": "kline",
             "provider": "baidu",
             "config": {
-                "description": "百度股市通日线(A股/港股/美股,免 key)。固定近 100 交易日,"
+                "description": "百度股市通日线(A股,免 key)。固定近 100 交易日,"
                 "作腾讯/东财/同花顺全部失败后的兜底;实时行情/分时接口受百度 ACS 风控,未接入。",
             },
             "enabled": True,
@@ -468,7 +444,7 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "provider": "eastmoney",
             "config": {"description": "东方财富 push2 实时行情(CN,免 key)。作腾讯之后的 A 股第二源。"},
             "enabled": True,
-            "priority": 3,  # 腾讯(0)之后的 CN 第二源(sina/yfinance 不支持 CN)
+            "priority": 3,  # 腾讯(0)之后的 CN 第二源
             "supports_batch": False,  # push2 stock/get 单只查询,逐只
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
@@ -483,28 +459,6 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "enabled": True,
             "priority": 6,  # 腾讯(0) → 东财(3) 之后
             "supports_batch": False,  # realhead 单只查询,逐只
-            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
-        },
-        {
-            "name": "Sina 行情",
-            "type": "quote",
-            "provider": "sina",
-            "config": {"description": "新浪美股/港股实时行情,免 key 免代理,作腾讯之后的 US/HK 备源。"},
-            "enabled": True,
-            "priority": 5,   # 腾讯(0)之后
-            "supports_batch": True,
-            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
-        },
-        {
-            "name": "YFinance 行情",
-            "type": "quote",
-            "provider": "yfinance",
-            "config": {
-                "description": "Yahoo Finance,需 pip install yfinance。适用 HK/US,A 股不可用。",
-            },
-            "enabled": False,
-            "priority": 10,
-            "supports_batch": True,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
         # 事件日历数据源（基于公告结构化）
@@ -653,7 +607,7 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "type": "fundamentals",
             "provider": "eastmoney",
             "config": {
-                "description": "东财基本面:CN 股本/市值(push2),US/HK 财报指标(GMAININDICATOR)。"
+                "description": "东财基本面:A股股本/市值(push2)。"
             },
             "enabled": True,
             "priority": 5,
@@ -839,6 +793,123 @@ def seed_strategies():
     """初始化策略目录。"""
     ensure_strategy_catalog()
     logger.info("策略目录初始化完成")
+
+
+def _parse_watchlist_entries(raw: str) -> list[tuple[str, str]]:
+    """解析配置项 DEFAULT_WATCHLIST，返回 [(symbol_or_empty, name_or_empty), ...]。
+
+    支持格式（逗号 / 中文逗号 / 分号 / 换行分隔）：
+    - 代码:名称（如 300124:汇川技术）
+    - 纯代码（如 300124，将自动从本地股票清单补全名称）
+    - 纯名称（如 汇川技术，将自动从本地股票清单反查代码）
+    """
+    import re
+
+    entries: list[tuple[str, str]] = []
+    if not raw or not raw.strip():
+        return entries
+    for token in re.split(r"[,，;\n]+", raw):
+        item = token.strip()
+        if not item:
+            continue
+        if ":" in item or "：" in item:
+            left, right = re.split(r"[:：]", item, maxsplit=1)
+            left, right = left.strip(), right.strip()
+            if re.fullmatch(r"\d{6}", left):
+                entries.append((left, right))
+            elif re.fullmatch(r"\d{6}", right):
+                entries.append((right, left))
+            else:
+                logger.warning("忽略无效默认自选股配置项: %s", item)
+        elif re.fullmatch(r"\d{6}", item):
+            entries.append((item, ""))
+        else:
+            entries.append(("", item))
+    return entries
+
+
+def seed_watchlist_from_config() -> int:
+    """从配置 DEFAULT_WATCHLIST / WATCHLIST_STOCKS 幂等补齐默认自选股。"""
+    from sqlalchemy import func
+    from src.platform.marketdata.instruments import infer_asset_type
+    from src.platform.marketdata.stock_list import _load_cache
+
+    raw = (Settings().default_watchlist or "").strip()
+    entries = _parse_watchlist_entries(raw)
+    if not entries:
+        return 0
+
+    need_lookup = any(not sym or not name for sym, name in entries)
+    by_symbol: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    if need_lookup:
+        cached = _load_cache(allow_stale=True) or []
+        for item in cached:
+            if (item.get("market") or "").upper() != "CN":
+                continue
+            sym = str(item.get("symbol") or "").strip()
+            nm = str(item.get("name") or "").strip()
+            if sym and sym not in by_symbol:
+                by_symbol[sym] = item
+            if nm and nm not in by_name:
+                by_name[nm] = item
+
+    resolved: list[tuple[str, str, str]] = []
+    seen_symbols: set[str] = set()
+    for sym, name in entries:
+        asset_type = None
+        if sym and not name:
+            meta = by_symbol.get(sym)
+            name = (meta.get("name") if meta else "") or sym
+            asset_type = meta.get("asset_type") if meta else None
+        elif name and not sym:
+            meta = by_name.get(name)
+            if not meta:
+                logger.warning("默认自选股名称未在本地清单匹配到代码，跳过: %s", name)
+                continue
+            sym = str(meta.get("symbol") or "").strip()
+            name = str(meta.get("name") or name).strip()
+            asset_type = meta.get("asset_type")
+        else:
+            meta = by_symbol.get(sym)
+            asset_type = meta.get("asset_type") if meta else None
+        if not sym or sym in seen_symbols:
+            continue
+        seen_symbols.add(sym)
+        resolved.append((sym, name, infer_asset_type(name, asset_type)))
+
+    if not resolved:
+        return 0
+
+    db = SessionLocal()
+    try:
+        existing_symbols = {
+            row[0]
+            for row in db.query(Stock.symbol).filter(Stock.market == "CN").all()
+        }
+        next_order = int(db.query(func.max(Stock.sort_order)).scalar() or 0)
+        added = 0
+        for sym, name, asset_type in resolved:
+            if sym in existing_symbols:
+                continue
+            next_order += 1
+            db.add(
+                Stock(
+                    symbol=sym,
+                    name=name,
+                    market="CN",
+                    asset_type=asset_type,
+                    sort_order=next_order,
+                )
+            )
+            existing_symbols.add(sym)
+            added += 1
+        if added:
+            db.commit()
+            logger.info("已从配置 DEFAULT_WATCHLIST 补齐 %d 只自选股", added)
+        return added
+    finally:
+        db.close()
 
 
 def _merge_paper_watchlist(db, result: list[StockConfig]) -> list[StockConfig]:
@@ -1690,6 +1761,7 @@ async def lifespan(app):
     except Exception as e:
         logger.warning(f"数据源对账失败,跳过(不阻断启动): {e}")
     seed_strategies()
+    seed_watchlist_from_config()
     seed_table_comments()
 
     # 启动时回填历史 TradingAgents 决策到建议池(stock_suggestions)
@@ -1701,14 +1773,28 @@ async def lifespan(app):
     except Exception as e:
         logger.warning(f"TradingAgents 建议回填失败,跳过: {e}")
 
-    # 后台刷新股票列表缓存：启动即刷，避免沿用上次进程留下的过期清单。
-    # 清单是「代码是否可交易」「名称↔代码对齐」的唯一事实来源，过期会让
-    # 新股/新 ETF 因「不在清单」被剔除。
+    # 后台预热/刷新股票列表缓存：若本地已有近 12h 内有效缓存直接秒复用，避免频繁重启撞东财限流；
+    # 无有效缓存时后台联网拉取，日常更新仍由 context_scheduler 交易日 08:30 定时完成。
     import threading
-    from src.platform.marketdata.stock_list import refresh_stock_list
+    from src.platform.marketdata.stock_list import (
+        cache_age_seconds,
+        load_fresh_startup_cache,
+        refresh_stock_list,
+    )
 
     def refresh_stock_cache():
         try:
+            cached = load_fresh_startup_cache()
+            if cached:
+                cn = len([s for s in cached if s.get("market") == "CN"])
+                age_min = int((cache_age_seconds() or 0) // 60)
+                logger.info(
+                    "股票列表启动复用本地新鲜缓存（%d 分钟前）：%d 条（A 股 %d），跳过启动联网刷新",
+                    age_min,
+                    len(cached),
+                    cn,
+                )
+                return
             stocks = refresh_stock_list()
             cn = len([s for s in stocks if s.get("market") == "CN"])
             logger.info("股票列表启动刷新完成：%d 条（A 股 %d）", len(stocks), cn)
@@ -1805,25 +1891,34 @@ app.router.lifespan_context = lifespan
 # 生产环境静态文件服务
 static_dir = os.path.join(os.path.dirname(__file__), "static")
 if os.path.exists(static_dir):
-    from fastapi.staticfiles import StaticFiles
+    from fastapi import HTTPException
     from fastapi.responses import FileResponse
+
+    _static_root = os.path.realpath(static_dir)
 
     # SPA 路由：所有非 API 请求返回 index.html
     @app.get("/{path:path}")
     async def serve_spa(path: str):
-        file_path = os.path.join(static_dir, path)
-        if path and os.path.isfile(file_path):
-            return FileResponse(file_path)
+        if path:
+            file_path = os.path.realpath(os.path.join(_static_root, path))
+            if not (file_path == _static_root or file_path.startswith(_static_root + os.sep)):
+                raise HTTPException(status_code=404, detail="Not Found")
+            if os.path.isfile(file_path):
+                # Vite 构建的 assets/* 文件名带内容哈希，可长期不可变缓存
+                if path.startswith("assets/"):
+                    return FileResponse(
+                        file_path,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"},
+                    )
+                return FileResponse(file_path)
         # 带扩展名的资源缺失时返回 404,不要回落到 index.html:
         # 否则浏览器会把 HTML 当 JS/CSS 解析,前端直接白屏且难定位
         # (前端重新构建后 hash 变化,旧页面引用的旧 chunk 就属于这种情况)
         if path and "." in os.path.basename(path):
-            from fastapi import HTTPException
-
             raise HTTPException(status_code=404, detail="Not Found")
         # index.html 必须每次回源校验,否则重新构建后浏览器仍用旧入口,页面看起来"没更新"
         return FileResponse(
-            os.path.join(static_dir, "index.html"),
+            os.path.join(_static_root, "index.html"),
             headers={"Cache-Control": "no-cache, must-revalidate"},
         )
 

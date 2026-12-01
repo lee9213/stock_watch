@@ -15,7 +15,7 @@ logger = logging.getLogger(__name__)
 
 class QuoteItem(BaseModel):
     symbol: str = Field(..., description="股票代码")
-    market: str = Field(..., description="市场: CN/HK/US")
+    market: str = Field(default="CN", description="市场: 仅支持 CN")
 
 
 class QuoteBatchRequest(BaseModel):

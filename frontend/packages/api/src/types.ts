@@ -29,6 +29,7 @@ export interface SourceHealth {
   p50_latency_ms: number | null
   last_error?: string
   last_success_at?: number
+  breaker_remaining_s?: number
 }
 
 export interface DataSource {

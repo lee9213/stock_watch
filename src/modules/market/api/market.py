@@ -17,18 +17,13 @@ def get_market_data():
 
     return _g()
 
-# 主要市场指数配置
+# 主要市场指数配置（A股）
 # response_symbol: 腾讯 API 返回的 symbol（用于匹配）
 MARKET_INDICES = [
     # A股指数
     {"symbol": "000001", "name": "上证指数", "market": "CN", "tencent_symbol": "sh000001", "response_symbol": "000001"},
     {"symbol": "399001", "name": "深证成指", "market": "CN", "tencent_symbol": "sz399001", "response_symbol": "399001"},
     {"symbol": "399006", "name": "创业板指", "market": "CN", "tencent_symbol": "sz399006", "response_symbol": "399006"},
-    # 港股指数
-    {"symbol": "HSI", "name": "恒生指数", "market": "HK", "tencent_symbol": "hkHSI", "response_symbol": "HSI"},
-    # 美股指数 (腾讯返回的 symbol 带点号前缀: .IXIC, .DJI)
-    {"symbol": "IXIC", "name": "纳斯达克", "market": "US", "tencent_symbol": "usIXIC", "response_symbol": ".IXIC"},
-    {"symbol": "DJI", "name": "道琼斯", "market": "US", "tencent_symbol": "usDJI", "response_symbol": ".DJI"},
 ]
 
 # 指数响应内存缓存:60s(行情价格要新鲜)。

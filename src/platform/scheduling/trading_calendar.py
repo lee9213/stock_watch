@@ -78,7 +78,7 @@ def refresh_blocking() -> bool:
     started = clock.monotonic()
     start, end = today - timedelta(days=30), today + timedelta(days=90)
     window = [start + timedelta(days=n) for n in range((end - start).days + 1)]
-    for code in ("CN", "HK", "US"):
+    for code in ("CN",):
         _RECENT_OPEN_DAYS[code] = frozenset(day for day in window if is_trading_day(code, day))
     _WARMED_ON = today
     logger.info("[交易日历] 本地近期日历已加载: %s ~ %s, %.1f ms (无需网络)",

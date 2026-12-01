@@ -2093,6 +2093,7 @@ def refresh_strategy_signals_for_symbols(
     - 在内存对当日 CN 信号统一重算组合约束与百分位（<20ms），保持排序口径完全一致；
     - 返回本轮变为 ``actionable=True`` 的标的列表，便于调度层立即唤醒模拟盘建仓。
     """
+    from src.modules.strategy import refresh_state
     from src.modules.strategy.opportunity_markets import resolve_opportunity_markets
 
     markets = resolve_opportunity_markets(["CN"])
@@ -2115,6 +2116,32 @@ def refresh_strategy_signals_for_symbols(
             "actionable_symbols": [],
         }
 
+    with refresh_state.fast_write_guard(name="refresh", timeout_sec=15.0) as acquired:
+        if not acquired:
+            logger.info(
+                "[策略层] 全量机会刷新进行中，跳过本轮事件快车道 symbols=%s（全量刷新完成后已覆盖）",
+                norm_symbols,
+            )
+            return {
+                "snapshot_date": snapshot_date,
+                "symbols": norm_symbols,
+                "touched_count": 0,
+                "actionable_symbols": [],
+                "skipped": "refresh_busy",
+            }
+        return _refresh_strategy_signals_for_symbols_locked(
+            norm_symbols,
+            snapshot_date=snapshot_date,
+            rebuild_candidates=rebuild_candidates,
+        )
+
+
+def _refresh_strategy_signals_for_symbols_locked(
+    norm_symbols: list[str],
+    *,
+    snapshot_date: str = "",
+    rebuild_candidates: bool = True,
+) -> dict:
     ensure_strategy_catalog()
     snapshot = (snapshot_date or "").strip()
     if rebuild_candidates:
@@ -2795,7 +2822,7 @@ def rebalance_strategy_weights(
             default_weight = float(c.get("default_weight", 1.0))
             all_metrics = by_all.get(code, {"sample_size": 0, "wins": 0, "avg_return_pct": 0.0})
             targets.append((code, "ALL", {"default_weight": default_weight, **all_metrics}))
-            for market in ("CN", "HK", "US"):
+            for market in ("CN",):
                 metrics = by_pair.get((code, market), {"sample_size": 0, "wins": 0, "avg_return_pct": 0.0})
                 targets.append((code, market, {"default_weight": default_weight, **metrics}))
 

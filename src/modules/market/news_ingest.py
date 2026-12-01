@@ -348,6 +348,7 @@ def ingest_news_sources(
     parallel: bool = True,
     plan: list[tuple[NewsSourceSpec, dict]] | None = None,
     only_sources: set[str] | list[str] | tuple[str, ...] | None = None,
+    exclude_sources: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> dict:
     """按 data_sources(type='event_news') 的开关与顺序采集一轮。
 
@@ -355,6 +356,7 @@ def ingest_news_sources(
     - ``plan``：显式指定源（测试/演练用）；为 None 时读数据库配置。
     - ``only_sources``：可选源白名单（如盘中高频轮询只抓 ``{"cls", "eastmoney"}``）；
       仍遵守数据库 ``data_sources`` 中的启用开关与优先级顺序。
+    - ``exclude_sources``：可选源黑名单（如盘中全源轮询跳过已在高频通道抓取的源，避免重复请求）。
 
     返回：
     - ``sources``：``{provider: 新入库条数}``，键序即本轮入库顺序
@@ -371,6 +373,9 @@ def ingest_news_sources(
         if only_sources is not None:
             allow = {str(k or "").strip().lower() for k in only_sources if str(k or "").strip()}
             plan = [pair for pair in plan if pair[0].key.lower() in allow]
+        if exclude_sources is not None:
+            deny = {str(k or "").strip().lower() for k in exclude_sources if str(k or "").strip()}
+            plan = [pair for pair in plan if pair[0].key.lower() not in deny]
         if not plan:
             logger.info("事件驱动采集：没有启用的新闻源，本轮跳过")
             return {"sources": {}, "enabled": [], "created_ids": []}

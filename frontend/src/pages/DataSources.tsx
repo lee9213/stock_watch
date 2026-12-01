@@ -345,6 +345,14 @@ export default function DataSourcesPage() {
                             {source.health.last_error ? t('configuration:dataSources.recentError') : ''}
                           </span>
                         )}
+                        {source.engine_attached && source.health && Number(source.health.breaker_remaining_s || 0) > 0 && (
+                          <span className="inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300">
+                            <AlertTriangle className="w-2.5 h-2.5" />
+                            {t('configuration:dataSources.breakerSkipping', {
+                              sec: Math.ceil(Number(source.health.breaker_remaining_s || 0)),
+                            })}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>

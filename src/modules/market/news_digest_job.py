@@ -252,7 +252,20 @@ async def _complete_digest(client, prompt: str) -> str:
 
 
 async def _ask_digest(prompt: str) -> tuple[dict | None, str | None]:
+    from src.modules.market.news_analysis import (
+        analysis_breaker_info,
+        is_quota_breaker_active,
+    )
     from src.platform.ai.usage_recorder import llm_usage_context
+
+    if is_quota_breaker_active():
+        info = analysis_breaker_info()
+        logger.warning(
+            "新闻速览跳过：AI 模型处于余额/鉴权长熔断中（剩余 %.0fs，%s）",
+            float(info.get("remaining_sec") or 0.0),
+            str(info.get("last_error") or "")[:120],
+        )
+        return None, None
 
     db = SessionLocal()
     try:

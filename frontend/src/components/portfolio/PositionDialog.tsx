@@ -33,7 +33,7 @@ interface Props {
   handlePositionSubmit: () => void
   marketBadge: (market: string) => { label: string; style: string }
 }
-export function PositionDialog({ positionDialogOpen, setPositionDialogOpen, editPositionId, positionForm, setPositionForm, accounts, positionDialogAccountId, positionSearchQuery, setPositionSearchQuery, positionSearchResults, setPositionSearchResults, showPositionDropdown, setShowPositionDropdown, positionSearchMarket, setPositionSearchMarket, positionSearching, positionDropdownRef, handlePositionSearchMarketChange, handlePositionSearchInput, selectPositionStock, handlePositionSubmit, marketBadge }: Props) {
+export function PositionDialog({ positionDialogOpen, setPositionDialogOpen, editPositionId, positionForm, setPositionForm, accounts, positionDialogAccountId, positionSearchQuery, setPositionSearchQuery, positionSearchResults, setPositionSearchResults, showPositionDropdown, setShowPositionDropdown, setPositionSearchMarket, positionSearching, positionDropdownRef, handlePositionSearchInput, selectPositionStock, handlePositionSubmit, marketBadge }: Props) {
   const { t: stockT } = useTranslation('configuration')
   return (
     <Dialog
@@ -75,27 +75,9 @@ export function PositionDialog({ positionDialogOpen, setPositionDialogOpen, edit
             <div>
               <div className="flex items-center gap-2 mb-2">
                 <Label className="mb-0">{stockT('stocksPage.messages.searchStock')}</Label>
-                <div className="flex items-center gap-1">
-                  {[
-                    { value: '', label: stockT('stocksPage.markets.all') },
-                    { value: 'CN', label: stockT('stocksPage.markets.cn') },
-                    { value: 'HK', label: stockT('stocksPage.markets.hk') },
-                    { value: 'US', label: stockT('stocksPage.markets.us') },
-                  ].map(opt => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => handlePositionSearchMarketChange(opt.value)}
-                      className={`text-[11px] px-2 py-0.5 rounded transition-colors ${
-                        positionSearchMarket === opt.value
-                          ? 'bg-primary text-primary-foreground'
-                          : 'bg-accent/50 text-muted-foreground hover:bg-accent'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+                <span className="text-[11px] px-2 py-0.5 rounded bg-primary/10 text-primary">
+                  {stockT('stocksPage.markets.cn')}
+                </span>
               </div>
               <div className="relative" ref={positionDropdownRef}>
                 <div className="relative">
@@ -104,7 +86,7 @@ export function PositionDialog({ positionDialogOpen, setPositionDialogOpen, edit
                     value={positionSearchQuery}
                     onChange={e => handlePositionSearchInput(e.target.value)}
                     onFocus={() => positionSearchResults.length > 0 && setShowPositionDropdown(true)}
-                    placeholder={stockT('stocksPage.messages.searchPlaceholder', { example: positionSearchMarket === 'HK' ? '00700 / 02800' : positionSearchMarket === 'US' ? 'AAPL / SPY' : positionSearchMarket === 'CN' ? '600519 / 510300' : '510300 / 02800 / SPY' })}
+                    placeholder={stockT('stocksPage.messages.searchPlaceholder', { example: '600519 / 510300' })}
                     className="pl-9"
                     autoComplete="off"
                   />

@@ -18,8 +18,7 @@ interface AssistantStockPickerProps {
 export function AssistantStockPicker({ onSelect, onCancel, disabled = false }: AssistantStockPickerProps) {
   const { t } = useTranslation('configuration')
   const assistantT = t as unknown as (key: string, options?: Record<string, unknown>) => string
-  const markets = ['CN', 'HK', 'US'].map(value => ({ value, label: assistantT(`assistantPage.stockPicker.markets.${value}`) }))
-  const [market, setMarket] = useState('CN')
+  const market = 'CN'
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<AssistantStockSearchResult[]>([])
   const [loading, setLoading] = useState(false)
@@ -77,25 +76,6 @@ export function AssistantStockPicker({ onSelect, onCancel, disabled = false }: A
           <h2 className="text-[14px] font-semibold text-foreground">{assistantT('assistantPage.stockPicker.title')}</h2>
           <p className="mt-0.5 text-[11px] text-muted-foreground">{assistantT('assistantPage.stockPicker.description')}</p>
         </div>
-      </div>
-
-      <div className="mt-3 grid grid-cols-3 gap-1 rounded-xl bg-accent/40 p-1" role="group" aria-label={assistantT('assistantPage.stockPicker.market')}>
-        {markets.map((item) => (
-          <button
-            key={item.value}
-            type="button"
-            onClick={() => setMarket(item.value)}
-            disabled={disabled}
-            aria-pressed={market === item.value}
-            className={`rounded-lg px-2 py-2 text-[12px] font-medium transition-colors ${
-              market === item.value
-                ? 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            {item.label}
-          </button>
-        ))}
       </div>
 
       <label className="mt-3 flex items-center gap-2 rounded-xl border border-border/70 bg-card/50 px-3 focus-within:ring-2 focus-within:ring-primary/20">

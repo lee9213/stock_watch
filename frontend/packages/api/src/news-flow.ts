@@ -74,8 +74,38 @@ export type NewsFlowDigestResponse = {
   timezone?: string
 }
 
+export type NewsFlowAnalysisBreaker = {
+  active: boolean
+  remaining_sec: number
+  fail_streak: number
+  reason?: string
+  last_error?: string
+}
+
+export type NewsFlowLatencySummary = {
+  sample_count: number
+  avg_sec: number | null
+  p95_sec: number | null
+  last_sec: number | null
+}
+
+export type NewsFlowStatus = {
+  running: boolean
+  queue_size?: number
+  queue_max?: number
+  pending_analysis?: number
+  market_phase?: string
+  analysis_breaker?: NewsFlowAnalysisBreaker
+  latency_metrics?: {
+    ingest_lag?: NewsFlowLatencySummary
+    analyze_batch?: NewsFlowLatencySummary
+    fast_path?: NewsFlowLatencySummary
+  }
+}
+
 export const newsFlowApi = {
   topics: () => fetchAPI<{ items: NewsFlowTopic[] }>('/news/flow/topics'),
+  status: () => fetchAPI<NewsFlowStatus>('/news/flow/status'),
   search: (params: { keyword?: string; page?: number; page_size?: number }) => {
     const query = new URLSearchParams()
     if (params.keyword) query.set('keyword', params.keyword)

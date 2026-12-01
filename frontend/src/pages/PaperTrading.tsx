@@ -127,13 +127,13 @@ export default function PaperTradingPage() {
   const [tradesPage, setTradesPage] = useState(0)
   const tradesPageSize = 20
 
-  // 市场视图（分段单选，切换即按该市场口径刷新统计）
-  const [marketView, setMarketView] = useState<MarketView>('ALL')
+  // 当前仅支持 A 股模拟盘
+  const marketView: MarketView = 'CN'
 
   // 资金配置
   const [configOpen, setConfigOpen] = useState(false)
   const [cfgTotal, setCfgTotal] = useState('')
-  const [cfgRatios, setCfgRatios] = useState<{ CN: string; HK: string; US: string }>({ CN: '', HK: '', US: '' })
+  const [cfgRatios, setCfgRatios] = useState<{ CN: string }>({ CN: '100' })
   const [cfgSaving, setCfgSaving] = useState(false)
 
   // 通知设置
@@ -177,7 +177,7 @@ export default function PaperTradingPage() {
       silentVersion > 0
     prevMarketRef.current = marketView
     prevRefreshRef.current = refreshVersion
-    const mkt = marketView === 'ALL' ? undefined : marketView
+    const mkt = marketView
     if (!silent) {
       setLoading(true)
       setAccount(null)
@@ -205,7 +205,7 @@ export default function PaperTradingPage() {
     const key = `${marketView}:${tradesPage}:${refreshVersion}`
     const silent = prevTradesKeyRef.current === key && silentVersion > 0
     prevTradesKeyRef.current = key
-    const mkt = marketView === 'ALL' ? undefined : marketView
+    const mkt = marketView
     if (!silent) {
       setTrades([])
       setTradesTotal(0)
@@ -266,14 +266,11 @@ export default function PaperTradingPage() {
   const handleOpenConfig = async () => {
     setConfigOpen(true)
     try {
-      // 以"全部"口径取总资金与各市场比例
       const acc = await paperTradingApi.getAccount()
       setCfgTotal(String(Math.round(acc.initial_capital)))
       const a = acc.market_allocations || {}
       setCfgRatios({
-        CN: String(Math.round((a.CN ?? 0) * 100)),
-        HK: String(Math.round((a.HK ?? 0) * 100)),
-        US: String(Math.round((a.US ?? 0) * 100)),
+        CN: String(Math.round((a.CN ?? 1) * 100)),
       })
     } catch {
       toast(message('configLoadFailed'), 'error')
@@ -283,13 +280,11 @@ export default function PaperTradingPage() {
   const handleSaveConfig = async () => {
     const total = Number(cfgTotal)
     const cn = Number(cfgRatios.CN) || 0
-    const hk = Number(cfgRatios.HK) || 0
-    const us = Number(cfgRatios.US) || 0
     if (!(total > 0)) {
       toast(message('capitalMustBePositive'), 'error')
       return
     }
-    if (cn + hk + us > 100) {
+    if (cn > 100) {
       toast(message('allocationOver100'), 'error')
       return
     }
@@ -297,7 +292,7 @@ export default function PaperTradingPage() {
     try {
       await paperTradingApi.updateSettings({
         initial_capital: total,
-        market_allocations: { CN: cn / 100, HK: hk / 100, US: us / 100 },
+        market_allocations: { CN: cn / 100 },
       })
       toast(message('configSaved'), 'success')
       setConfigOpen(false)
@@ -373,7 +368,7 @@ export default function PaperTradingPage() {
   }
 
   const totalPages = Math.ceil(tradesTotal / tradesPageSize)
-  const ratioSum = (Number(cfgRatios.CN) || 0) + (Number(cfgRatios.HK) || 0) + (Number(cfgRatios.US) || 0)
+  const ratioSum = Number(cfgRatios.CN) || 0
 
   return (
     <div className="space-y-5">
@@ -422,32 +417,14 @@ export default function PaperTradingPage() {
         </div>
       </div>
 
-      {/* Market View Filter + 资金配置 */}
+      {/* Market Info + 资金配置 */}
       {account && (
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm">
             <span className="text-muted-foreground text-xs">{tr('tradingMarket')}</span>
-            {(['ALL', 'CN', 'HK', 'US'] as const).map(m => {
-              const label = m === 'ALL' ? tr('all') : m === 'CN' ? tr('cn') : m === 'HK' ? tr('hk') : tr('us')
-              const active = marketView === m
-              const ratio = m !== 'ALL' ? account.market_allocations?.[m] : undefined
-              const isOff = m !== 'ALL' && (ratio ?? 0) <= 0
-              return (
-                <button
-                  key={m}
-                  onClick={() => setMarketView(m)}
-                  className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-all ${
-                    active
-                      ? 'bg-primary text-primary-foreground'
-                      : isOff
-                      ? 'bg-muted/50 text-muted-foreground'
-                      : 'bg-primary/10 text-primary ring-1 ring-primary/20'
-                  }`}
-                >
-                  {label}{m !== 'ALL' && ratio != null ? ` ${Math.round(ratio * 100)}%` : ''}
-                </button>
-              )
-            })}
+            <span className="px-2.5 py-1 rounded-lg text-xs font-medium bg-primary/10 text-primary ring-1 ring-primary/20">
+              {tr('cn')}{account.market_allocations?.CN != null ? ` ${Math.round(account.market_allocations.CN * 100)}%` : ''}
+            </span>
           </div>
           <Button data-tour="paper-capital" variant="outline" size="sm" className="h-8" onClick={handleOpenConfig}>
             <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -761,8 +738,8 @@ export default function PaperTradingPage() {
                   {tr('total', { ratio: ratioSum })}{ratioSum > 100 ? tr('over100') : ''}
                 </span>
               </div>
-              {(['CN', 'HK', 'US'] as const).map(m => {
-                const label = m === 'CN' ? tr('cn') : m === 'HK' ? tr('hk') : tr('us')
+              {(['CN'] as const).map(m => {
+                const label = tr('cn')
                 const pct = Number(cfgRatios[m]) || 0
                 const amount = ((Number(cfgTotal) || 0) * pct) / 100
                 return (

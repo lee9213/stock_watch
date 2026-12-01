@@ -5,7 +5,7 @@ export const common = {
     tagline: 'AI 驱动的股票监控助手',
     pageTitle: 'Watch',
     shortTitle: '盯盘侠',
-    description: 'AI 驱动的股票监控助手，覆盖 A 股、港股和美股，支持 TradingAgents 智能分析与异动提醒。',
+    description: 'AI 驱动的 A 股监控助手，支持实时事件驱动分析、TradingAgents 深度研判与异动提醒。',
   },
   actions: {
     add: '添加',

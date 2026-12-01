@@ -33,23 +33,8 @@ class PremarketOutlookAgent(SessionResearchAgent):
             ",".join(symbols[:12]),
         )
 
-        # 2. 获取美股指数（隔夜表现）
+        # 2. 隔夜指数（当前仅保留 A 股，不再拉取美股指数）
         us_indices = []
-        try:
-            from src.platform.marketdata.marketdata_client import get_market_data
-
-            items = await asyncio.to_thread(get_market_data().index_quotes, ["usDJI", "usIXIC", "usINX"])
-            for item in items:
-                us_indices.append(
-                    {
-                        "name": item.get("name") or item.get("symbol"),
-                        "current": item.get("current_price"),
-                        "change_pct": item.get("change_pct"),
-                    }
-                    )
-        except Exception as e:
-            logger.warning("[%s] 获取美股指数失败: %s", trace_id, e)
-        logger.info("[%s] 隔夜指数采集完成: count=%s", trace_id, len(us_indices))
 
         # 3/4. SignalPack（技术面+持仓+新闻）
         builder = SignalPackBuilder()

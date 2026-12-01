@@ -32,17 +32,17 @@ def get_platform() -> str:
 
 
 def stock_url(symbol: str, market: str, platform: str = "") -> str:
-    """生成股票行情页 URL。
+    """生成 A 股行情页 URL。
 
     Args:
-        symbol: 股票代码，如 "002837", "AAPL", "00883"
-        market: 市场代码，如 "CN", "US", "HK"
+        symbol: 股票代码，如 "002837"
+        market: 市场代码，固定为 "CN"
         platform: 平台代码，为空时从全局设置读取
     """
     if not platform:
         platform = get_platform()
 
-    m = market.upper()
+    m = (market or "CN").upper()
 
     if platform == "xueqiu":
         return _xueqiu_url(symbol, m)
@@ -63,10 +63,6 @@ def stock_link_markdown(symbol: str, market: str, platform: str = "") -> str:
 # ---------------------------------------------------------------------------
 
 def _xueqiu_url(symbol: str, market: str) -> str:
-    if market == "US":
-        return f"https://xueqiu.com/S/{symbol}"
-    if market == "HK":
-        return f"https://xueqiu.com/S/{symbol}"
     # CN A股
     from src.platform.marketdata.cn_symbol import get_cn_prefix
     prefix = get_cn_prefix(symbol, upper=True)

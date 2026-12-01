@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from functools import wraps
 from threading import RLock
 from datetime import date, datetime, timedelta, timezone
@@ -78,8 +79,17 @@ MAX_ENTRIES_PER_SCAN = max(1, _env_int("PAPER_MAX_ENTRIES_PER_SCAN", 2))
 MAX_OPEN_POSITIONS = max(1, _env_int("PAPER_MAX_OPEN_POSITIONS", 6))
 # 持仓成本合计占初始资金的上限
 MAX_TOTAL_EXPOSURE = _env_float("PAPER_MAX_TOTAL_EXPOSURE", 0.50)
-# 同板块（主题/上市板）最多持仓只数
+# 同板块（细分行业）最多持仓只数；未命中细分行业的宽泛上市板桶（主板/创业板/科创板/北交所）上限更宽
 MAX_POSITIONS_PER_SECTOR = max(1, _env_int("PAPER_MAX_POSITIONS_PER_SECTOR", 2))
+MAX_POSITIONS_PER_BROAD_BOARD = max(
+    MAX_POSITIONS_PER_SECTOR,
+    _env_int("PAPER_MAX_POSITIONS_PER_BROAD_BOARD", 4),
+)
+_BROAD_BOARD_BUCKETS = frozenset({"主板", "创业板", "科创板", "北交所"})
+# 20cm/30cm 高弹性板块（科创板/创业板/北交所）移动止损放宽倍数（默认 1.5x：4.5%启动/6%回撤）
+TRAILING_HIGH_VOL_MULT = max(1.0, min(2.5, _env_float("PAPER_TRAILING_HIGH_VOL_MULT", 1.5)))
+# 时间止损是否豁免已激活移动止损的盈利趋势仓（1=交给移动止损自然跟踪，不误杀主升浪）
+TIME_STOP_PROTECT_TRAILING = _env_bool("PAPER_TIME_STOP_PROTECT_TRAILING", True)
 # 平仓后多少个交易日内不再买同一只（0=不限制）
 REENTRY_COOLDOWN_SESSIONS = max(0, _env_int("PAPER_REENTRY_COOLDOWN_SESSIONS", 2))
 # 收盘前多少分钟起不再新开仓
@@ -107,10 +117,8 @@ BULL_REGIME_SIZE_MULT = max(0.5, min(1.5, _env_float("PAPER_BULL_REGIME_SIZE_MUL
 DAILY_LOSS_CIRCUIT_PCT = max(0.0, _env_float("PAPER_DAILY_LOSS_CIRCUIT_PCT", 2.0))
 DAILY_CONSECUTIVE_STOP_LIMIT = max(0, _env_int("PAPER_DAILY_STOP_LOSS_LIMIT", 2))
 DAILY_STOP_EXIT_REASONS = ("stop_loss", "news_bearish")
-# A 股最低成交额（元）；港股/美股单独下限。缺报价不拦。
+# A 股最低成交额（元）。缺报价不拦。
 MIN_TURNOVER_CN = _env_float("PAPER_MIN_TURNOVER_CN", 80_000_000.0)
-MIN_TURNOVER_HK = _env_float("PAPER_MIN_TURNOVER_HK", 8_000_000.0)
-MIN_TURNOVER_US = _env_float("PAPER_MIN_TURNOVER_US", 5_000_000.0)
 # 止损距买入价的允许区间（比例）；无效止损用默认值
 STOP_MIN_PCT = _env_float("PAPER_STOP_MIN_PCT", 0.03)
 STOP_MAX_PCT = _env_float("PAPER_STOP_MAX_PCT", 0.10)
@@ -176,9 +184,9 @@ def market_regime_multiplier(
     except Exception:
         row = None
     regime = str(getattr(row, "regime", "") or "neutral").strip().lower()
-    if regime == "bear":
+    if regime in ("bear", "bearish"):
         return float(BEAR_REGIME_SIZE_MULT), "bear"
-    if regime == "bull":
+    if regime in ("bull", "bullish"):
         return float(BULL_REGIME_SIZE_MULT), "bull"
     return 1.0, regime or "neutral"
 
@@ -271,13 +279,71 @@ def entry_window_open(market: str) -> bool:
     return now < close_at - timedelta(minutes=ENTRY_CUTOFF_MINUTES)
 
 
-def trailing_stop_line(entry_price: float, highest_price: float) -> float | None:
-    """浮盈达标后的移动止损线（不低于买入价）；未达标返回 None。"""
+def _is_high_vol_board(symbol: str, market: str = "CN") -> bool:
+    """是否为 A 股 20cm/30cm 高弹性涨跌停板块（创业板/科创板/北交所）。"""
+    if (market or "CN").strip().upper() != "CN":
+        return False
+    code = (symbol or "").strip()
+    return code.startswith(("300", "301", "688", "8", "4", "92"))
+
+
+def trailing_stop_line(
+    entry_price: float,
+    highest_price: float,
+    *,
+    symbol: str = "",
+    market: str = "CN",
+) -> float | None:
+    """浮盈达标后的移动止损线（不低于买入价）；未达标返回 None。
+
+    未传 ``symbol`` 或 10cm 主板沿用基础参数（默认 3% 启动 / 4% 回撤）；
+    A 股 20cm/30cm 弹性板按 ``TRAILING_HIGH_VOL_MULT`` 放宽阈值，减少正常振幅洗出。
+    """
     if entry_price <= 0 or highest_price <= 0:
         return None
-    if (highest_price - entry_price) / entry_price < MIN_PROFIT_FOR_TRAILING:
+    mult = float(TRAILING_HIGH_VOL_MULT) if symbol and _is_high_vol_board(symbol, market) else 1.0
+    min_profit = float(MIN_PROFIT_FOR_TRAILING) * mult
+    trail_pct = min(0.15, float(TRAILING_STOP_PCT) * mult)
+    if (highest_price - entry_price) / entry_price < min_profit:
         return None
-    return max(entry_price, highest_price * (1 - TRAILING_STOP_PCT))
+    return max(entry_price, highest_price * (1 - trail_pct))
+
+
+def _sector_cap_for(bucket: str) -> int:
+    """细分行业桶走严格上限，回退到宽泛上市板桶（主板等）时使用更宽配额避免误杀跨行业标的。"""
+    if bucket in _BROAD_BOARD_BUCKETS:
+        return max(int(MAX_POSITIONS_PER_SECTOR), int(MAX_POSITIONS_PER_BROAD_BOARD))
+    return int(MAX_POSITIONS_PER_SECTOR)
+
+
+def _is_suspicious_stop_quote(
+    pos: PaperTradingPosition,
+    current_price: float,
+    quote: dict,
+) -> tuple[bool, str]:
+    """疑似异常毛刺价或除权跳空校验：防单次数据源错误报价误触止损。
+
+    仅在价格骤跌超过市场单日合理涨跌停范围（主板 >12.5%、20cm >22.5%、北交所 >32.5%）
+    时返回 True，由调用方先跳过一轮并等待下一轮二次确认。
+    """
+    mkt = (pos.stock_market or "CN").strip().upper() or "CN"
+    if mkt != "CN":
+        return False, ""
+    code = (pos.stock_symbol or "").strip()
+    if code.startswith(("8", "4", "92")):
+        max_drop = 0.325
+    elif code.startswith(("300", "301", "688")):
+        max_drop = 0.225
+    else:
+        max_drop = 0.125
+
+    prev_close = _safe_float(quote.get("prev_close"))
+    if prev_close is None or prev_close <= 0:
+        return False, ""
+    drop = (prev_close - current_price) / prev_close
+    if drop > max_drop:
+        return True, f"drop={drop*100:.1f}%>max({max_drop*100:.1f}%,prev_close={prev_close:.4f})"
+    return False, ""
 
 
 def trading_days_held(market: str, opened_at: datetime, now: datetime) -> int:
@@ -326,17 +392,31 @@ def lot_size(symbol: str, market: str = "CN") -> int:
 
 
 def industry_bucket(symbol: str, name: str | None = None) -> str:
-    """粗分主题/上市板，用于同板块持仓上限。"""
+    """按主流细分行业分桶，未命中细分行业时再回退上市板，用于同板块持仓上限控制。"""
     text = (name or "").replace(" ", "").replace("\u3000", "")
     rules = (
-        ("白酒", ("茅台", "五粮液", "汾酒", "洋河", "泸州", "古井", "今世缘", "水井坊")),
+        ("白酒", ("茅台", "五粮液", "汾酒", "洋河", "泸州", "古井", "今世缘", "水井坊", "舍得", "酒鬼", "口子窖")),
         ("银行", ("银行",)),
-        ("证券", ("证券", "券商")),
-        ("医药", ("药业", "医药", "生物", "制药")),
-        ("通信", ("通信", "光电", "光纤", "光模块", "中际", "天孚", "新易盛", "中兴")),
-        ("半导体", ("芯片", "半导体", "硅", "存储", "中芯", "寒武", "海光", "澜起", "长鑫")),
-        ("机器人", ("机器人", "谐波", "伺服", "宇树", "汇川", "埃斯顿")),
-        ("传媒", ("传媒", "数科", "网络", "影视", "游戏")),
+        ("证券", ("证券", "券商", "东方财富", "同花顺", "指南针")),
+        ("保险", ("保险", "人寿", "人保", "平安", "太保", "新华")),
+        ("医药", ("药业", "医药", "生物", "制药", "医疗", "药明", "恒瑞", "迈瑞", "片仔癀", "爱尔")),
+        ("通信", ("通信", "光电", "光纤", "光模块", "中际", "天孚", "新易盛", "中兴", "亨通", "长飞")),
+        ("半导体", ("芯片", "半导体", "硅", "存储", "中芯", "寒武", "海光", "澜起", "长鑫", "兆易", "韦尔", "北方华创")),
+        ("机器人", ("机器人", "谐波", "伺服", "宇树", "汇川", "埃斯顿", "拓普", "三花")),
+        ("传媒", ("传媒", "数科", "网络", "影视", "游戏", "出版", "光线", "昆仑")),
+        ("新能源", ("新能源", "光伏", "锂电", "锂业", "电池", "储能", "风电", "隆基", "宁德", "阳光电源", "通威", "亿纬")),
+        ("电力", ("电力", "电网", "能源", "核电", "水电", "火电", "特高压", "国电", "华能", "长江电力")),
+        ("煤炭", ("煤业", "煤炭", "煤电", "神华", "陕煤", "兖矿", "潞安")),
+        ("油气", ("石油", "石化", "油气", "油服", "海油", "燃气")),
+        ("有色金属", ("黄金", "矿业", "铜业", "铝业", "稀土", "有色", "钨业", "紫金", "洛阳钼", "北方稀土")),
+        ("军工航天", ("军工", "航发", "航天", "航空", "防务", "兵器", "船舶", "成飞", "沈飞", "中航")),
+        ("汽车", ("汽车", "整车", "汽配", "轮胎", "比亚迪", "赛力斯", "长安", "长城", "江淮", "宇通")),
+        ("消费电子", ("电子", "声学", "立讯", "歌尔", "蓝思", "工业富联", "鹏鼎", "东山精密", "沪电")),
+        ("算力软件", ("软件", "算力", "数据", "云", "智算", "科大讯飞", "金山", "用友", "浪潮", "曙光")),
+        ("化工", ("化工", "化学", "新材", "聚氨酯", "万华", "荣盛", "恒力", "氟", "磷")),
+        ("建材钢铁", ("水泥", "玻璃", "钢铁", "钢构", "建材", "海螺", "宝钢", "东方雨虹")),
+        ("交运物流", ("航运", "港口", "机场", "物流", "快递", "高速", "铁路", "顺丰", "中远")),
+        ("地产基建", ("地产", "置业", "建工", "建筑", "中铁", "中建", "交建", "万科", "保利")),
     )
     for bucket, keywords in rules:
         if any(key in text for key in keywords):
@@ -435,13 +515,13 @@ def _safe_float(v: Any) -> float | None:
 # 分市场资金配置（投资比例 → 子池现金）
 # ---------------------------------------------------------------------------
 
-ALL_MARKETS: tuple[str, ...] = ("CN", "HK", "US")
-# 默认资金全部给 A 股；港股/美股不自动开仓（账户可另行覆盖 market_allocations）。
-DEFAULT_ALLOCATIONS: dict[str, float] = {"CN": 1.0, "HK": 0.0, "US": 0.0}
+ALL_MARKETS: tuple[str, ...] = ("CN",)
+# 当前仅支持 A 股模拟盘（100% 资金投入 CN）。
+DEFAULT_ALLOCATIONS: dict[str, float] = {"CN": 1.0}
 
 
 def normalize_allocations(raw: dict | None) -> dict[str, float]:
-    """补齐三市场、clamp 到 [0,1]，返回 {market: ratio}。"""
+    """补齐市场配置、clamp 到 [0,1]，返回 {market: ratio}。"""
     raw = raw or {}
     out: dict[str, float] = {}
     for m in ALL_MARKETS:
@@ -458,7 +538,8 @@ def market_allocations_or_default(account: Any) -> dict[str, float]:
     raw = getattr(account, "market_allocations", None) or {}
     if not raw:
         return dict(DEFAULT_ALLOCATIONS)
-    return normalize_allocations(raw)
+    norm = normalize_allocations(raw)
+    return norm if sum(norm.values()) > 0 else dict(DEFAULT_ALLOCATIONS)
 
 
 def allocations_from_excluded(excluded: list[str] | None) -> dict[str, float]:
@@ -467,8 +548,7 @@ def allocations_from_excluded(excluded: list[str] | None) -> dict[str, float]:
     weights = {m: DEFAULT_ALLOCATIONS[m] for m in ALL_MARKETS if m not in excluded_set}
     total = sum(weights.values())
     if total <= 0:
-        # 全部被排除：兜底投 A 股
-        return {"CN": 1.0, "HK": 0.0, "US": 0.0}
+        return {"CN": 1.0}
     return {m: round(weights.get(m, 0.0) / total, 6) for m in ALL_MARKETS}
 
 
@@ -741,7 +821,7 @@ def quote_passes_tape_gate(
     if pct is not None and pct <= 0:
         return False, "intraday_unconfirmed"
     turnover = _safe_float(q.get("turnover"))
-    floors = {"CN": MIN_TURNOVER_CN, "HK": MIN_TURNOVER_HK, "US": MIN_TURNOVER_US}
+    floors = {"CN": MIN_TURNOVER_CN}
     floor = float(floors.get(mkt) or 0.0)
     if turnover is not None and floor > 0 and turnover < floor:
         return False, "low_liquidity"
@@ -935,7 +1015,7 @@ class PaperTradingEngine:
             if key in seen:
                 continue
             bucket = industry_bucket(sig.stock_symbol, sig.stock_name)
-            if sector_counts.get(bucket, 0) >= int(MAX_POSITIONS_PER_SECTOR):
+            if sector_counts.get(bucket, 0) >= _sector_cap_for(bucket):
                 skipped_gate += 1
                 logger.info(
                     "[模拟盘] 跳过入场 %s:%s reason=sector_cap sector=%s",
@@ -1025,7 +1105,7 @@ class PaperTradingEngine:
             if alloc.get(mkt, 0.0) <= 0:
                 continue  # 该市场比例为 0，不投入
             bucket = industry_bucket(sig.stock_symbol, sig.stock_name)
-            if sector_counts.get(bucket, 0) >= int(MAX_POSITIONS_PER_SECTOR):
+            if sector_counts.get(bucket, 0) >= _sector_cap_for(bucket):
                 logger.info(
                     "[模拟盘] 跳过入场 %s:%s reason=sector_cap sector=%s",
                     sig.stock_market,
@@ -1222,6 +1302,34 @@ class PaperTradingEngine:
             if current_price is None or current_price <= 0:
                 continue
 
+            # 异常毛刺价 / 疑似除权跳空防护：单次报价骤跌超出市场合理涨跌停范围时先跳过本轮
+            # （不污染现价也不误触止损），若下一轮仍持续跌破再放行确认。
+            suspicious_cache = getattr(self, "_suspicious_stop_seen", None)
+            if suspicious_cache is None:
+                suspicious_cache = {}
+                self._suspicious_stop_seen = suspicious_cache
+            if pos.stop_loss and current_price <= pos.stop_loss:
+                is_susp, susp_reason = _is_suspicious_stop_quote(pos, current_price, quote)
+                if is_susp:
+                    pos_key = int(pos.id or 0)
+                    now_ts = time.monotonic()
+                    first_seen = suspicious_cache.get(pos_key)
+                    if first_seen is None or (now_ts - first_seen) > 300.0:
+                        suspicious_cache[pos_key] = now_ts
+                        logger.warning(
+                            "[模拟盘] 疑似异常毛刺/除权报价，暂缓止损等待下轮复核 %s:%s price=%.4f (%s)",
+                            pos.stock_market,
+                            pos.stock_symbol,
+                            current_price,
+                            susp_reason,
+                        )
+                        continue
+                    suspicious_cache.pop(pos_key, None)
+                elif pos.id is not None:
+                    suspicious_cache.pop(int(pos.id), None)
+            elif pos.id is not None:
+                suspicious_cache.pop(int(pos.id), None)
+
             # 更新现价、净浮动盈亏(含若此刻平仓的双边成本)、持仓期最高价
             pos.current_price = current_price
             _buy_cost_u = -COST_MODEL.fill("buy", pos.entry_price, pos.quantity).cash_delta
@@ -1261,8 +1369,13 @@ class PaperTradingEngine:
                 closed += 1
                 continue
 
-            # 移动止损:浮盈达标后,从持仓最高价回撤超阈值则离场(离场线不低于买入价)
-            trail_line = trailing_stop_line(pos.entry_price, pos.highest_price or 0.0)
+            # 移动止损:浮盈达标后,从持仓最高价回撤超阈值则离场(离场线不低于买入价；20cm/30cm 板块自动放宽)
+            trail_line = trailing_stop_line(
+                pos.entry_price,
+                pos.highest_price or 0.0,
+                symbol=pos.stock_symbol or "",
+                market=pos.stock_market or "CN",
+            )
             if trail_line is not None and current_price <= trail_line:
                 trade = self._close_position(db, account, pos, current_price, "trailing_stop")
                 exit_events.append((pos, trade))
@@ -1334,6 +1447,20 @@ class PaperTradingEngine:
                     max_days = min(int(sig_hold), int(DEFAULT_TIME_STOP_DAYS))
             if pos.opened_at:
                 if trading_days_held(pos.stock_market, pos.opened_at, _utc_now()) >= max_days:
+                    # 强势浮盈且已激活移动止损保护的仓位，交由移动止损自然跟踪主升浪，不机械时间止损
+                    if (
+                        TIME_STOP_PROTECT_TRAILING
+                        and trail_line is not None
+                        and current_price > pos.entry_price
+                    ):
+                        logger.debug(
+                            "[模拟盘] 跳过时间止损（移动止损保护盈利趋势中）%s:%s price=%.4f trail=%.4f",
+                            pos.stock_market,
+                            pos.stock_symbol,
+                            current_price,
+                            trail_line,
+                        )
+                        continue
                     trade = self._close_position(db, account, pos, current_price, "time_stop")
                     exit_events.append((pos, trade))
                     closed += 1

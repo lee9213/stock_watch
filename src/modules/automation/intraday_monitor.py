@@ -17,7 +17,7 @@ def is_market_trading(market):
     return market_allowed("intraday_monitor", market)
 
 def market_label(market, language="zh-CN"):
-    return {MarketCode.CN: "A-shares", MarketCode.HK: "Hong Kong market", MarketCode.US: "U.S. market"}.get(market, market.value) if language == "en-US" else {MarketCode.CN: "A股", MarketCode.HK: "港股", MarketCode.US: "美股"}.get(market, market.value)
+    return "A-shares" if language == "en-US" else "A股"
 
 
 class IntradayMonitorAgent(SessionResearchAgent):

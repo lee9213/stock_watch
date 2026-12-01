@@ -42,8 +42,16 @@ def _cache_get(key: str, ttl_s: int) -> object | None:
     return obj
 
 
+_CACHE_MAX_SIZE = 256
+
+
 def _cache_set(key: str, obj: object) -> None:
-    _cache[key] = (time.time(), obj)
+    now = time.time()
+    if key not in _cache and len(_cache) >= _CACHE_MAX_SIZE:
+        evict_n = max(1, _CACHE_MAX_SIZE // 4)
+        for k, _ in sorted(_cache.items(), key=lambda kv: kv[1][0])[:evict_n]:
+            _cache.pop(k, None)
+    _cache[key] = (now, obj)
 
 
 def _to_number(value) -> float | None:
@@ -68,8 +76,7 @@ def _pick_num(mapping: dict, keys: list[str]) -> float | None:
 
 
 def _normalize_market(market: str) -> str:
-    m = (market or "CN").strip().upper()
-    return m if m in ("CN", "HK", "US") else "CN"
+    return "CN"
 
 
 def _latest_snapshot_stocks(db: Session, market: str, limit: int = 120) -> list[dict]:

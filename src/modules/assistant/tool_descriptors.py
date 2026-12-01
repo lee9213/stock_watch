@@ -95,7 +95,7 @@ PANWATCH_TOOL_DESCRIPTORS: tuple[ToolDescriptor, ...] = (
     ToolDescriptor(
         tool_name="get_market_status",
         title="查询市场状态",
-        summary="查询 A 股、港股和美股当前交易状态及交易时段。",
+        summary="查询 A 股当前交易状态及交易时段。",
         use_cases=["查看市场是否开盘", "查询交易时间", "现在能交易吗"],
         keywords=["开盘", "收盘", "交易时间", "交易状态", "市场状态"],
         aliases=["现在开市吗", "今天开盘吗", "市场开了吗"],

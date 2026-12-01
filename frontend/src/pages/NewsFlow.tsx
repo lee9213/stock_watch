@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { useIntradayAutoRefresh } from '@/hooks/use-intraday-auto-refresh'
-import { ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, RefreshCw } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, RefreshCw } from 'lucide-react'
 import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
-import { newsFlowApi, type NewsFlowDigest, type NewsFlowItem, type NewsFlowTopic } from '@panwatch/api'
+import { newsFlowApi, type NewsFlowDigest, type NewsFlowItem, type NewsFlowStatus, type NewsFlowTopic } from '@panwatch/api'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@panwatch/base-ui/components/ui/select'
 import { useToast } from '@panwatch/base-ui/components/ui/toast'
 
@@ -58,17 +59,8 @@ function newsTimeLabel(iso: string): string {
 
 function stockHref(rawCode: string): string {
   const upper = String(rawCode || '').trim().toUpperCase()
-  const suffix = upper.match(/\.(SH|SZ|BJ|HK|US)$/)?.[1]
-  const code = upper.replace(/\.(SH|SZ|BJ|HK|US)$/, '')
-  let market = 'ab'
-  let symbol = code
-  if (suffix === 'HK' || /^\d{4,5}$/.test(code)) {
-    market = 'hk'
-    symbol = code.padStart(5, '0')
-  } else if (suffix === 'US' || /^[A-Z][A-Z.-]*$/.test(code)) {
-    market = 'us'
-  }
-  return `https://gushitong.baidu.com/stock/${market}-${encodeURIComponent(symbol)}`
+  const code = upper.replace(/\.(SH|SZ|BJ)$/, '')
+  return `https://gushitong.baidu.com/stock/ab-${encodeURIComponent(code)}`
 }
 
 function sourceLabel(item: NewsFlowItem, tr: TFunction<'newsFlow'>): string {
@@ -141,6 +133,7 @@ function visiblePages(current: number, last: number): number[] {
 export default function NewsFlowPage() {
   const { t } = useTranslation('newsFlow')
   const { toast } = useToast()
+  const navigate = useNavigate()
   const [topics, setTopics] = useState<NewsFlowTopic[]>([])
   const [activeTopic, setActiveTopic] = useState('')
   const [items, setItems] = useState<NewsFlowItem[]>([])
@@ -157,6 +150,7 @@ export default function NewsFlowPage() {
   const [showHighlights, setShowHighlights] = useState(false)
   const [expandedReasonIds, setExpandedReasonIds] = useState<string[]>([])
   const [ingesting, setIngesting] = useState(false)
+  const [flowStatus, setFlowStatus] = useState<NewsFlowStatus | null>(null)
   const requestSeq = useRef(0)
   const alive = useRef(true)
   const digestTimer = useRef<ReturnType<typeof setTimeout>>()
@@ -294,10 +288,20 @@ export default function NewsFlowPage() {
     }
   }
 
+  const loadStatus = useCallback(async () => {
+    try {
+      const data = await newsFlowApi.status()
+      if (alive.current) setFlowStatus(data)
+    } catch {
+      // 状态查询失败不影响主列表
+    }
+  }, [])
+
   useEffect(() => {
     alive.current = true
     void loadTopics().catch(() => toast(t('loadFailed'), 'error'))
     void loadDigest().then(scheduleDigestPoll)
+    void loadStatus()
     return () => {
       alive.current = false
       requestSeq.current += 1
@@ -315,9 +319,10 @@ export default function NewsFlowPage() {
     if (!hasPending || !activeTopic || loading) return
     const timer = setTimeout(() => {
       void loadNews(activeTopic, page, pageSize, true)
+      void loadStatus()
     }, PENDING_POLL_MS)
     return () => clearTimeout(timer)
-  }, [hasPending, items, activeTopic, page, pageSize, loading, loadNews])
+  }, [hasPending, items, activeTopic, page, pageSize, loading, loadNews, loadStatus])
 
   // 盘中每 30 秒静默刷新当前主题快讯与速览，仅在首页（page=1）且页面可见时触发
   useIntradayAutoRefresh(
@@ -325,9 +330,27 @@ export default function NewsFlowPage() {
       if (!activeTopic || loading || page !== 1) return
       void loadNews(activeTopic, 1, pageSize, true)
       void loadDigest(true)
+      void loadStatus()
     },
     { enabled: Boolean(activeTopic) && page === 1, intervalMs: 30_000 },
   )
+
+  const breaker = flowStatus?.analysis_breaker
+  const qsize = Number(flowStatus?.queue_size || 0)
+  const qmax = Number(flowStatus?.queue_max || 200)
+  const pendingCount = Number(flowStatus?.pending_analysis || 0)
+  const breakerActive = Boolean(breaker?.active)
+  const isQuotaError = breaker?.reason === 'quota_or_auth'
+  const showBacklogAlert = !breakerActive && qmax > 0 && qsize >= Math.ceil(qmax * 0.8) && pendingCount > 0
+  const latencyParts = useMemo(() => {
+    const lm = flowStatus?.latency_metrics
+    if (!lm) return []
+    const parts: string[] = []
+    if (lm.ingest_lag?.p95_sec != null) parts.push(t('latencyIngest', { sec: lm.ingest_lag.p95_sec }))
+    if (lm.analyze_batch?.p95_sec != null) parts.push(t('latencyAnalyze', { sec: lm.analyze_batch.p95_sec }))
+    if (lm.fast_path?.p95_sec != null) parts.push(t('latencyFastPath', { sec: lm.fast_path.p95_sec }))
+    return parts
+  }, [flowStatus?.latency_metrics, t])
 
   const selectTopic = (key: string) => {
     setActiveTopic(key)
@@ -357,6 +380,42 @@ export default function NewsFlowPage() {
 
       <div className={styles.main}>
         <div className={`${styles.mainScroll} scrollbar`}>
+        {breakerActive || showBacklogAlert ? (
+          <div className={`${styles.alertBanner} ${isQuotaError ? styles.alertBannerDanger : ''}`}>
+            <div className={styles.alertBannerBody}>
+              <div className={styles.alertBannerTitle}>
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+                <span>
+                  {breakerActive
+                    ? (isQuotaError ? t('breakerQuotaTitle') : t('breakerTransientTitle'))
+                    : t('breakerBacklogTitle')}
+                </span>
+              </div>
+              <div className={styles.alertBannerMeta}>
+                {breakerActive
+                  ? t('breakerDetail', {
+                      pending: pendingCount >= 0 ? pendingCount : '-',
+                      qsize,
+                      qmax,
+                      sec: Math.ceil(Number(breaker?.remaining_sec || 0)),
+                    })
+                  : t('backlogDetail', {
+                      pending: pendingCount >= 0 ? pendingCount : '-',
+                      qsize,
+                      qmax,
+                    })}
+                {breakerActive && breaker?.last_error ? ` · ${breaker.last_error}` : ''}
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnPlain}`}
+              onClick={() => navigate('/settings')}
+            >
+              {t('gotoSettings')}
+            </button>
+          </div>
+        ) : null}
         <section className={styles.digest}>
           <div className={styles.digestHead}>
             <span className={styles.spark}>AI</span>
@@ -427,6 +486,7 @@ export default function NewsFlowPage() {
                 {t('basedOn', { count: digest.news_count || 0 })}
                 {digest.model ? ` · ${digest.model}` : ''}
                 {digest.trigger_type === 'manual' ? ` · ${t('manual')}` : ''}
+                {latencyParts.length ? ` · ${t('latencySummary')}${latencyParts.join(' / ')}` : ''}
               </div>
             </>
           ) : (

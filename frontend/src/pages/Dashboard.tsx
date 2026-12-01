@@ -74,20 +74,15 @@ function formatHeaderTime(d: Date, translate: (key: string, options?: Record<str
   return translate('dashboard.refreshed', { time: `${y}-${m}-${day} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })}` })
 }
 
-// 市场分布 stacked 条配色:CN 用品牌色,US/HK 用差异化色区分
+// 市场分布 stacked 条配色（A股）
 const MARKET_BAR_CLS: Record<string, string> = {
   CN: 'bg-primary',
-  US: 'bg-emerald-500',
-  HK: 'bg-orange-500',
 }
 
 const INDEX_TRANSLATION_KEYS: Record<string, string> = {
   '000001': 'sseComposite',
   '399001': 'szseComponent',
   '399006': 'chinext',
-  HSI: 'hangSeng',
-  IXIC: 'nasdaq',
-  DJI: 'dowJones',
   '000300': 'csi300',
 }
 

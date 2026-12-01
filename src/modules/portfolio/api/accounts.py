@@ -22,88 +22,9 @@ from src.web.errors import ai_api_error, api_error
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-# 汇率缓存
-_hkd_rate_cache: dict = {"rate": 0.92, "ts": 0}  # 港币默认汇率 0.92
-_usd_rate_cache: dict = {"rate": 7.25, "ts": 0}  # 美元默认汇率 7.25
-EXCHANGE_RATE_TTL = 3600  # 1 小时缓存
-
-
 def cached_fx_rate(market: str) -> float:
-    """读取进程内已缓存的汇率（不触发外网请求，供 DB-only 汇总复用）。"""
-    code = (market or "CN").strip().upper() or "CN"
-    if code == "HK":
-        return float(_hkd_rate_cache["rate"])
-    if code == "US":
-        return float(_usd_rate_cache["rate"])
+    """当前仅支持 A 股人民币计价，汇率恒为 1.0。"""
     return 1.0
-
-
-def get_hkd_cny_rate() -> float:
-    """获取港币兑人民币汇率"""
-    global _hkd_rate_cache
-
-    # 检查缓存
-    if time.time() - _hkd_rate_cache["ts"] < EXCHANGE_RATE_TTL:
-        return _hkd_rate_cache["rate"]
-
-    # 从新浪财经获取汇率
-    try:
-        resp = httpx.get(
-            "https://hq.sinajs.cn/list=fx_shkdcny",
-            timeout=5,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Referer": "https://finance.sina.com.cn/"
-            }
-        )
-        # 格式: var hq_str_fx_shkdcny="时间,汇率,..."
-        text = resp.text
-        if "=" in text and "," in text:
-            data = text.split('"')[1]
-            parts = data.split(",")
-            if len(parts) > 1:
-                rate = float(parts[1])
-                _hkd_rate_cache = {"rate": rate, "ts": time.time()}
-                logger.info(f"更新港币汇率: {rate}")
-                return rate
-    except Exception as e:
-        logger.warning(f"获取港币汇率失败，使用缓存: {e}")
-
-    return _hkd_rate_cache["rate"]
-
-
-def get_usd_cny_rate() -> float:
-    """获取美元兑人民币汇率"""
-    global _usd_rate_cache
-
-    # 检查缓存
-    if time.time() - _usd_rate_cache["ts"] < EXCHANGE_RATE_TTL:
-        return _usd_rate_cache["rate"]
-
-    # 从新浪财经获取汇率
-    try:
-        resp = httpx.get(
-            "https://hq.sinajs.cn/list=fx_susdcny",
-            timeout=5,
-            headers={
-                "User-Agent": "Mozilla/5.0",
-                "Referer": "https://finance.sina.com.cn/"
-            }
-        )
-        # 格式: var hq_str_fx_susdcny="时间,汇率,..."
-        text = resp.text
-        if "=" in text and "," in text:
-            data = text.split('"')[1]
-            parts = data.split(",")
-            if len(parts) > 1:
-                rate = float(parts[1])
-                _usd_rate_cache = {"rate": rate, "ts": time.time()}
-                logger.info(f"更新美元汇率: {rate}")
-                return rate
-    except Exception as e:
-        logger.warning(f"获取美元汇率失败，使用缓存: {e}")
-
-    return _usd_rate_cache["rate"]
 
 
 # ========== Pydantic Models ==========
@@ -447,11 +368,6 @@ def get_portfolio_summary(
     # 获取实时行情（可选）
     quotes = _fetch_quotes_for_stocks(stocks) if include_quotes else {}
 
-    # 保存后的元数据刷新可复用汇率缓存,避免等待外部源。
-    markets = {stock.market for stock in stocks}
-    hkd_rate = get_hkd_cny_rate() if refresh_exchange_rates and "HK" in markets else _hkd_rate_cache["rate"]
-    usd_rate = get_usd_cny_rate() if refresh_exchange_rates and "US" in markets else _usd_rate_cache["rate"]
-
     # 计算各账户持仓
     account_summaries = []
     grand_total_market_value = 0.0
@@ -484,14 +400,8 @@ def get_portfolio_summary(
             change_pct = daily_fields["change_pct"]
             prev_close = quote.get("prev_close") if quote else None
 
-            # 根据市场确定汇率
-            is_foreign = stock.market in ("HK", "US")
-            if stock.market == "HK":
-                rate = hkd_rate
-            elif stock.market == "US":
-                rate = usd_rate
-            else:
-                rate = 1.0
+            # 当前仅支持 A 股（人民币计价）
+            rate = 1.0
 
             market_value = None
             market_value_cny = None
@@ -508,12 +418,12 @@ def get_portfolio_summary(
                 acc_daily_pnl += daily_pnl
 
             cost = pos.cost_price * pos.quantity
-            cost_cny = cost * rate  # 假设成本价也是原币种
+            cost_cny = cost * rate
             acc_cost += cost_cny
 
             if current_price is not None:
-                market_value = current_price * pos.quantity  # 原币种市值
-                market_value_cny = market_value * rate  # 人民币市值
+                market_value = current_price * pos.quantity
+                market_value_cny = market_value * rate
                 pnl = market_value_cny - cost_cny
                 pnl_pct = (pnl / cost_cny * 100) if cost_cny > 0 else 0.0
 
@@ -545,7 +455,7 @@ def get_portfolio_summary(
                 "pnl_pct": round(pnl_pct, 2) if pnl_pct is not None else None,
                 "daily_pnl": round(daily_pnl, 2) if daily_pnl is not None else None,
                 "daily_pnl_pct": round(daily_pnl_pct, 2) if daily_pnl_pct is not None else None,
-                "exchange_rate": rate if is_foreign else None,
+                "exchange_rate": None,
                 "daily_move_status": daily_fields["daily_move_status"],
                 "quote_date": daily_fields["quote_date"],
             })
@@ -608,10 +518,7 @@ def get_portfolio_summary(
             "available_funds": round(grand_available_funds, 2),
             "total_assets": round(grand_total_assets, 2),
         },
-        "exchange_rates": {
-            "HKD_CNY": hkd_rate,
-            "USD_CNY": usd_rate,
-        },
+        "exchange_rates": {},
         "quotes": quotes_dict,  # 可选：返回行情数据
     }
 
@@ -679,9 +586,6 @@ def _gather_holdings(db: Session) -> list[dict]:
     stocks = db.query(Stock).filter(Stock.id.in_(stock_ids)).all() if stock_ids else []
     stock_map = {s.id: s for s in stocks}
     quotes = _fetch_quotes_for_stocks(stocks) if stocks else {}
-    markets = {stock.market for stock in stocks}
-    hkd = get_hkd_cny_rate() if "HK" in markets else 1.0
-    usd = get_usd_cny_rate() if "US" in markets else 1.0
 
     out: list[dict] = []
     seen: dict[tuple[str, str], dict] = {}
@@ -690,7 +594,7 @@ def _gather_holdings(db: Session) -> list[dict]:
             stock = stock_map.get(pos.stock_id)
             if not stock:
                 continue
-            rate = hkd if stock.market == "HK" else usd if stock.market == "US" else 1.0
+            rate = 1.0
             quote = quotes.get(stock.symbol)
             price = quote.get("current_price") if quote else None
             cost_cny = pos.cost_price * pos.quantity * rate

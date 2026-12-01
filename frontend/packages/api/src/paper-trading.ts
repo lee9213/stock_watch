@@ -37,7 +37,7 @@ export interface PaperTradingAccountResponse {
   updated_at: string
 }
 
-export type MarketView = 'ALL' | 'CN' | 'HK' | 'US'
+export type MarketView = 'ALL' | 'CN'
 export type SettlementStatus = 'pending' | 'settled' | 'unknown' | 'legacy'
 
 export interface PaperTradingPositionItem {

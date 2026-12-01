@@ -237,7 +237,7 @@ def _account_summary(db: Session, acc: PaperTradingAccount, market: str | None) 
     funds = cash_summary(db, cash, market)
     funds["buying_power"] = round(market_available_cash(db, acc, market), 2)
     funds["settled_cash"] = min(funds["settled_cash"],
-        round(buying_power(db, acc.current_capital, "US", all_markets=True), 2))
+        round(buying_power(db, acc.current_capital, "CN", all_markets=True), 2))
     return _serialize_account_dict(
         acc,
         initial=acc.initial_capital * ratio,
@@ -517,7 +517,7 @@ def _update_settings(body: UpdateSettingsBody, db: Session):
         # 同步派生 excluded_markets（比例 0 即排除），兼容旧读取
         acc.excluded_markets = [m for m in ALL_MARKETS if alloc.get(m, 0.0) <= 0]
     elif body.excluded_markets is not None:
-        valid = {"CN", "HK", "US"}
+        valid = {"CN"}
         acc.excluded_markets = [m for m in body.excluded_markets if m in valid]
 
     if body.initial_capital is not None and body.initial_capital > 0:

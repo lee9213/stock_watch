@@ -254,7 +254,7 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 error_code="candidate_filter_invalid",
             )
         if (
-            (market and market not in {"CN", "HK", "US"})
+            (market and market != "CN")
             or holding not in {"all", "held", "unheld"}
             or (risk_level and risk_level not in {"all", "low", "medium", "high"})
             or not 0 <= min_score <= 100
@@ -749,8 +749,6 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
 
         def matches(row):
             row_symbol = str(row.get("symbol") or "").strip().upper()
-            if market is MarketCode.HK and row_symbol.isdigit():
-                row_symbol = row_symbol.zfill(5)
             return row_symbol == symbol
 
         return next((row for row in rows if matches(row)), None)
@@ -834,8 +832,6 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
             return ToolResult.failure(
                 summary="不支持的市场代码。", error_code="market_invalid"
             )
-        if symbol and market is MarketCode.HK and symbol.isdigit():
-            symbol = symbol.zfill(5)
         try:
             limit = max(1, min(int(arguments.get("limit") or 20), 50))
         except (TypeError, ValueError):
@@ -1003,7 +999,7 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 "properties": {
                     "market": {
                         "type": "string",
-                        "enum": ["CN", "HK", "US"],
+                        "enum": ["CN"],
                         "description": "可选市场代码；不填表示全部市场",
                     },
                     "holding": {
@@ -1104,7 +1100,7 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                     "query": {"type": "string", "description": "股票代码或名称"},
                     "market": {
                         "type": "string",
-                        "enum": ["CN", "HK", "US"],
+                        "enum": ["CN"],
                         "description": "可选市场代码；不填表示全部市场",
                     },
                     "limit": {
@@ -1122,7 +1118,7 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
         tool_spec(
             name="get_market_status",
             title="查询市场状态",
-            description="查询 A 股、港股和美股当前是否处于交易时段及交易时间安排。",
+            description="查询 A 股当前是否处于交易时段及交易时间安排。",
             risk=ToolRisk.READ,
             input_schema={"type": "object", "properties": {}},
         ),
@@ -1139,7 +1135,7 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 "properties": {
                     "market": {
                         "type": "string",
-                        "enum": ["CN", "HK", "US"],
+                        "enum": ["CN"],
                         "default": "CN",
                     },
                     "mode": {
@@ -1169,7 +1165,7 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                 "properties": {
                     "market": {
                         "type": "string",
-                        "enum": ["CN", "HK", "US"],
+                        "enum": ["CN"],
                         "default": "CN",
                     },
                     "mode": {
@@ -1284,7 +1280,7 @@ def build_panwatch_tool_registry(session: Session) -> ToolRegistry:
                     },
                     "market": {
                         "type": "string",
-                        "enum": ["CN", "HK", "US"],
+                        "enum": ["CN"],
                         "description": "可选市场代码",
                     },
                     "enabled": {

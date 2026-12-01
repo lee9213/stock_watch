@@ -129,7 +129,7 @@ export const bizUi = {
       "steps": {
         "capital": {
           "title": "Review simulated capital first",
-          "description": "Open Capital configuration to inspect total capital and allocations for China, Hong Kong and US markets. Changes require an explicit Save. This account is separate from your real positions."
+          "description": "Open Capital configuration to inspect total capital and China A-share allocation. Changes require an explicit Save. This account is separate from your real positions."
         },
         "controls": {
           "title": "Understand the paper trading switch",

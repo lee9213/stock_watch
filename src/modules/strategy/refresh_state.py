@@ -20,9 +20,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,7 @@ _PERSIST_KEYS = {
 }
 
 _locks: dict[str, threading.Lock] = {}
+_write_locks: dict[str, threading.Lock] = {}
 _states: dict[str, dict] = {}
 _loaded: set[str] = set()
 
@@ -56,6 +59,14 @@ def _lock_for(name: str) -> threading.Lock:
     if lock is None:
         lock = threading.Lock()
         _locks[name] = lock
+    return lock
+
+
+def _write_lock_for(name: str) -> threading.Lock:
+    lock = _write_locks.get(name)
+    if lock is None:
+        lock = threading.Lock()
+        _write_locks[name] = lock
     return lock
 
 
@@ -138,19 +149,26 @@ def _ensure_loaded(name: str) -> None:
 def try_begin(source: str = "api", *, name: str = "refresh") -> tuple[bool, dict]:
     """尝试占用该任务的执行权。返回 (是否拿到, 当前状态快照)。"""
     _ensure_loaded(name)
-    with _lock_for(name):
-        state = _state_for(name)
-        if state.get("running"):
-            return False, dict(state)
-        state.update(
-            running=True,
-            source=source,
-            started_at=_now_iso(),
-            finished_at="",
-            last_error="",
-            runs=int(state.get("runs") or 0) + 1,
-        )
-        current = dict(state)
+    # 若事件快车道正持有写锁，短暂等待其完成（通常 1-2s），再置全量运行标记，双向零并发写。
+    wlock = _write_lock_for(name)
+    w_acquired = wlock.acquire(timeout=5.0)
+    try:
+        with _lock_for(name):
+            state = _state_for(name)
+            if state.get("running"):
+                return False, dict(state)
+            state.update(
+                running=True,
+                source=source,
+                started_at=_now_iso(),
+                finished_at="",
+                last_error="",
+                runs=int(state.get("runs") or 0) + 1,
+            )
+            current = dict(state)
+    finally:
+        if w_acquired:
+            wlock.release()
     _persist(name, {**current, "running": False})
     return True, current
 
@@ -179,6 +197,36 @@ def finish(
 def is_running(*, name: str = "refresh") -> bool:
     with _lock_for(name):
         return bool(_state_for(name).get("running"))
+
+
+@contextmanager
+def fast_write_guard(*, name: str = "refresh", timeout_sec: float = 15.0):
+    """事件驱动单票快车道的轻量写互斥守卫：
+
+    1. 若全量刷新正在运行，短轮询等待其完成（最多 ``timeout_sec`` 秒），避免与全量刷新
+       并发写 ``entry_candidates`` / ``strategy_signal_runs`` 互相覆盖或撞 SQLite 写锁；
+    2. 通过独立的 ``_write_lock_for(name)`` 串行化多次快车道写入，同时不修改全量刷新状态中的
+       ``last_count``，避免误导前端机会页的全量统计展示。
+    """
+    deadline = time.monotonic() + max(0.0, float(timeout_sec))
+    wlock = _write_lock_for(name)
+    acquired = False
+    try:
+        while True:
+            if not is_running(name=name):
+                rem = max(0.05, deadline - time.monotonic())
+                if wlock.acquire(timeout=min(0.25, rem)):
+                    if not is_running(name=name):
+                        acquired = True
+                        break
+                    wlock.release()
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.15)
+        yield acquired
+    finally:
+        if acquired:
+            wlock.release()
 
 
 def snapshot(*, name: str = "refresh") -> dict:

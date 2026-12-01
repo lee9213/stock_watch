@@ -88,9 +88,6 @@ export const mergePortfolioQuotes = (
 ): PortfolioSummary | null => {
   if (!portfolio) return null
 
-  const hkdRate = portfolio.exchange_rates?.HKD_CNY ?? 0.92
-  const usdRate = portfolio.exchange_rates?.USD_CNY ?? 7.25
-
   let grandMarketValue = 0
   let grandCost = 0
   let grandQuotedMarketValue = 0
@@ -112,7 +109,7 @@ export const mergePortfolioQuotes = (
       const inactive = daily_move_status != null && daily_move_status !== 'current'
       // An explicit null from the latest quote must not resurrect an older daily change.
       const change_pct = inactive ? null : quote ? quote.change_pct : pos.change_pct ?? null
-      const rate = pos.market === 'HK' ? hkdRate : pos.market === 'US' ? usdRate : 1
+      const rate = 1
 
       const cost = pos.cost_price * pos.quantity * rate
       accCost += cost
@@ -161,7 +158,7 @@ export const mergePortfolioQuotes = (
         daily_pnl_pct,
         daily_move_status,
         quote_date: quote ? quote.quote_date : pos.quote_date,
-        exchange_rate: pos.market === 'HK' || pos.market === 'US' ? rate : null,
+        exchange_rate: null,
       }
     })
 

@@ -961,11 +961,14 @@ def list_unanalyzed(
     limit: int = 8,
     *,
     older_than: datetime | None = None,
+    newer_than: datetime | None = None,
 ) -> list[MarketNews]:
     """列出未分析新闻。
 
-    older_than：若传入，只返回 created_at 不晚于该时刻的记录
-    （补扫用，避免与「本轮刚入库直入队」抢同一批新新闻）。
+    - ``older_than``：若传入，只返回 created_at 不晚于该时刻的记录
+      （补扫用，避免与「本轮刚入库直入队」抢同一批新新闻）。
+    - ``newer_than``：若传入，只返回 news_time 不早于该时刻的记录
+      （积压老化过滤：长熔断恢复后不再为十几小时前的过期快讯浪费 LLM 配额）。
     """
     query = db.query(MarketNews).filter(
         MarketNews.analyzed == 0,
@@ -979,6 +982,11 @@ def list_unanalyzed(
         if cutoff.tzinfo is not None:
             cutoff = cutoff.astimezone(timezone.utc).replace(tzinfo=None)
         query = query.filter(MarketNews.created_at.isnot(None), MarketNews.created_at <= cutoff)
+    if newer_than is not None:
+        min_time = newer_than
+        if min_time.tzinfo is not None:
+            min_time = min_time.astimezone(timezone.utc).replace(tzinfo=None)
+        query = query.filter(MarketNews.news_time.isnot(None), MarketNews.news_time >= min_time)
     return (
         query.order_by(MarketNews.news_time.desc())
         .limit(limit)

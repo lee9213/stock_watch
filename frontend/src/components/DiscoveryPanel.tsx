@@ -27,12 +27,10 @@ export default function DiscoveryPanel({ monitorStocks, portfolioSummary: portfo
   const { t } = useTranslation('configuration')
   const discoveryT = t as unknown as (key: string, options?: Record<string, unknown>) => string
   const tr = useCallback((key: string, options?: Record<string, unknown>) => discoveryT(`p4.components.discovery.${key}`, options), [discoveryT])
-  const marketLabel = useCallback((market: string) => discoveryT(`stocksPage.markets.${({ CN: 'cn', HK: 'hk', US: 'us' } as Record<string, string>)[market] || market}`), [discoveryT])
   const navigate = useNavigate()
   const [watchlist, setWatchlist] = useState<DashboardWatchStock[] | null>(null)
-
   const [discoverTab, setDiscoverTab] = useLocalStorage<'boards' | 'stocks'>('panwatch_dashboard_discoverTab', 'boards')
-  const [discoverMarket, setDiscoverMarket] = useLocalStorage<'CN' | 'HK' | 'US'>('panwatch_dashboard_discoverMarket', 'CN')
+  const discoverMarket = 'CN' as const
   const [stocksMode, setStocksMode] = useLocalStorage<'turnover' | 'gainers' | 'for_you'>('panwatch_dashboard_stocksMode', 'for_you')
   const [boardsMode, setBoardsMode] = useLocalStorage<'gainers' | 'turnover'>('panwatch_dashboard_boardsMode', 'gainers')
   const [hotStocks, setHotStocks] = useState<HotStockItem[]>([])
@@ -195,16 +193,6 @@ export default function DiscoveryPanel({ monitorStocks, portfolioSummary: portfo
             <Button variant="outline" size="sm" onClick={() => navigate('/opportunities')} className="h-7 text-[12px]">
               {tr('openOpportunities')}
             </Button>
-            <Select value={discoverMarket} onValueChange={(v) => setDiscoverMarket(v as 'CN' | 'HK' | 'US')}>
-              <SelectTrigger className="h-7 w-[90px] text-[12px]">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="CN">{marketLabel('CN')}</SelectItem>
-                <SelectItem value="HK">{marketLabel('HK')}</SelectItem>
-                <SelectItem value="US">{marketLabel('US')}</SelectItem>
-              </SelectContent>
-            </Select>
             <Button
               variant="ghost"
               size="sm"
@@ -274,14 +262,7 @@ export default function DiscoveryPanel({ monitorStocks, portfolioSummary: portfo
           ) : discoverTab === 'boards' ? (
             hotBoards.length === 0 ? (
               <div className="py-6 text-center text-[12px] text-muted-foreground">
-                {discoverError || (discoverMarket === 'CN' ? tr('noData') : tr('noBoardsMarket', { market: marketLabel(discoverMarket) }))}
-                {discoverMarket !== 'CN' && (
-                  <div className="mt-2">
-                    <Button variant="ghost" size="sm" className="h-7 text-[11px]" onClick={() => setDiscoverTab('stocks')}>
-                      {tr('switchToStocks')}
-                    </Button>
-                  </div>
-                )}
+                {discoverError || tr('noData')}
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-2 md:grid-cols-2">

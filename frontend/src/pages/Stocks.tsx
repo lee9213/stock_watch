@@ -780,13 +780,6 @@ export default function StocksPage() {
     searchTimer.current = setTimeout(() => doSearch(value), 500)
   }
 
-  const handleSearchMarketChange = (market: string) => {
-    setSearchMarket(market)
-    if (searchQuery) {
-      doSearch(searchQuery, market)
-    }
-  }
-
   const refreshStockListCache = async () => {
     setRefreshingStockList(true)
     try {
@@ -1157,7 +1150,7 @@ export default function StocksPage() {
     return value.toFixed(2)
   }
 
-  const marketLabel = (m: string) => m === 'CN' ? stockT('stocksPage.markets.cn') : m === 'HK' ? stockT('stocksPage.markets.hk') : m === 'US' ? stockT('stocksPage.markets.us') : m
+  const marketLabel = (m: string) => m === 'CN' ? stockT('stocksPage.markets.cn') : m
   const quoteHint = (quote: { daily_move_status?: string; quote_date?: string | null }) => {
     const status = quote.daily_move_status
     const label = status && status !== 'current' ? stockT(`stocksPage.quoteStatus.${status}`) : ''
@@ -1166,9 +1159,7 @@ export default function StocksPage() {
   }
 
   // 市场徽章样式和短标签
-  const marketBadge = (m: string) => {
-    if (m === 'HK') return { style: 'bg-orange-500/10 text-orange-600', label: stockT('stocksPage.markets.hkShort') }
-    if (m === 'US') return { style: 'bg-green-500/10 text-green-600', label: stockT('stocksPage.markets.usShort') }
+  const marketBadge = (_m: string) => {
     return { style: 'bg-blue-500/10 text-blue-600', label: 'A' }
   }
 
@@ -1179,7 +1170,7 @@ export default function StocksPage() {
     return formatted
   }
 
-  const formatQuotePrice = (value: number, assetType?: 'stock' | 'etf', market?: string) => value.toFixed(assetType === 'etf' && market !== 'US' ? 3 : 2)
+  const formatQuotePrice = (value: number, assetType?: 'stock' | 'etf', _market?: string) => value.toFixed(assetType === 'etf' ? 3 : 2)
 
   // 获取股票的行情信息
   const getStockQuote = (quoteKey: string) => {
@@ -1542,27 +1533,9 @@ export default function StocksPage() {
             <div className="relative" ref={dropdownRef}>
               <div className="flex items-center gap-2 mb-2">
                 <Label className="mb-0">{stockT('stocksPage.messages.searchStock')}</Label>
-                <div className="flex items-center gap-1">
-                  {[
-                    { value: '', label: stockT('stocksPage.markets.all') },
-                    { value: 'CN', label: stockT('stocksPage.markets.cn') },
-                    { value: 'HK', label: stockT('stocksPage.markets.hk') },
-                    { value: 'US', label: stockT('stocksPage.markets.us') },
-                  ].map(opt => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => handleSearchMarketChange(opt.value)}
-                      className={`text-[11px] px-2 py-0.5 rounded transition-colors ${
-                        searchMarket === opt.value
-                          ? 'bg-primary text-primary-foreground'
-                          : 'bg-accent/50 text-muted-foreground hover:bg-accent'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+                <span className="text-[11px] px-2 py-0.5 rounded bg-primary/10 text-primary">
+                  {stockT('stocksPage.markets.cn')}
+                </span>
                 <button
                   type="button"
                   onClick={refreshStockListCache}
@@ -1587,7 +1560,7 @@ export default function StocksPage() {
                   value={searchQuery}
                   onChange={e => handleSearchInput(e.target.value)}
                   onFocus={() => searchResults.length > 0 && setShowDropdown(true)}
-                  placeholder={stockT('stocksPage.messages.searchPlaceholder', { example: searchMarket === 'HK' ? '00700 / 02800' : searchMarket === 'US' ? 'AAPL / SPY' : '600519 / 510300' })}
+                  placeholder={stockT('stocksPage.messages.searchPlaceholder', { example: '600519 / 510300' })}
                   className="pl-10"
                   autoComplete="off"
                 />
@@ -1730,7 +1703,6 @@ export default function StocksPage() {
                             {account.positions.map((pos, i) => {
                               const stock = stocks.find(s => s.id === pos.stock_id)
                               const badge = marketBadge(pos.market)
-                              const isForeign = pos.market === 'HK' || pos.market === 'US'
                               const changeColor = marketSignTextClass(pos.change_pct)
                               const pnlColor = marketSignTextClass(pos.pnl)
                               return (
@@ -1795,7 +1767,7 @@ export default function StocksPage() {
                                     })()}
                                   </td>
                                   <td title={quoteHint(pos)} className={`px-4 py-2.5 text-right font-mono text-[12px] ${changeColor}`}>
-                                    {pos.current_price != null ? <span>{formatQuotePrice(pos.current_price, pos.asset_type, pos.market)}{isForeign ? (pos.market === 'HK' ? ' HKD' : ' USD') : ''}</span> : '—'}
+                                    {pos.current_price != null ? <span>{formatQuotePrice(pos.current_price, pos.asset_type, pos.market)}</span> : '—'}
                                   </td>
                                   <td title={quoteHint(pos)} className={`px-4 py-2.5 text-right font-mono text-[12px] ${changeColor}`}>
                                     {pos.change_pct != null ? `${pos.change_pct >= 0 ? '+' : ''}${pos.change_pct.toFixed(2)}%` : '—'}
@@ -1805,12 +1777,7 @@ export default function StocksPage() {
                                   <td className="px-4 py-2.5 text-right font-mono text-[12px] text-muted-foreground">
                                     {pos.market_value != null ? (
                                       <div className="flex flex-col items-end">
-                                        {isForeign ? (
-                                          <>
-                                            <span>{formatMoney(pos.market_value)} {pos.market === 'HK' ? 'HKD' : 'USD'}</span>
-                                            {pos.market_value_cny && <span className="text-[10px] text-muted-foreground/60">≈{formatMoney(pos.market_value_cny)}</span>}
-                                          </>
-                                        ) : <span>{formatMoney(pos.market_value)}</span>}
+                                        <span>{formatMoney(pos.market_value)}</span>
                                       </div>
                                     ) : '—'}
                                   </td>
@@ -1818,7 +1785,7 @@ export default function StocksPage() {
                                     {pos.pnl != null ? (
                                       <div className="flex flex-col items-end">
                                         <span>{pos.pnl >= 0 ? '+' : ''}{formatMoney(pos.pnl)}</span>
-                                        <span className="text-[10px] opacity-70">{pos.pnl_pct != null ? `${pos.pnl_pct >= 0 ? '+' : ''}${pos.pnl_pct.toFixed(2)}%` : ''}{isForeign && ' CNY'}</span>
+                                        <span className="text-[10px] opacity-70">{pos.pnl_pct != null ? `${pos.pnl_pct >= 0 ? '+' : ''}${pos.pnl_pct.toFixed(2)}%` : ''}</span>
                                       </div>
                                     ) : '—'}
                                   </td>
@@ -2069,26 +2036,9 @@ export default function StocksPage() {
         <div data-tour="watchlist" className="card p-4">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-[13px] font-semibold text-foreground">{stockT('stocksPage.messages.watchlist')}</h3>
-            <div className="flex items-center gap-1">
-              {[
-                { value: '', label: stockT('stocksPage.markets.all'), count: stocks.length },
-                { value: 'CN', label: stockT('stocksPage.markets.cn'), count: stocks.filter(s => s.market === 'CN').length },
-                { value: 'HK', label: stockT('stocksPage.markets.hk'), count: stocks.filter(s => s.market === 'HK').length },
-                { value: 'US', label: stockT('stocksPage.markets.us'), count: stocks.filter(s => s.market === 'US').length },
-              ].map(opt => (
-                <button
-                  key={opt.value}
-                  onClick={() => setStockListFilter(opt.value)}
-                  className={`text-[11px] px-2 py-0.5 rounded transition-colors ${
-                    stockListFilter === opt.value
-                      ? 'bg-primary text-primary-foreground'
-                      : 'bg-accent/50 text-muted-foreground hover:bg-accent'
-                  }`}
-                >
-                  {opt.label} ({opt.count})
-                </button>
-              ))}
-            </div>
+            <span className="text-[11px] px-2 py-0.5 rounded bg-primary/10 text-primary">
+              {stockT('stocksPage.markets.cn')} ({stocks.length})
+            </span>
           </div>
 
           <div className="flex items-center justify-between mb-3">

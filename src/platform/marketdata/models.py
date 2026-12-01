@@ -6,8 +6,6 @@ from zoneinfo import ZoneInfo
 
 class MarketCode(str, Enum):
     CN = "CN"  # A股
-    HK = "HK"  # 港股
-    US = "US"  # 美股
 
 
 @dataclass
@@ -35,7 +33,7 @@ class MarketDef:
         return market_status(self.code, dt) == "trading"
 
 
-# 预定义市场
+# 预定义市场（当前仅支持 A 股）
 MARKETS: dict[MarketCode, MarketDef] = {
     MarketCode.CN: MarketDef(
         code=MarketCode.CN,
@@ -46,25 +44,6 @@ MARKETS: dict[MarketCode, MarketDef] = {
             TradingSession(time(13, 0), time(15, 0)),
         ],
         symbol_pattern=r"^[036]\d{5}$",
-    ),
-    MarketCode.HK: MarketDef(
-        code=MarketCode.HK,
-        name="港股",
-        timezone="Asia/Hong_Kong",
-        sessions=[
-            TradingSession(time(9, 30), time(12, 0)),
-            TradingSession(time(13, 0), time(16, 0)),
-        ],
-        symbol_pattern=r"^\d{5}$",
-    ),
-    MarketCode.US: MarketDef(
-        code=MarketCode.US,
-        name="美股",
-        timezone="America/New_York",
-        sessions=[
-            TradingSession(time(9, 30), time(16, 0)),
-        ],
-        symbol_pattern=r"^[A-Z]{1,5}$",
     ),
 }
 

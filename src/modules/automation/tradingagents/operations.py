@@ -347,11 +347,6 @@ def backfill_tradingagents_suggestions(days: int = 7) -> dict:
 # ============================================================================
 
 def _resolve_market(market: str) -> MarketCode:
-    code = (market or "CN").strip().upper()
-    if code == "US":
-        return MarketCode.US
-    if code == "HK":
-        return MarketCode.HK
     return MarketCode.CN
 
 

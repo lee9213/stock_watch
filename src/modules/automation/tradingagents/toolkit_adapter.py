@@ -483,14 +483,10 @@ _MARKET_SNAPSHOT_IMPORT_SITES = ("tradingagents.agents.tools",)
 
 
 def _market_for_symbol(symbol: str):
-    """将 TradingAgents 的 ticker 映射到 PanWatch 市场。"""
+    """将 TradingAgents 的 ticker 映射到 PanWatch 市场（当前仅支持 A 股）。"""
     from src.platform.marketdata.models import MarketCode
 
-    if is_a_share(symbol):
-        return MarketCode.CN
-    if is_hk_share(symbol):
-        return MarketCode.HK
-    return MarketCode.US
+    return MarketCode.CN
 
 
 def _build_panwatch_ohlcv_df(symbol: str, curr_date: str):

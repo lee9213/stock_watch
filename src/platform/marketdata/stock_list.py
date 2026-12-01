@@ -22,7 +22,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DATA_DIR = get_data_dir()
 CACHE_FILE = DATA_DIR / "stock_list_cache.json"
 CACHE_TTL = 86400 * 7  # 7 days
-CACHE_VERSION = 3  # 北交所清单只保留现行 920xxx 与「已切换」旧代码，需重建一次缓存。
+CACHE_VERSION = 4  # 仅保留 A 股（沪深主板/创业板/科创板/北交所/ETF/LOF），需重建一次缓存。
+# 启动时若磁盘缓存距今不超过该时长（默认 12h），直接秒加载并跳过启动联网刷新，避免重启频繁撞东财限流；
+# 日常更新仍由 context_scheduler 交易日 08:30 定时刷新。设为 0 则每次启动强制联网刷新。
+STARTUP_CACHE_MAX_AGE_SEC = max(
+    0, int(os.environ.get("STOCK_LIST_STARTUP_CACHE_MAX_AGE_SEC", str(12 * 3600)) or 43200)
+)
 
 # 东方财富 A 股（使用 push2delay 域名，避免重定向）
 EASTMONEY_URL = "http://80.push2delay.eastmoney.com/api/qt/clist/get"
@@ -33,28 +38,6 @@ EASTMONEY_PARAMS = {
     "invt": "2",
     "fid": "f12",
     "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
-    "fields": "f12,f14",
-}
-
-# 东方财富港股参数
-EASTMONEY_HK_PARAMS = {
-    "po": "1",
-    "np": "1",
-    "fltt": "2",
-    "invt": "2",
-    "fid": "f12",
-    "fs": "m:128+t:3,m:128+t:4,m:128+t:1,m:128+t:2",  # 港股主板、创业板等
-    "fields": "f12,f14",
-}
-
-# 东方财富美股参数
-EASTMONEY_US_PARAMS = {
-    "po": "1",
-    "np": "1",
-    "fltt": "2",
-    "invt": "2",
-    "fid": "f12",
-    "fs": "m:105,m:106,m:107",  # 美股 NYSE, NASDAQ, AMEX
     "fields": "f12,f14",
 }
 
@@ -111,7 +94,7 @@ def _load_cache(*, allow_stale: bool = False) -> list[dict] | None:
             data.get("version") == CACHE_VERSION
             and time.time() - data.get("ts", 0) < data.get("ttl", CACHE_TTL)
         ):
-            return data["stocks"]
+            return [s for s in data["stocks"] if s.get("market") == "CN"]
     except (json.JSONDecodeError, KeyError):
         pass
     return None
@@ -135,6 +118,29 @@ def cache_age_seconds() -> float | None:
         with open(CACHE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         return max(0.0, time.time() - float(data.get("ts") or 0))
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+        return None
+
+
+def load_fresh_startup_cache(max_age_sec: float | None = None) -> list[dict] | None:
+    """启动快速加载：若本地清单缓存版本匹配、非空且距今不超过 max_age_sec，直接复用免联网。
+
+    不依赖缓存内写死的短 ttl（例如上次刷新仅 HK/US 东财断连时 ttl 会被缩为 300s），
+    避免频繁重启反复触发 5 市场联网断连；日常全量更新仍由 08:30 定时任务兜底。
+    """
+    limit = STARTUP_CACHE_MAX_AGE_SEC if max_age_sec is None else max(0.0, float(max_age_sec))
+    if limit <= 0 or not os.path.exists(CACHE_FILE):
+        return None
+    try:
+        with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if data.get("version") != CACHE_VERSION:
+            return None
+        age = max(0.0, time.time() - float(data.get("ts") or 0))
+        if age > limit:
+            return None
+        stocks = data.get("stocks")
+        return stocks if isinstance(stocks, list) and stocks else None
     except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
         return None
 
@@ -203,43 +209,6 @@ def _fetch_from_eastmoney() -> list[dict]:
     return stocks
 
 
-def _fetch_hk_page(client: httpx.Client, page: int) -> list[dict]:
-    """获取东方财富港股列表的单页"""
-    params = {**EASTMONEY_HK_PARAMS, "pn": str(page), "pz": str(PAGE_SIZE)}
-    resp = client.get(EASTMONEY_URL, params=params, timeout=30, follow_redirects=True)
-    data = resp.json()
-    diff = data.get("data") or {}
-    items = diff.get("diff") or []
-    return [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "HK"} for item in items]
-
-
-def _fetch_hk_from_eastmoney() -> list[dict]:
-    """东方财富港股列表"""
-    with httpx.Client(follow_redirects=True, headers=HEADERS, timeout=30) as client:
-        params = {**EASTMONEY_HK_PARAMS, "pn": "1", "pz": str(PAGE_SIZE)}
-        resp = client.get(EASTMONEY_URL, params=params)
-        data = resp.json()
-        root = data.get("data") or {}
-        total = root.get("total", 0)
-        first_items = root.get("diff") or []
-
-        stocks = [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "HK"} for item in first_items]
-
-        if total <= PAGE_SIZE:
-            return stocks
-
-        pages_needed = (total + PAGE_SIZE - 1) // PAGE_SIZE
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(_fetch_hk_page, client, pn): pn for pn in range(2, pages_needed + 1)}
-            for future in concurrent.futures.as_completed(futures):
-                try:
-                    stocks.extend(future.result())
-                except Exception as e:
-                    logger.warning(f"东方财富港股第 {futures[future]} 页获取失败: {e}")
-
-    return stocks
-
-
 def _fetch_bj_page(client: httpx.Client, page: int) -> list[dict]:
     """获取东方财富北交所列表的单页"""
     params = {**EASTMONEY_BJ_PARAMS, "pn": str(page), "pz": str(PAGE_SIZE)}
@@ -292,43 +261,6 @@ def _fetch_bj_from_eastmoney() -> list[dict]:
                     logger.warning(f"东方财富北交所第 {futures[future]} 页获取失败: {e}")
 
     return _keep_bse_only(stocks)
-
-
-def _fetch_us_page(client: httpx.Client, page: int) -> list[dict]:
-    """获取东方财富美股列表的单页"""
-    params = {**EASTMONEY_US_PARAMS, "pn": str(page), "pz": str(PAGE_SIZE)}
-    resp = client.get(EASTMONEY_URL, params=params, timeout=30, follow_redirects=True)
-    data = resp.json()
-    diff = data.get("data") or {}
-    items = diff.get("diff") or []
-    return [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "US"} for item in items]
-
-
-def _fetch_us_from_eastmoney() -> list[dict]:
-    """东方财富美股列表"""
-    with httpx.Client(follow_redirects=True, headers=HEADERS, timeout=30) as client:
-        params = {**EASTMONEY_US_PARAMS, "pn": "1", "pz": str(PAGE_SIZE)}
-        resp = client.get(EASTMONEY_URL, params=params)
-        data = resp.json()
-        root = data.get("data") or {}
-        total = root.get("total", 0)
-        first_items = root.get("diff") or []
-
-        stocks = [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "US"} for item in first_items]
-
-        if total <= PAGE_SIZE:
-            return stocks
-
-        pages_needed = (total + PAGE_SIZE - 1) // PAGE_SIZE
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(_fetch_us_page, client, pn): pn for pn in range(2, pages_needed + 1)}
-            for future in concurrent.futures.as_completed(futures):
-                try:
-                    stocks.extend(future.result())
-                except Exception as e:
-                    logger.warning(f"东方财富美股第 {futures[future]} 页获取失败: {e}")
-
-    return stocks
 
 
 def _fetch_from_akshare() -> list[dict]:
@@ -431,13 +363,11 @@ def _catalog_key(item: dict) -> str:
 
 
 def refresh_stock_list() -> list[dict]:
-    """Fetch stocks and listed ETFs; retain failed catalogs without retaining delistings."""
+    """Fetch CN stocks and listed ETFs/LOFs; retain failed catalogs without retaining delistings."""
     stocks = []
     failed = set()
     catalogs = (
         ("CN", _fetch_from_eastmoney),
-        ("HK", _fetch_hk_from_eastmoney),
-        ("US", _fetch_us_from_eastmoney),
         ("BJ", _fetch_bj_from_eastmoney),
         ("ETF", _fetch_etf_from_eastmoney),
     )
@@ -495,13 +425,10 @@ def get_stock_list() -> list[dict]:
 
 def _normalize_symbol(code: str, market: str) -> str:
     code = (code or "").strip().upper()
-    if market in ("CN", "HK"):
+    if market == "CN":
         import re
-        code = re.sub(r"^(SH|SZ|BJ|HK)(?=\d)", "", code)
-        code = re.sub(r"\.(SH|SZ|BJ|HK)$", "", code)
-        if market == "HK":
-            code = code.zfill(5)
-    # USO, SHY and dotted share-class tickers are actual US symbols.
+        code = re.sub(r"^(SH|SZ|BJ)(?=\d)", "", code)
+        code = re.sub(r"\.(SH|SZ|BJ)$", "", code)
     return code
 
 
@@ -542,7 +469,7 @@ def _realtime_search(query: str, market: str = "", limit: int = 20) -> list[dict
                 continue
             stock_market = "CN"
 
-        # 判断市场
+        # 判断市场（当前仅支持 A 股）
         elif (
             classify in ("AStock", "BJStock")
             or any(ch in security_type for ch in ("沪", "深", "北"))
@@ -550,24 +477,12 @@ def _realtime_search(query: str, market: str = "", limit: int = 20) -> list[dict
             or code_raw.startswith("BJ")
         ):
             stock_market = "CN"
-        elif classify in ("HK", "HKStock") or "港" in security_type:
-            stock_market = "HK"
-        elif classify == "UsStock" or "美" in security_type:
-            stock_market = "US"
         else:
-            continue  # 跳过其他类型（债券、基金等）
+            continue  # 跳过其他市场及非股票标的（港美股、债券、场外基金等）
 
         # 市场筛选
         if market and stock_market != market:
             continue
-
-        # 只保留股票（排除债券等）
-        type_us = str(item.get("TypeUS") or "")
-        if stock_market == "US":
-            if type_us and type_us not in ("1", "2", "3", "5"):
-                continue
-            if type_us == "5":
-                asset_type = "etf"
 
         code = item.get("Code", "")
         symbol = _normalize_symbol(code, stock_market)
@@ -590,17 +505,21 @@ def _realtime_search(query: str, market: str = "", limit: int = 20) -> list[dict
 
 
 def search_stocks(query: str, market: str = "", limit: int = 20) -> list[dict]:
-    """搜索股票 - 优先使用实时搜索，失败则使用缓存"""
+    """搜索 A 股标的 - 优先使用实时搜索，失败则使用缓存"""
     q = query.strip()
     if not q:
         return []
+    m = (market or "").strip().upper()
+    if m and m != "CN":
+        return []
+    market = "CN"
 
     # 尝试实时搜索
     results = _realtime_search(q, market, limit)
     if len(results) >= limit:
         return results[:limit]
 
-    # 实时搜索结果不足时，用缓存补全（便于聚合多市场搜索结果）
+    # 实时搜索结果不足时，用缓存补全
     cached = _cached_search(q, market, limit, refresh_if_missing=not results)
     if not results:
         if cached:

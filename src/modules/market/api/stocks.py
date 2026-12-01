@@ -254,14 +254,18 @@ def get_quotes(db: Session = Depends(get_db)):
 
 @router.post("", response_model=StockResponse)
 def create_stock(stock: StockCreate, db: Session = Depends(get_db)):
+    market = (stock.market or "CN").strip().upper()
+    if market != "CN":
+        raise api_error(400, "market_unsupported", "当前仅支持 A 股市场（CN）")
     existing = db.query(Stock).filter(
-        Stock.symbol == stock.symbol, Stock.market == stock.market
+        Stock.symbol == stock.symbol, Stock.market == market
     ).first()
     if existing:
         raise api_error(400, "stock_already_exists", f"股票 {stock.symbol} 已存在")
 
     max_order = db.query(func.max(Stock.sort_order)).scalar() or 0
     values = stock.model_dump()
+    values["market"] = market
     values["asset_type"] = infer_asset_type(stock.name, stock.asset_type)
     db_stock = Stock(**values, sort_order=int(max_order) + 1)
     db.add(db_stock)

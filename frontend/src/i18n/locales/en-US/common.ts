@@ -8,7 +8,7 @@ export const common = {
     tagline: 'AI-powered market monitoring assistant',
     pageTitle: 'PanWatch | AI stock monitoring',
     shortTitle: 'PanWatch',
-    description: 'Self-hosted AI stock monitoring for A-shares, Hong Kong, and U.S. markets with TradingAgents.',
+    description: 'Self-hosted AI stock monitoring for China A-shares with event-driven analysis and TradingAgents.',
   },
   actions: {
     add: 'Add',

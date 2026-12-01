@@ -109,13 +109,19 @@ def normalize_ths_item(raw: dict) -> dict | None:
     }
 
 
+_THS_CLIENT = httpx.Client(
+    headers=THS_HEADERS,
+    follow_redirects=True,
+    limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=30.0),
+)
+
+
 def fetch_ths_flash(page: int = 1, pagesize: int = 50, timeout: float = 8.0) -> list[dict]:
     """拉取同花顺实时快讯并规范化。失败返回空列表。"""
     try:
-        response = httpx.get(
+        response = _THS_CLIENT.get(
             THS_URL,
             params={"page": page, "tag": "", "track": "website", "pagesize": pagesize},
-            headers=THS_HEADERS,
             timeout=timeout,
         )
         response.raise_for_status()

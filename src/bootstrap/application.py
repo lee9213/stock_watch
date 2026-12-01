@@ -7,6 +7,35 @@ HTTP 中间件、认证依赖和各模块 router；具体业务规则仍由 ``mo
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+
+class _SSEAwareGZipMiddleware:
+    """对常规 HTTP 响应启用 gzip 压缩，但对 SSE（Accept: text/event-stream）零缓冲直通。"""
+
+    def __init__(self, app: ASGIApp, minimum_size: int = 1024):
+        self.app = app
+        self.gzip_app = GZipMiddleware(app, minimum_size=minimum_size)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if scope["type"] == "http":
+            headers = scope.get("headers") or ()
+            for k, v in headers:
+                if k.lower() == b"accept" and b"text/event-stream" in v.lower():
+                    await self.app(scope, receive, send)
+                    return
+            path = scope.get("path") or ""
+            if (
+                path.endswith("/stream")
+                or path.endswith("/tail")
+                or path.endswith("/events")
+            ):
+                await self.app(scope, receive, send)
+                return
+            await self.gzip_app(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 from src.modules.administration.api import (
     auth,
@@ -55,6 +84,7 @@ app = FastAPI(
 )
 
 app.add_middleware(ResponseWrapperMiddleware)
+app.add_middleware(_SSEAwareGZipMiddleware, minimum_size=1024)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

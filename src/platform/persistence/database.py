@@ -26,7 +26,7 @@ os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 # SQLite 适合本地开发和单实例部署，但并发写入时不能无限等待锁。
 # 将等待限制在数秒内，让上层事务可以回滚/重试或返回明确错误，而不是
 # 让浏览器请求长时间表现为“卡死”。
-SQLITE_BUSY_TIMEOUT_MS = 5_000
+SQLITE_BUSY_TIMEOUT_MS = 10_000
 SQLITE_INIT_RETRY_DELAYS = (0.5, 1.0, 2.0)
 # 迁移前自动备份最多保留份数（只清理 panwatch.db.bak.<时间戳> 形式的自动备份，手工命名的不动）
 MIGRATION_BACKUP_KEEP = max(1, int(os.environ.get("PANWATCH_MIGRATION_BACKUP_KEEP", "5") or 5))
@@ -71,6 +71,8 @@ def _set_sqlite_pragma(dbapi_conn, connection_record):
         # 里设一次。放在这里会让每个请求都抢一次写锁，既慢又加剧上面的竞争。
         cursor.execute(f"PRAGMA busy_timeout={SQLITE_BUSY_TIMEOUT_MS}")
         cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.execute("PRAGMA cache_size=-16000")
+        cursor.execute("PRAGMA temp_store=MEMORY")
         cursor.execute("PRAGMA foreign_keys=ON")
         # 必须在锁内真正读一次，让 -shm 初始化在这里完成而不是在业务写入时。
         cursor.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()

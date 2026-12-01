@@ -99,10 +99,17 @@ def normalize_wallstreet_article(raw: dict) -> dict | None:
     }
 
 
+_WALLSTREET_CLIENT = httpx.Client(
+    headers=HEADERS,
+    follow_redirects=True,
+    limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=30.0),
+)
+
+
 def fetch_hot_items(timeout: float = 10.0) -> list[dict]:
     """热榜条目（id / title / display_time）；列表已带这三项，可先判重再决定抓不抓正文。"""
     try:
-        response = httpx.get(HOT_API_URL, headers=HEADERS, timeout=timeout)
+        response = _WALLSTREET_CLIENT.get(HOT_API_URL, timeout=timeout)
         response.raise_for_status()
         payload = response.json()
     except Exception:
@@ -149,7 +156,7 @@ def fetch_article(article_id: int, timeout: float = 10.0) -> dict:
         "error": None,
     }
     try:
-        response = httpx.get(url, headers=HEADERS, timeout=timeout)
+        response = _WALLSTREET_CLIENT.get(url, timeout=timeout)
         if response.status_code != 200:
             result["error"] = f"HTTP {response.status_code}"
             return result

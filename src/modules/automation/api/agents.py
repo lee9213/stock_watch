@@ -48,9 +48,20 @@ def _get_snapshot_cache(key: str) -> dict | None:
         return deepcopy(hit[1])
 
 
+_SNAPSHOT_CACHE_MAX_SIZE = 128
+
+
 def _set_snapshot_cache(key: str, payload: dict) -> None:
+    now = time.monotonic()
     with _SNAPSHOT_CACHE_LOCK:
-        _SNAPSHOT_CACHE[key] = (time.monotonic(), deepcopy(payload))
+        if key not in _SNAPSHOT_CACHE and len(_SNAPSHOT_CACHE) >= _SNAPSHOT_CACHE_MAX_SIZE:
+            expired = [k for k, (ts, _) in _SNAPSHOT_CACHE.items() if now - ts > _SNAPSHOT_TTL_SECONDS]
+            for k in expired:
+                _SNAPSHOT_CACHE.pop(k, None)
+            if len(_SNAPSHOT_CACHE) >= _SNAPSHOT_CACHE_MAX_SIZE:
+                oldest = min(_SNAPSHOT_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _SNAPSHOT_CACHE.pop(oldest, None)
+        _SNAPSHOT_CACHE[key] = (now, deepcopy(payload))
 
 
 def _format_datetime(dt, tz: str | None = None) -> str:

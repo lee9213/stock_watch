@@ -1,10 +1,16 @@
 import { useEffect, useRef } from 'react'
 
-/** 判断当前北京时间是否处于 A 股盘中（含 09:15 起盘前预热与收盘后 2 分钟扫尾）。 */
-export function isCnIntradayRefreshWindow(now: Date = new Date()): boolean {
+/** A 股交易所本地时区（上交所 / 深交所 / 北交所）。 */
+const CN_EXCHANGE_TIMEZONE = 'Asia/Shanghai'
+
+/** 判断当前交易所本地时间是否处于 A 股盘中（含 09:15 起盘前预热与收盘后 2 分钟扫尾）。 */
+export function isCnIntradayRefreshWindow(
+  now: Date = new Date(),
+  exchangeTimeZone: string = CN_EXCHANGE_TIMEZONE,
+): boolean {
   try {
     const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Shanghai',
+      timeZone: exchangeTimeZone,
       weekday: 'short',
       hour: '2-digit',
       minute: '2-digit',

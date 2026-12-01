@@ -123,10 +123,17 @@ def _is_article_href(href: str) -> bool:
     return any(token in upper for token in ("/IG", "/SS", "/JR"))
 
 
+_STOCKSTAR_CLIENT = httpx.Client(
+    headers=HEADERS,
+    follow_redirects=True,
+    limits=httpx.Limits(max_connections=16, max_keepalive_connections=8, keepalive_expiry=30.0),
+)
+
+
 def fetch_list_page(list_url: str, timeout: float = 10.0) -> list[dict]:
     """只解析列表页：title / url / publish_date，不抓正文。"""
     try:
-        response = httpx.get(list_url, headers=HEADERS, timeout=timeout, follow_redirects=True)
+        response = _STOCKSTAR_CLIENT.get(list_url, timeout=timeout)
         response.raise_for_status()
         html = _decode_stockstar(response.content)
     except Exception:
@@ -164,7 +171,7 @@ def fetch_list_page(list_url: str, timeout: float = 10.0) -> list[dict]:
 
 def fetch_article_content(url: str, timeout: float = 10.0) -> dict | None:
     try:
-        response = httpx.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
+        response = _STOCKSTAR_CLIENT.get(url, timeout=timeout)
         response.raise_for_status()
         html = _decode_stockstar(response.content)
     except Exception:

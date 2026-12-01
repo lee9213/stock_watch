@@ -100,13 +100,16 @@ async def get_news(
         symbol_names=passed_symbol_names,  # 直接传递已有的股票名称映射
     )
 
+    symbol_set = set(symbol_list)
+    target_stocks = [(sym, stock_map[sym]) for sym in symbol_set if sym in stock_map]
+
     def is_related(item: NewsItem) -> bool:
         """判断新闻是否与自选股相关"""
         # 公告类天然与股票相关
         if item.source == "eastmoney":
             return True
         # 已标记相关股票
-        if item.symbols and any(s in symbol_list for s in item.symbols):
+        if item.symbols and any(s in symbol_set for s in item.symbols):
             return True
         # 标题或内容包含关键词
         text = item.title + (item.content or "")
@@ -121,11 +124,11 @@ async def get_news(
             continue
 
         # 标记匹配的股票
-        matched_symbols = []
         text = item.title + (item.content or "")
-        for sym, name in stock_map.items():
-            if sym in symbol_list and (sym in text or name in text):
-                matched_symbols.append(sym)
+        matched_symbols = [
+            sym for sym, name in target_stocks
+            if sym in text or name in text
+        ]
 
         result.append(NewsItemResponse(
             source=item.source,

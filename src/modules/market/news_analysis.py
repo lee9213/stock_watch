@@ -74,6 +74,26 @@ PARSE_FALLBACK_MAX_ITEMS = 2
 BREAKER_FAIL_THRESHOLD = 3
 BREAKER_MIN_BACKOFF_SEC = 30.0
 BREAKER_MAX_BACKOFF_SEC = 300.0
+# 账户余额不足 / 鉴权失效等不可自愈故障的长熔断时长（默认 15 分钟；切换模型后立即清零）。
+BREAKER_QUOTA_BACKOFF_SEC = max(
+    BREAKER_MAX_BACKOFF_SEC,
+    float(os.environ.get("NEWS_ANALYZE_QUOTA_BACKOFF_SEC", "900") or 900),
+)
+_ACCOUNT_OR_QUOTA_ERROR_MARKERS = (
+    "余额不足",
+    "无可用资源包",
+    "请充值",
+    "insufficient_quota",
+    "insufficient balance",
+    "quota exceeded",
+    "exceeded your current quota",
+    "credit balance",
+    "invalid_api_key",
+    "incorrect api key",
+    "authentication",
+    "'code': '1113'",
+    '"code": "1113"',
+)
 
 ANALYSIS_SYSTEM = (
     "你是资深金融分析师，擅长评估新闻对可交易标的的影响。"
@@ -130,10 +150,15 @@ results 条数必须等于新闻条数，index 必须对应；字段齐全，判
 
 _model_missing_logged_at = 0.0
 
-# 调用级熔断状态。放在模块级是刻意的：4 个 worker 共享同一份计数，
-# 天然形成「全局熔断」，而不是每个 worker 各自撞一遍同样的墙。
+# 调用级熔断状态。放在模块级是刻意的：多个 worker 共享同一份计数，
+# 天然形成「全局熔断」与「半开单探针」，避免冷启动或恢复瞬间并发惊群撞墙。
 _breaker_until = 0.0
 _fail_streak = 0
+_breaker_reason = ""
+_breaker_last_error = ""
+_breaker_probe_in_flight = False
+# 冷启动或重置熔断后尚未完成首次成功验证前为 False，此时仅放行单探针防双 worker 齐射撞余额/鉴权墙。
+_breaker_verified_healthy = False
 
 
 def analysis_breaker_remaining() -> float:
@@ -141,30 +166,105 @@ def analysis_breaker_remaining() -> float:
     return max(0.0, _breaker_until - time.monotonic())
 
 
+def claim_analysis_breaker_probe() -> tuple[bool, bool]:
+    """检查当前是否可发起分析调用，并处理冷启动/熔断到期后的「单探针」门控。
+
+    返回 ``(can_proceed, is_probe)``：
+    - 已验证健康的正常态（未熔断且无历史熔断标记）：返回 ``(True, False)``，双 worker 满速并发；
+    - 仍在熔断期内：返回 ``(False, False)``；
+    - 冷启动首探或熔断刚到期（半开态）：只放行第 1 个调用方 ``(True, True)`` 做探测，
+      其余并发 worker 拿到 ``(False, False)`` 继续短等，避免惊群双撞 429。
+    """
+    global _breaker_probe_in_flight
+    if _breaker_until > 0.0 and time.monotonic() < _breaker_until:
+        return False, False
+    if _breaker_verified_healthy and _breaker_until <= 0.0:
+        return True, False
+    if _breaker_probe_in_flight:
+        return False, False
+    _breaker_probe_in_flight = True
+    return True, True
+
+
+def release_analysis_breaker_probe() -> None:
+    """探针调用结束（含取消/未触发 reset 或 trip）时释放半开占位。"""
+    global _breaker_probe_in_flight
+    _breaker_probe_in_flight = False
+
+
+def is_quota_breaker_active() -> bool:
+    """是否正处于账户余额不足/鉴权失效长熔断期间（供速览等辅助任务联动跳过）。"""
+    return analysis_breaker_remaining() > 0 and _breaker_reason == "quota_or_auth"
+
+
+def analysis_breaker_info() -> dict:
+    """返回当前分析熔断状态详情，供调度器状态接口与前端告警条展示。"""
+    rem = analysis_breaker_remaining()
+    return {
+        "active": rem > 0,
+        "remaining_sec": round(rem, 1),
+        "fail_streak": int(_fail_streak),
+        "reason": _breaker_reason if rem > 0 else "",
+        "last_error": _breaker_last_error if rem > 0 else "",
+    }
+
+
 def reset_analysis_breaker() -> None:
-    """清空熔断状态（测试隔离 / 手动恢复用）。"""
-    global _breaker_until, _fail_streak
+    """清空熔断状态（测试隔离 / 切换模型 / 手动恢复用）。"""
+    global _breaker_until, _fail_streak, _breaker_reason, _breaker_last_error
+    global _breaker_probe_in_flight, _breaker_verified_healthy
     _breaker_until = 0.0
     _fail_streak = 0
+    _breaker_reason = ""
+    _breaker_last_error = ""
+    _breaker_probe_in_flight = False
+    _breaker_verified_healthy = False
 
 
 def _reset_breaker() -> None:
-    global _breaker_until, _fail_streak
-    if _fail_streak or _breaker_until:
+    global _breaker_until, _fail_streak, _breaker_reason, _breaker_last_error
+    global _breaker_probe_in_flight, _breaker_verified_healthy
+    _breaker_verified_healthy = True
+    if _fail_streak or _breaker_until or _breaker_reason or _breaker_last_error or _breaker_probe_in_flight:
         _fail_streak = 0
         _breaker_until = 0.0
+        _breaker_reason = ""
+        _breaker_last_error = ""
+        _breaker_probe_in_flight = False
 
 
-def _trip_breaker() -> float:
-    """记一次调用失败；达到阈值后开熔断，返回本次退避秒数（未熔断返回 0）。"""
-    global _breaker_until, _fail_streak
+def _is_account_or_quota_error(exc: Exception | None) -> bool:
+    """是否为余额不足 / 配额耗尽 / 密钥鉴权失效等短期无法自愈的账户级故障。"""
+    if exc is None:
+        return False
+    status = getattr(exc, "status_code", None)
+    if status in (401, 402):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _ACCOUNT_OR_QUOTA_ERROR_MARKERS)
+
+
+def _trip_breaker(exc: Exception | None = None) -> float:
+    """记一次调用失败；账户/配额级故障直接进入长熔断，普通故障达阈值后指数退避。"""
+    global _breaker_until, _fail_streak, _breaker_reason, _breaker_last_error
+    global _breaker_probe_in_flight, _breaker_verified_healthy
     _fail_streak += 1
+    _breaker_probe_in_flight = False
+    _breaker_verified_healthy = False
+    if exc is not None:
+        _breaker_last_error = f"{type(exc).__name__}: {str(exc)[:180]}"
+    if _is_account_or_quota_error(exc):
+        backoff = float(BREAKER_QUOTA_BACKOFF_SEC)
+        _breaker_reason = "quota_or_auth"
+        _breaker_until = time.monotonic() + backoff
+        return backoff
     if _fail_streak < BREAKER_FAIL_THRESHOLD:
         return 0.0
     backoff = min(
         BREAKER_MAX_BACKOFF_SEC,
         BREAKER_MIN_BACKOFF_SEC * (2 ** (_fail_streak - BREAKER_FAIL_THRESHOLD)),
     )
+    _breaker_reason = "transient"
     _breaker_until = time.monotonic() + backoff
     return backoff
 
@@ -635,7 +735,7 @@ async def _analyze_snapshot(client, snapshot: NewsSnapshot) -> bool:
             # 超时/连接/5xx/鉴权是调用级故障，不是这条新闻的问题：**不扣它的
             # 重试额度**。否则模型侧抖动三次就把新闻永久标成失效
             # （MAX_ANALYZE_FAILS=3），恢复之后也再不会被分析。
-            backoff = _trip_breaker()
+            backoff = _trip_breaker(exc)
             logger.warning(
                 "新闻分析调用失败，不计入重试额度、留待下轮补扫 id=%s%s: %s: %s",
                 snapshot.id,
@@ -730,7 +830,7 @@ async def _recover_missing(client, missing: list[NewsSnapshot]) -> list[int]:
     except Exception as exc:
         if not _is_item_specific_error(exc):
             # 整批性故障：再逐条打只会把同一个失败放大成 N 倍，留给下轮补扫。
-            backoff = _trip_breaker()
+            backoff = _trip_breaker(exc)
             logger.warning(
                 "批量补跑缺失条目失败，留待下轮补扫%s：%s: %s",
                 f"，熔断 {backoff:.0f}s" if backoff else "",
@@ -803,7 +903,7 @@ async def _analyze_chunk(
             )
             return await _bisect_chunk(client, chunk, depth=depth)
         # 整批性故障：不逐条重试、也不扣每条的重试额度，整批留待下轮补扫。
-        backoff = _trip_breaker()
+        backoff = _trip_breaker(exc)
         logger.warning(
             "批量分析调用失败，整批留待下轮补扫（不逐条重试、不扣额度）%s 条%s：%s: %s",
             len(chunk),

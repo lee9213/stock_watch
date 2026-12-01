@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import os
 import time
@@ -18,8 +19,12 @@ from src.modules.market.news_analysis import (
     CATCHUP_ANALYZE_LIMIT,
     CATCHUP_MIN_AGE_MINUTES,
     INGEST_ANALYZE_CONCURRENCY,
+    analysis_breaker_info,
     analysis_breaker_remaining,
     analyze_many,
+    claim_analysis_breaker_probe,
+    release_analysis_breaker_probe,
+    reset_analysis_breaker,
 )
 from src.modules.market.news_digest_job import job_news_digest_hourly
 from src.modules.market.news_ingest import ingest_news_sources
@@ -51,6 +56,11 @@ ANALYZE_CLIENT_REFRESH_SEC = 60
 ANALYZE_ERROR_LOG_INTERVAL_SEC = 300
 # 补扫最多占用队列的一半，给「采集后新新闻」留出入口；否则积压一多就把新条目全挤掉。
 CATCHUP_QUEUE_SHARE = 0.5
+# 积压补扫的最大新闻时效（小时）：超过该时长的历史未分析快讯不再补送模型分析，
+# 避免长熔断恢复后瞬间为过期旧新闻消耗大量 Token；设为 0 关闭老化限制。
+CATCHUP_MAX_AGE_HOURS = max(
+    0, int(os.environ.get("NEWS_ANALYZE_MAX_AGE_HOURS", "12") or 12)
+)
 # 盘中强信号触发机会池全量异步刷新的最小冷却时间（秒，兜底宏观/多股信号）
 EVENT_OPPORTUNITY_REFRESH_COOLDOWN_SEC = 180.0
 # 盘中直接正向个股催化走「单票快车道」增量刷新的最小冷却时间（秒）
@@ -217,9 +227,10 @@ _analysis_client_reload_nonce = 0
 
 
 def invalidate_analysis_client_cache() -> None:
-    """设置页修改事件驱动新闻分析模型后调用：让分析 worker 下批立即热切换新模型。"""
+    """设置页修改事件驱动新闻分析模型后调用：热切换新模型并立即清空旧模型留下的熔断状态。"""
     global _analysis_client_reload_nonce
     _analysis_client_reload_nonce += 1
+    reset_analysis_breaker()
 
 
 def should_run_fast_ingest(phase: str, now: datetime | None = None) -> bool:
@@ -307,11 +318,13 @@ class NewsFlowScheduler:
         self._collect_lock = asyncio.Lock()
         # 强信号推送的后台任务（不阻塞分析 worker 消费）。
         self._push_tasks: set[asyncio.Task] = set()
-        # Trailing Debounce 待办合并队列：冷却期内新到的标的/利空事件不丢弃，到期自动补跑。
+        # Trailing Debounce 待办合并队列：冷却期内新到的标的/利空/建仓事件不丢弃，到期自动补跑。
         self._pending_fast_symbols: set[str] = set()
         self._fast_flush_task: asyncio.Task | None = None
         self._pending_exit_scan: bool = False
         self._exit_flush_task: asyncio.Task | None = None
+        self._pending_entry_scan: bool = False
+        self._entry_flush_task: asyncio.Task | None = None
         # 全链路时延轻量滑窗指标（最近 50 笔，供 stats() 观察真实瓶颈）
         self._metric_ingest_lag_sec: deque[float] = deque(maxlen=50)
         self._metric_analyze_sec: deque[float] = deque(maxlen=50)
@@ -344,6 +357,8 @@ class NewsFlowScheduler:
                     # 抢占最老的存量：从队列头部取出并标记移除，为新 id 腾位。
                     try:
                         evicted = self._analyze_queue.get_nowait()
+                        # 与 get_nowait 配对释放未完成计数，防止停服时 queue.join() 永久挂起。
+                        self._analyze_queue.task_done()
                         self._queued_ids.discard(evicted)
                         preempted_old += 1
                         self._analyze_queue.put_nowait(news_id)
@@ -381,6 +396,7 @@ class NewsFlowScheduler:
         log_label: str,
         job_id: str,
         older_than: datetime | None = None,
+        newer_than: datetime | None = None,
     ) -> int:
         """从库中捞未分析新闻 id 入队。"""
         capacity = max(0, ANALYZE_QUEUE_MAXSIZE - self._analyze_queue.qsize())
@@ -399,7 +415,17 @@ class NewsFlowScheduler:
 
         db = SessionLocal()
         try:
-            rows = list_unanalyzed(db, limit=pull, older_than=older_than)
+            call_kwargs: dict = {"limit": pull, "older_than": older_than}
+            if newer_than is not None:
+                try:
+                    params = inspect.signature(list_unanalyzed).parameters
+                    if "newer_than" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        call_kwargs["newer_than"] = newer_than
+                except (TypeError, ValueError):
+                    pass
+            rows = list_unanalyzed(db, **call_kwargs)
             news_ids = [int(row.id) for row in rows if row.id is not None]
         finally:
             db.close()
@@ -503,18 +529,40 @@ class NewsFlowScheduler:
             last_logged[kind] = now
             return True
 
+        async def _wait_breaker_clear(*, claim_probe: bool = False) -> bool:
+            """等待全局熔断结束；支持分段短睡（<=5s 换模型秒级恢复）与半开单探针防惊群。
+
+            ``claim_probe=True`` 时返回本 worker 是否持有了半开探针占位（调用方须在 finally 释放）。
+            """
+            logged = False
+            while True:
+                if claim_probe:
+                    can_go, is_probe = claim_analysis_breaker_probe()
+                    if can_go:
+                        return is_probe
+                remaining = analysis_breaker_remaining()
+                if remaining <= 0 and not claim_probe:
+                    return False
+                if not logged:
+                    logger.debug(
+                        "分析 worker-%s 熔断/探针等待中（剩余 %.0fs）",
+                        worker_index,
+                        remaining,
+                    )
+                    logged = True
+                await asyncio.sleep(min(remaining, 5.0) if remaining > 0 else 1.5)
+
         while True:
             # 调用级熔断：模型链整体不可用时先等，不要把队列里的 id 一条条
             # 取出来再失败（既浪费调用，也白白耗掉每条的重试额度）。
-            remaining = analysis_breaker_remaining()
-            if remaining > 0:
-                logger.debug(
-                    "分析 worker-%s 熔断中，等待 %.0fs", worker_index, remaining
-                )
-                await asyncio.sleep(remaining)
+            await _wait_breaker_clear(claim_probe=False)
 
             batch = await self._next_batch()
+            holding_probe = False
             try:
+                # 取批后再次检查熔断并竞争半开单探针：熔断到期瞬间只放行 1 个 worker 探测，
+                # 避免双 worker 同时醒来并发双撞 429。
+                holding_probe = await _wait_breaker_clear(claim_probe=True)
                 now = time.monotonic()
                 stale = (
                     now - loaded_at >= ANALYZE_CLIENT_REFRESH_SEC
@@ -567,6 +615,8 @@ class NewsFlowScheduler:
                         exc_info=True,
                     )
             finally:
+                if holding_probe:
+                    release_analysis_breaker_probe()
                 for item_id in batch:
                     self._queued_ids.discard(item_id)
                     self._analyze_queue.task_done()
@@ -687,8 +737,14 @@ class NewsFlowScheduler:
             if actionable:
                 now_scan = time.monotonic()
                 last_scan = getattr(self, "_last_paper_entry_scan_at", 0.0)
-                if not last_scan or (now_scan - last_scan) >= EVENT_PAPER_ENTRY_SCAN_COOLDOWN_SEC:
+                rem_scan = (
+                    0.0
+                    if not last_scan
+                    else max(0.0, EVENT_PAPER_ENTRY_SCAN_COOLDOWN_SEC - (now_scan - last_scan))
+                )
+                if rem_scan <= 0.0:
                     self._last_paper_entry_scan_at = now_scan
+                    self._pending_entry_scan = False
                     from src.modules.paper_trading.paper_trading_engine import ENGINE
 
                     logger.info(
@@ -697,8 +753,37 @@ class NewsFlowScheduler:
                         elapsed,
                     )
                     await ENGINE.scan_once()
+                else:
+                    self._pending_entry_scan = True
+                    self._schedule_entry_scan_flush(rem_scan)
         except Exception:
             logger.warning("事件驱动单票快车道刷新失败", exc_info=True)
+
+    def _schedule_entry_scan_flush(self, delay_sec: float) -> None:
+        """建仓唤醒冷却期结束后若期间快车道又产出可执行信号，自动补扫一次模拟盘。"""
+        if self._entry_flush_task is not None and not self._entry_flush_task.done():
+            return
+
+        async def _flush() -> None:
+            try:
+                await asyncio.sleep(max(0.05, float(delay_sec)))
+                pending = self._pending_entry_scan
+                self._pending_entry_scan = False
+                if not pending or market_phase() != "trading":
+                    return
+                self._last_paper_entry_scan_at = time.monotonic()
+                from src.modules.paper_trading.paper_trading_engine import ENGINE
+
+                logger.info("[事件驱动] 冷却期后补扫快车道新产出的可执行信号")
+                await ENGINE.scan_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("事件驱动延迟补扫模拟盘建仓失败", exc_info=True)
+
+        self._entry_flush_task = asyncio.create_task(
+            _flush(), name="news_flow_entry_scan_flush"
+        )
 
     def _schedule_fast_path_flush(self, delay_sec: float) -> None:
         """冷却期结束后把期间积攒的待刷新标的合并补跑一次快车道，确保零漏票。"""
@@ -890,9 +975,23 @@ class NewsFlowScheduler:
         return enqueued
 
     def _enqueue_catchup(self) -> None:
-        """补扫：只捞入库超过 N 分钟仍未分析的 id（漏入队 / 队列满 / 历史积压）。"""
-        older_than = datetime.now(timezone.utc) - timedelta(
+        """补扫：只捞入库超过 N 分钟、且未超出时效上限的未分析 id（漏入队 / 队列满 / 历史积压）。"""
+        rem = analysis_breaker_remaining()
+        if rem > 0:
+            logger.debug("AI 分析熔断中（剩余 %.0fs），本轮遗漏补扫跳过入队", rem)
+            with track_job_run("news_flow", "news_flow_analyze", persist_idle=False) as summary:
+                summary["enqueued"] = 0
+                summary["breaker_remaining_sec"] = round(rem, 1)
+                summary["_idle"] = True
+            return
+        now_utc = datetime.now(timezone.utc)
+        older_than = now_utc - timedelta(
             minutes=max(1, int(CATCHUP_MIN_AGE_MINUTES))
+        )
+        newer_than = (
+            now_utc - timedelta(hours=int(CATCHUP_MAX_AGE_HOURS))
+            if CATCHUP_MAX_AGE_HOURS > 0
+            else None
         )
         # 最多只占队列的一半：全占满会让「刚采集到的新新闻」直接 skipped_full。
         limit = max(
@@ -904,6 +1003,7 @@ class NewsFlowScheduler:
             log_label="事件驱动遗漏扫描",
             job_id="news_flow_analyze",
             older_than=older_than,
+            newer_than=newer_than,
         )
 
     async def _ingest_job(self) -> None:
@@ -920,6 +1020,26 @@ class NewsFlowScheduler:
                     elapsed,
                 )
                 return
+        # 盘中高频快通道活跃时，3 分钟全源轮次跳过已由快通道 30s 抓取的主源，避免整点重复请求。
+        exclude = (
+            FAST_INGEST_SOURCES
+            if (
+                FAST_INGEST_INTERVAL_SEC > 0
+                and FAST_INGEST_SOURCES
+                and should_run_fast_ingest(phase)
+            )
+            else None
+        )
+        if exclude:
+            try:
+                params = inspect.signature(self._run_ingest).parameters
+                if "exclude_sources" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    await self._run_ingest(exclude_sources=exclude)
+                    return
+            except (TypeError, ValueError):
+                pass
         await self._run_ingest()
 
     async def _fast_ingest_job(self) -> None:
@@ -961,6 +1081,7 @@ class NewsFlowScheduler:
         *,
         trigger_source: str = "schedule",
         only_sources: tuple[str, ...] | list[str] | set[str] | None = None,
+        exclude_sources: tuple[str, ...] | list[str] | set[str] | None = None,
         job_id: str = "news_flow_ingest",
         update_throttle_clock: bool = True,
     ) -> dict | None:
@@ -979,12 +1100,21 @@ class NewsFlowScheduler:
                 persist_idle=False,
             ) as summary:
                 # 采集是同步网络 IO，放线程里跑，避免卡住事件循环。
-                # 全量轮次不传关键字参数，保持与既有 mock/调用方兼容。
-                if only_sources:
+                # 仅在需要筛选源且目标函数支持该关键字参数时传入，保持与既有 mock 兼容。
+                call_kwargs: dict = {}
+                if only_sources or exclude_sources:
+                    try:
+                        params = inspect.signature(ingest_news_sources).parameters
+                        if only_sources and ("only_sources" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
+                            call_kwargs["only_sources"] = only_sources
+                        if exclude_sources and ("exclude_sources" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())):
+                            call_kwargs["exclude_sources"] = exclude_sources
+                    except (TypeError, ValueError):
+                        if only_sources:
+                            call_kwargs["only_sources"] = only_sources
+                if call_kwargs:
                     result = (
-                        await asyncio.to_thread(
-                            ingest_news_sources, only_sources=only_sources
-                        )
+                        await asyncio.to_thread(ingest_news_sources, **call_kwargs)
                         or {}
                     )
                 else:
@@ -1088,6 +1218,7 @@ class NewsFlowScheduler:
             "ingest_min_interval_sec": ingest_min_interval_sec(phase),
             "fast_ingest_sources": list(FAST_INGEST_SOURCES),
             "fast_ingest_interval_sec": FAST_INGEST_INTERVAL_SEC,
+            "analysis_breaker": analysis_breaker_info(),
             "latency_metrics": {
                 "ingest_lag": _summarize_latency(self._metric_ingest_lag_sec),
                 "analyze_batch": _summarize_latency(self._metric_analyze_sec),
@@ -1178,13 +1309,15 @@ class NewsFlowScheduler:
             if task is not None and not task.done():
                 task.cancel()
         self._push_tasks.clear()
-        for task in (self._fast_flush_task, self._exit_flush_task):
+        for task in (self._fast_flush_task, self._exit_flush_task, self._entry_flush_task):
             if task is not None and not task.done():
                 task.cancel()
         self._fast_flush_task = None
         self._exit_flush_task = None
+        self._entry_flush_task = None
         self._pending_fast_symbols.clear()
         self._pending_exit_scan = False
+        self._pending_entry_scan = False
         for task in self._analyze_worker_tasks:
             if task is not None and not task.done():
                 task.cancel()

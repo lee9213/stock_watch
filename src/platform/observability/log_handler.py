@@ -305,9 +305,11 @@ class DBLogHandler(logging.Handler):
             )
             if victim_ids:
                 ids = [x[0] for x in victim_ids]
-                db.query(LogEntry).filter(LogEntry.id.in_(ids)).delete(
-                    synchronize_session=False
-                )
+                # SQLite 单次 IN 参数有上限（旧版 999），分批删除避免 OperationalError
+                for start in range(0, len(ids), 500):
+                    db.query(LogEntry).filter(
+                        LogEntry.id.in_(ids[start : start + 500])
+                    ).delete(synchronize_session=False)
                 db.commit()
 
         # 2) global hard cap

@@ -177,23 +177,32 @@ class MarketData:
         return fetch_raw(list(tencent_symbols)) if tencent_symbols else []
 
     def index_klines(self, code: str, *, market: str, days: int = 120) -> list:
-        """指数日K:东财 secid 主源;失败/未映射(如美股指数)走腾讯原始符号兜底;都无 → []。
+        """指数日K: 优先腾讯原始符号（免代理、延迟低、无风控掐断），失败或条数明显不足时再兜底东财 secid。
 
-        腾讯兜底修两类缺口:①东财 push2his 被代理/风控掐时 CN/HK 指数仍有数;
-        ②美股指数(IXIC/DJI/INX)东财无 secid,腾讯可出(仅最近几根,短但可用)。返回 list[Bar]。
+        同时遵守 kline 引擎的 eastmoney 熔断状态，避免东财异常时反复撞断连。返回 list[Bar]。
         """
         c = str(code).strip()
-        secid = INDEX_SECID.get(c) or INDEX_SECID.get(c.upper())
-        if secid:
-            from marketdata.vendors.kline import fetch_eastmoney_kline
-            bars = fetch_eastmoney_kline(secid, days)
-            if bars:
-                return bars
+        need = max(1, int(days or 120))
+        best: list = []
+
         tsym = INDEX_TENCENT.get(c) or INDEX_TENCENT.get(c.upper())
         if tsym:
             from marketdata.vendors.kline import fetch_tencent_kline_raw
-            return fetch_tencent_kline_raw(tsym, days)
-        return []
+            bars = fetch_tencent_kline_raw(tsym, need)
+            if bars:
+                if len(bars) >= min(need, 20):
+                    return bars
+                best = bars
+
+        secid = INDEX_SECID.get(c) or INDEX_SECID.get(c.upper())
+        if secid:
+            breaker = self._kline_engine.breaker_snapshot()
+            if breaker.get("eastmoney", 0.0) <= 0.0:
+                from marketdata.vendors.kline import fetch_eastmoney_kline
+                bars = fetch_eastmoney_kline(secid, need)
+                if bars and len(bars) > len(best):
+                    return bars
+        return best
 
     def capital_flow(self, symbol: str, *, market: str = "CN") -> CapitalFlow | None:
         """单只股票资金流向。不在包内缓存(cache_ttl_sec=0);宿主自行缓存。"""
@@ -374,8 +383,30 @@ class MarketData:
         return resp.data or []
 
     def health(self) -> dict[str, dict]:
-        """每个 vendor 的内存健康度快照(成功率 / p50 延迟 / 最近错误)。"""
-        return self.metrics.snapshot()
+        """每个 vendor 的内存健康度快照(成功率 / p50 延迟 / 最近错误 / 熔断剩余秒数)。"""
+        snap = self.metrics.snapshot()
+        engines = (
+            self._quote_engine,
+            self._kline_engine,
+            self._capital_flow_engine,
+            self._events_engine,
+            self._flash_news_engine,
+            self._fundamentals_engine,
+            self._dragon_tiger_engine,
+            self._margin_engine,
+            self._shareholders_engine,
+            self._dividend_engine,
+            self._northbound_engine,
+        )
+        breaker_max: dict[str, float] = {}
+        for eng in engines:
+            for vendor, rem in eng.breaker_snapshot().items():
+                if rem > breaker_max.get(vendor, 0.0):
+                    breaker_max[vendor] = rem
+        for vendor, info in snap.items():
+            if isinstance(info, dict):
+                info["breaker_remaining_s"] = breaker_max.get(vendor, 0.0)
+        return snap
 
     def hot_stocks(self, **kw) -> list[HotStock]:
         """热门/异动股(市场级、不经 Engine)。东财多主机失败后自动切新浪/同花顺/人气榜。"""

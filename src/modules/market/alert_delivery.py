@@ -150,7 +150,7 @@ class AlertDeliveryWorker:
             if claim is None:
                 break
             if not claim["available"]:
-                self.finish(claim, error="channel_unavailable")
+                await asyncio.to_thread(self.finish, claim, error="channel_unavailable")
             else:
                 policy = await asyncio.to_thread(self._load_policy)
                 manager = NotifierManager()
@@ -159,13 +159,18 @@ class AlertDeliveryWorker:
                 try:
                     result = await asyncio.wait_for(manager.notify_with_result(claim["title"], claim["content"]), timeout=45)
                     if result.get("skipped") == "quiet_hours":
-                        self.finish(claim, ok=False, error="quiet_hours")
+                        await asyncio.to_thread(self.finish, claim, ok=False, error="quiet_hours")
                     else:
-                        self.finish(claim, ok=bool(result.get("success")), error="" if result.get("success") else "channel_send_failed")
+                        await asyncio.to_thread(
+                            self.finish,
+                            claim,
+                            ok=bool(result.get("success")),
+                            error="" if result.get("success") else "channel_send_failed",
+                        )
                 except TimeoutError:
-                    self.finish(claim, error="delivery_timeout")
+                    await asyncio.to_thread(self.finish, claim, error="delivery_timeout")
                 except Exception:
-                    self.finish(claim, error="channel_send_failed")
+                    await asyncio.to_thread(self.finish, claim, error="channel_send_failed")
                 # Cancellation/process death leaves the lease for recovery.
             processed += 1
         return {"processed": processed}

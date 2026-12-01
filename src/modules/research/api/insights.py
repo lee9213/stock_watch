@@ -71,12 +71,18 @@ def insights_batch(payload: InsightsBatchRequest):
     kline_by_symbol: dict[str, dict] = {}
     now = time.time()
     TTL = 60.0
-    # module-level cache
+    # module-level bounded cache
     global _KLINE_CACHE
     try:
         _KLINE_CACHE
     except NameError:
         _KLINE_CACHE = {}
+    if len(_KLINE_CACHE) > 256:
+        for k in [k for k, v in _KLINE_CACHE.items() if now - v[0] >= TTL]:
+            _KLINE_CACHE.pop(k, None)
+        if len(_KLINE_CACHE) > 256:
+            for k, _ in sorted(_KLINE_CACHE.items(), key=lambda kv: kv[1][0])[:64]:
+                _KLINE_CACHE.pop(k, None)
     for it in payload.items:
         market_code = _parse_market(it.market)
         cache_key = f"{market_code.value}:{it.symbol}"

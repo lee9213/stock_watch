@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import atexit
 import contextvars
 import logging
+import os
 import random
 import threading
 import time
@@ -17,6 +19,79 @@ from typing import Any
 import httpx
 
 logger = logging.getLogger(__name__)
+
+# 不可重试的确定性 HTTP 错误码：收到后立即失败，不再退避重试浪费延迟与配额。
+_NON_RETRYABLE_STATUS_CODES = frozenset({400, 401, 403, 404, 405, 410, 451, 501})
+
+_ORIG_HTTPX_CLIENT = httpx.Client
+_CLIENT_POOL_LOCK = threading.Lock()
+_CLIENT_POOL: dict[tuple, httpx.Client] = {}
+_MAX_POOLED_CLIENTS = 8
+
+
+def _env_proxy_fingerprint(trust_env: bool) -> tuple[str, ...]:
+    if not trust_env:
+        return ()
+    return tuple(
+        os.environ.get(k, "")
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                  "http_proxy", "https_proxy", "all_proxy", "no_proxy")
+    )
+
+
+def _get_pooled_client(
+    *,
+    trust_env: bool,
+    follow_redirects: bool,
+    verify: bool,
+    proxy: str | None,
+) -> httpx.Client:
+    key = (
+        bool(trust_env),
+        bool(follow_redirects),
+        bool(verify),
+        proxy or "",
+        _env_proxy_fingerprint(trust_env),
+    )
+    with _CLIENT_POOL_LOCK:
+        client = _CLIENT_POOL.get(key)
+        if client is not None and not client.is_closed:
+            return client
+        if len(_CLIENT_POOL) >= _MAX_POOLED_CLIENTS:
+            oldest_key = next(iter(_CLIENT_POOL))
+            old = _CLIENT_POOL.pop(oldest_key, None)
+            if old is not None:
+                try:
+                    old.close()
+                except Exception:
+                    pass
+        client = httpx.Client(
+            follow_redirects=follow_redirects,
+            trust_env=trust_env,
+            verify=verify,
+            limits=httpx.Limits(
+                max_connections=64,
+                max_keepalive_connections=32,
+                keepalive_expiry=30.0,
+            ),
+            **({"proxy": proxy} if proxy else {}),
+        )
+        _CLIENT_POOL[key] = client
+        return client
+
+
+def close_pooled_clients() -> None:
+    with _CLIENT_POOL_LOCK:
+        clients = list(_CLIENT_POOL.values())
+        _CLIENT_POOL.clear()
+    for c in clients:
+        try:
+            c.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_pooled_clients)
 
 _FETCH_SOURCE: contextvars.ContextVar[str] = contextvars.ContextVar("fetch_source", default="")
 
@@ -122,24 +197,42 @@ def market_get(
             last_err = TimeoutError("market-data retry budget exhausted")
             break
         try:
-            with httpx.Client(
-                follow_redirects=follow_redirects,
-                timeout=min(timeout, remaining),
-                headers=headers,
-                trust_env=trust_env,
-                verify=verify,
-                **({"proxy": effective_proxy} if effective_proxy else {}),
-            ) as client:
-                resp = client.get(url, params=params)
-                if raise_for_status:
-                    resp.raise_for_status()
-                if parse == "json":
-                    return resp.json()
-                if parse == "content":
-                    return resp.content
-                if encoding:
-                    return resp.content.decode(encoding, errors="ignore")
-                return resp.text
+            if httpx.Client is _ORIG_HTTPX_CLIENT:
+                client = _get_pooled_client(
+                    trust_env=trust_env,
+                    follow_redirects=follow_redirects,
+                    verify=verify,
+                    proxy=effective_proxy,
+                )
+                resp = client.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                    timeout=min(timeout, remaining),
+                )
+            else:
+                with httpx.Client(
+                    follow_redirects=follow_redirects,
+                    timeout=min(timeout, remaining),
+                    headers=headers,
+                    trust_env=trust_env,
+                    verify=verify,
+                    **({"proxy": effective_proxy} if effective_proxy else {}),
+                ) as client:
+                    resp = client.get(url, params=params)
+            if raise_for_status:
+                resp.raise_for_status()
+            if parse == "json":
+                return resp.json()
+            if parse == "content":
+                return resp.content
+            if encoding:
+                return resp.content.decode(encoding, errors="ignore")
+            return resp.text
+        except httpx.HTTPStatusError as e:
+            last_err = e
+            if e.response is not None and e.response.status_code in _NON_RETRYABLE_STATUS_CODES:
+                break
         except Exception as e:
             last_err = e
         if attempt < retries:

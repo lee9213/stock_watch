@@ -225,7 +225,7 @@ export default function SchedulerHistoryPanel() {
       <div className="card p-4 space-y-3">
         {error && <div className="text-[12px] text-destructive">{error}</div>}
 
-        <div className="space-y-2 max-h-[28rem] overflow-auto">
+        <div className="space-y-2 max-h-[28rem] overflow-auto scrollbar">
           {filteredJobs.length === 0 && !loading && (
             <div className="text-[12px] text-muted-foreground py-6 text-center">暂无调度任务</div>
           )}
@@ -290,7 +290,7 @@ export default function SchedulerHistoryPanel() {
       <div className="card p-4 space-y-3">
         <div className="text-[15px] font-semibold">执行历史</div>
         <div className="text-[11px] text-muted-foreground">空跑默认不展示</div>
-        <div className="space-y-2 max-h-72 overflow-auto">
+        <div className="space-y-2 max-h-72 overflow-auto scrollbar">
           {runs.length === 0 && !loading && (
             <div className="text-[12px] text-muted-foreground py-4 text-center">暂无执行记录</div>
           )}

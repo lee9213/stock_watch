@@ -30,6 +30,7 @@ kline_source = fetch_source
 # 日K一天只定稿一次(收盘后),但调度任务每轮都逐只重新联网拉 → 批量突发触发限流。
 # 交易时段用短 TTL(末根K线盘中会动),收盘后用长 TTL(数据已定稿,无需重复拉)。
 _KLINE_CACHE: dict[str, tuple[float, int, list["KlineData"]]] = {}
+_KLINE_CACHE_MAX_SIZE = 512
 _KLINE_TTL_TRADING_S = 180
 _KLINE_TTL_CLOSED_S = 1800
 
@@ -37,8 +38,27 @@ _KLINE_TTL_CLOSED_S = 1800
 # 复活的批量消费者(entry_candidates/strategy_engine/backtest/组合归因)会并发地
 # 对同一批标的取数,空结果若不缓存则每个消费者每轮都重复打爆数据源。
 _FAIL_UNTIL: dict[str, float] = {}
+_FAIL_UNTIL_MAX_SIZE = 1024
 _FAIL_COOLDOWN_S = 60.0  # 交易时段:短冷却,便于尽快重试
 _FAIL_COOLDOWN_CLOSED_S = 900.0  # 收盘后:数据已定稿,失败/不足时长冷却,避免批量任务反复刷屏
+
+
+def _store_kline_cache(cache_key: str, ts: float, klines: list["KlineData"]) -> None:
+    """写入有界 K 线缓存；超上限时先淘汰最老 25% 条目，防止长期扫描内存无界增长。"""
+    if cache_key not in _KLINE_CACHE and len(_KLINE_CACHE) >= _KLINE_CACHE_MAX_SIZE:
+        evict_n = max(1, _KLINE_CACHE_MAX_SIZE // 4)
+        oldest = sorted(_KLINE_CACHE.items(), key=lambda kv: kv[1][0])[:evict_n]
+        for k, _ in oldest:
+            _KLINE_CACHE.pop(k, None)
+    _KLINE_CACHE[cache_key] = (ts, len(klines), list(klines))
+
+
+def _set_fail_until(cache_key: str, until_ts: float) -> None:
+    if len(_FAIL_UNTIL) >= _FAIL_UNTIL_MAX_SIZE:
+        now = time.time()
+        for k in [k for k, v in _FAIL_UNTIL.items() if v <= now]:
+            _FAIL_UNTIL.pop(k, None)
+    _FAIL_UNTIL[cache_key] = until_ts
 
 
 def _fail_cooldown(market: MarketCode) -> float:
@@ -54,6 +74,7 @@ def _fail_cooldown(market: MarketCode) -> float:
 
 # 同标的并发合并:同一 cache_key 的并发取数串行化,只联网一次,其余复用缓存。
 _FETCH_LOCKS: dict[str, threading.Lock] = {}
+_FETCH_LOCKS_MAX_SIZE = 1024
 _FETCH_LOCKS_GUARD = threading.Lock()
 
 
@@ -62,6 +83,10 @@ def _get_fetch_lock(cache_key: str) -> threading.Lock:
     with _FETCH_LOCKS_GUARD:
         lk = _FETCH_LOCKS.get(cache_key)
         if lk is None:
+            if len(_FETCH_LOCKS) >= _FETCH_LOCKS_MAX_SIZE:
+                idle_keys = [k for k, v in _FETCH_LOCKS.items() if not v.locked()]
+                for k in idle_keys[: max(1, len(idle_keys) // 2)]:
+                    _FETCH_LOCKS.pop(k, None)
             lk = threading.Lock()
             _FETCH_LOCKS[cache_key] = lk
         return lk
@@ -435,15 +460,14 @@ class KlineCollector:
             klines = self._fetch_all_sources(symbol, days)
             if klines and len(klines) >= need:
                 # 成功且条数足够:固化正缓存并清除冷却标记
-                _KLINE_CACHE[cache_key] = (now, len(klines), list(klines))
+                _store_kline_cache(cache_key, now, klines)
                 _FAIL_UNTIL.pop(cache_key, None)
             else:
-                # 空 或 拿到部分但不足 need(常见:HK 腾讯不足 + eastmoney 补全失败,
-                # 正缓存因 count<need 永不命中 → 每轮重打补全源刷屏)→ 固化冷却。
+                # 空 或 拿到部分但不足 need → 固化冷却。
                 # 部分结果仍缓存下来,冷却窗口内直接服务,避免反复联网。
                 if klines:
-                    _KLINE_CACHE[cache_key] = (now, len(klines), list(klines))
-                _FAIL_UNTIL[cache_key] = now + _fail_cooldown(self.market)
+                    _store_kline_cache(cache_key, now, klines)
+                _set_fail_until(cache_key, now + _fail_cooldown(self.market))
             return klines[-need:] if len(klines) > need else klines
 
     def _cache_hit(self, cache_key: str, need: int) -> list[KlineData] | None:
@@ -460,11 +484,10 @@ class KlineCollector:
 
     def _fetch_all_sources(self, symbol: str, days: int) -> list[KlineData]:
         """走 marketdata 包取数(不含缓存/合并逻辑):Engine 按 DataSource 优先级 +
-        min_count 取数(条数不足则换源/取最长,tencent → stooq(US) / eastmoney(CN/HK))。
+        min_count 取数(条数不足则换源/取最长,tencent → eastmoney → ths → baidu)。
         """
-        need = (max(10, min(days, 30)) if self.market == MarketCode.US
-                else (max(120, int(days * 0.6)) if self.market in (MarketCode.CN, MarketCode.HK) else 1))
-        want = min(max(days, 3000), 20000) if self.market in (MarketCode.CN, MarketCode.HK) else days
+        need = max(120, int(days * 0.6)) if self.market == MarketCode.CN else 1
+        want = min(max(days, 3000), 20000) if self.market == MarketCode.CN else days
         bars = get_market_data().klines(symbol, market=self.market.value, days=want, min_count=need)
         return [KlineData(date=b.date, open=b.open, close=b.close, high=b.high,
                           low=b.low, volume=b.volume) for b in bars]

@@ -11,7 +11,7 @@ from typing import Any, Callable
 
 import httpx
 
-from marketdata.http import market_get, record_error
+from marketdata.http import _ORIG_HTTPX_CLIENT, _get_pooled_client, market_get, record_error
 from marketdata.types import HotBoard, HotStock
 
 logger = logging.getLogger(__name__)
@@ -262,17 +262,26 @@ def _post_json(
     timeout: float = _SOURCE_TIMEOUT,
 ) -> dict | None:
     try:
-        with httpx.Client(
-            follow_redirects=True,
-            timeout=timeout,
-            headers=headers,
-            trust_env=True,
-            verify=False,
-            **({"proxy": proxy} if proxy else {}),
-        ) as client:
-            resp = client.post(url, json=payload)
-            resp.raise_for_status()
-            data = resp.json()
+        if httpx.Client is _ORIG_HTTPX_CLIENT:
+            client = _get_pooled_client(
+                trust_env=True,
+                follow_redirects=True,
+                verify=False,
+                proxy=proxy,
+            )
+            resp = client.post(url, json=payload, headers=headers, timeout=timeout)
+        else:
+            with httpx.Client(
+                follow_redirects=True,
+                timeout=timeout,
+                headers=headers,
+                trust_env=True,
+                verify=False,
+                **({"proxy": proxy} if proxy else {}),
+            ) as client:
+                resp = client.post(url, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
     except Exception as exc:
         logger.warning("发现榜单 POST %s 失败: %s", host_key, exc)
         record_error(f"发现榜单 {host_key}: {type(exc).__name__}: {exc}")

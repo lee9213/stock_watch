@@ -1,6 +1,11 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import * as echarts from 'echarts'
+import * as echarts from 'echarts/core'
+import { LineChart, PieChart } from 'echarts/charts'
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 import { Filter, FilterX, RefreshCw } from 'lucide-react'
+
+echarts.use([LineChart, PieChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
 import {
   tokenUsageApi,
   type TokenUsageRecord,
@@ -327,7 +332,7 @@ export default function TokenUsagePage() {
   const sceneOptions = summary?.by_scene || []
 
   return (
-    <div className="h-full min-h-0 overflow-auto bg-muted/20 p-4">
+    <div className="h-full min-h-0 overflow-auto scrollbar bg-muted/20 p-4">
       <div className="rounded-xl border bg-card p-4 shadow-sm">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h1 className="text-xl font-semibold text-slate-900">Token 使用量统计</h1>
@@ -337,7 +342,7 @@ export default function TokenUsagePage() {
           </Button>
         </div>
 
-        <div className="mb-6 flex flex-nowrap gap-4 overflow-x-auto">
+        <div className="mb-6 flex flex-nowrap gap-4 overflow-x-auto scrollbar">
           {[
             ['总调用次数', fmtCompact(summary?.total_calls)],
             ['总 Token', fmtM(summary?.total_tokens)],
@@ -380,7 +385,7 @@ export default function TokenUsagePage() {
 
         <div className="mb-2 text-sm font-semibold">每日用量走势</div>
         <div ref={trendRef} className="mb-2 h-[320px] w-full" />
-        <div className="mb-6 overflow-auto rounded border">
+        <div className="mb-6 overflow-auto scrollbar rounded border">
           <table className="w-full text-left text-[11px]">
             <thead className="bg-slate-50 text-slate-600">
               <tr>
@@ -412,7 +417,7 @@ export default function TokenUsagePage() {
           <div>
             <div className="mb-2 text-sm font-semibold">按模型（Token 占比）</div>
             <div ref={modelPieRef} className="h-[300px] w-full" />
-            <div className="mt-2 overflow-auto rounded border">
+            <div className="mt-2 overflow-auto scrollbar rounded border">
               <table className="w-full text-left text-[11px]">
                 <thead className="bg-slate-50 text-slate-600">
                   <tr>
@@ -443,7 +448,7 @@ export default function TokenUsagePage() {
           <div>
             <div className="mb-2 text-sm font-semibold">按场景（Token 占比）</div>
             <div ref={scenePieRef} className="h-[300px] w-full" />
-            <div className="mt-2 overflow-auto rounded border">
+            <div className="mt-2 overflow-auto scrollbar rounded border">
               <table className="w-full text-left text-[11px]">
                 <thead className="bg-slate-50 text-slate-600">
                   <tr>
@@ -485,7 +490,7 @@ export default function TokenUsagePage() {
             <Button size="sm" variant="ghost" disabled={page >= lastPage || loading} onClick={() => void load(page + 1)}>下一页</Button>
           </div>
         </div>
-        <div className="overflow-auto rounded border">
+        <div className="overflow-auto scrollbar rounded border">
           <table className="w-full text-left text-[11px]">
             <thead className="bg-slate-50 text-slate-600">
               <tr>
@@ -521,9 +526,9 @@ export default function TokenUsagePage() {
                     <tr className="border-t bg-slate-50/70">
                       <td colSpan={9} className="p-3">
                         <div className="mb-1 font-semibold">输入</div>
-                        <pre className="mb-3 max-h-[300px] overflow-auto whitespace-pre-wrap break-words text-sm">{item.input_text || '-'}</pre>
+                        <pre className="mb-3 max-h-[300px] overflow-auto scrollbar whitespace-pre-wrap break-words text-sm">{item.input_text || '-'}</pre>
                         <div className="mb-1 font-semibold">输出</div>
-                        <pre className="max-h-[300px] overflow-auto whitespace-pre-wrap break-words text-sm">{item.output_text || '-'}</pre>
+                        <pre className="max-h-[300px] overflow-auto scrollbar whitespace-pre-wrap break-words text-sm">{item.output_text || '-'}</pre>
                       </td>
                     </tr>
                   ) : null}

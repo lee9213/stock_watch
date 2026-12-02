@@ -1,4 +1,4 @@
-.PHONY: help setup-backend dev-api dev-web build test test-notify eval doctor install-hooks clean-venv
+.PHONY: help setup-backend dev dev-api dev-web build test test-notify eval doctor install-hooks clean-venv
 
 # 端口约定：
 #   - 后端：:8000（Docker / 本地 dev 统一，避免存量用户升级困惑）
@@ -23,6 +23,7 @@ endif
 help:
 	@echo "PanWatch 开发命令:"
 	@echo "  make setup-backend   创建 venv 并安装后端依赖"
+	@echo "  make dev             一键同时启动后端(:8000)与前端(:5183)"
 	@echo "  make dev-api         启动后端（:8000，自动 setup-backend）"
 	@echo "  make dev-web         启动前端（:5183，自动 pnpm install）"
 	@echo "  make test            跑全部单测（默认不发通知）"
@@ -45,6 +46,18 @@ else
 	fi
 	@$(VENV_PYTHON) -m pip install -q -r requirements.txt
 	@if [ ! -f .env ] && [ -f .env.example ]; then cp .env.example .env; fi
+endif
+
+# 一键同时拉起前后端开发服务，Ctrl-C 时自动清理两个子进程
+dev: setup-backend
+ifeq ($(WINDOWS),1)
+	@echo "Windows 下请在两个终端分别运行 make dev-api 和 make dev-web"
+else
+	@bash -c 'set -euo pipefail; \
+	  trap "kill 0 2>/dev/null || true" EXIT INT TERM; \
+	  DEV_RELOAD=1 $(VENV_PYTHON) server.py & \
+	  (cd frontend && (command -v pnpm >/dev/null 2>&1 && pnpm dev || npm run dev)) & \
+	  wait'
 endif
 
 # server.py 内部已经用 uvicorn.run(host=0.0.0.0, port=8000, reload=True) 启动。

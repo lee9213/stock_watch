@@ -62,6 +62,12 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("DEFAULT_WATCHLIST", "WATCHLIST_STOCKS"),
     )
+    # 默认自选股自动绑定的 Agent 列表（逗号分隔，如 premarket_outlook,intraday_monitor,daily_report）
+    # 留空则不自动绑定；仅对配置中列出的自选股做幂等补齐，不覆盖已有绑定配置
+    default_watchlist_agents: str = Field(
+        default="",
+        validation_alias=AliasChoices("DEFAULT_WATCHLIST_AGENTS", "WATCHLIST_AGENTS"),
+    )
 
     # 调度
     # day_of_week 使用 POSIX cron 语义(1-5=周一到周五)

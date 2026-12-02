@@ -356,37 +356,17 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "supports_batch": True,  # 支持批量查询
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
-        # K线数据源
-        {
-            "name": "腾讯K线",
-            "type": "kline",
-            "provider": "tencent",
-            "config": {},
-            "enabled": True,
-            "priority": 0,
-            "supports_batch": False,
-            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
-        },
-        {
-            "name": "东方财富 K线",
-            "type": "kline",
-            "provider": "eastmoney",
-            "config": {"description": "东方财富日线,A股长历史兜底(免 key)。"},
-            "enabled": True,
-            "priority": 5,   # 腾讯(0)之后、Tushare(10)之前 → CN 兜底
-            "supports_batch": False,
-            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
-        },
+        # K线数据源（优先盘中稳定的同花顺/百度，腾讯/东财作为长历史与兜底源）
         {
             "name": "同花顺 K线",
             "type": "kline",
             "provider": "ths",
             "config": {
                 "description": "同花顺 d.10jqka 日线(CN,免 key)。"
-                "作腾讯/东财之后的 A 股第三源;last.js + 按年片补历史。"
+                "盘中稳定度高,last.js + 按年片补历史。"
             },
             "enabled": True,
-            "priority": 8,  # 腾讯(0) → 东财(5) 之后
+            "priority": 0,
             "supports_batch": False,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
@@ -396,34 +376,54 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "provider": "baidu",
             "config": {
                 "description": "百度股市通日线(A股,免 key)。固定近 100 交易日,"
-                "作腾讯/东财/同花顺全部失败后的兜底;实时行情/分时接口受百度 ACS 风控,未接入。",
+                "盘中响应快;长历史自动交由同花顺/腾讯/东财补齐。",
             },
             "enabled": True,
-            "priority": 25,  # 全部主力源之后的兜底:只补“有数据但都拿不到”的场景
+            "priority": 5,
             "supports_batch": False,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
-        # 资金流向数据源
         {
-            "name": "东方财富资金流",
-            "type": "capital_flow",
-            "provider": "eastmoney",
+            "name": "腾讯K线",
+            "type": "kline",
+            "provider": "tencent",
             "config": {},
+            "enabled": True,
+            "priority": 10,
+            "supports_batch": False,
+            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
+        },
+        {
+            "name": "东方财富 K线",
+            "type": "kline",
+            "provider": "eastmoney",
+            "config": {"description": "东方财富日线,A股长历史兜底(免 key)。"},
+            "enabled": True,
+            "priority": 15,
+            "supports_batch": False,
+            "test_symbols": list(DEFAULT_TEST_SYMBOLS),
+        },
+        # 资金流向数据源（优先盘中稳定的新浪，东财作为含大/中/小单细分的备源）
+        {
+            "name": "新浪资金流",
+            "type": "capital_flow",
+            "provider": "sina",
+            "config": {
+                "description": "新浪资金流入趋势(CN,免 key)。盘中稳定度高,"
+                "含主力/超大单净额。",
+            },
             "enabled": True,
             "priority": 0,
             "supports_batch": False,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
         {
-            "name": "新浪资金流",
+            "name": "东方财富资金流",
             "type": "capital_flow",
-            "provider": "sina",
-            "config": {
-                "description": "新浪资金流入趋势(CN,免 key)。作东财之后的第二源,"
-                "仅含主力/超大单净额(无大/中/小单细分)。",
-            },
+            "provider": "eastmoney",
+            "config": {},
             "enabled": True,
-            "priority": 5,  # 东财(0)之后的 CN 第二源
+            "priority": 10,
             "supports_batch": False,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
         },
@@ -670,7 +670,7 @@ DATA_SOURCE_SEEDS: list[dict] = [
             "supports_batch": False,
             "test_symbols": [],
         },
-        # K线截图数据源
+        # K线截图数据源（需安装 Playwright Chromium 后按需启用）
         {
             "name": "雪球K线截图",
             "type": "chart",
@@ -679,7 +679,7 @@ DATA_SOURCE_SEEDS: list[dict] = [
                 "viewport": {"width": 1280, "height": 900},
                 "extra_wait_ms": 3000,
             },
-            "enabled": True,
+            "enabled": False,
             "priority": 0,
             "supports_batch": False,
             "test_symbols": list(DEFAULT_TEST_SYMBOLS),
@@ -829,15 +829,25 @@ def _parse_watchlist_entries(raw: str) -> list[tuple[str, str]]:
 
 
 def seed_watchlist_from_config() -> int:
-    """从配置 DEFAULT_WATCHLIST / WATCHLIST_STOCKS 幂等补齐默认自选股。"""
+    """从配置 DEFAULT_WATCHLIST / DEFAULT_WATCHLIST_AGENTS 幂等补齐默认自选股及 Agent 绑定。"""
+    import re
     from sqlalchemy import func
     from src.platform.marketdata.instruments import infer_asset_type
     from src.platform.marketdata.stock_list import _load_cache
 
-    raw = (Settings().default_watchlist or "").strip()
+    settings = Settings()
+    raw = (settings.default_watchlist or "").strip()
     entries = _parse_watchlist_entries(raw)
     if not entries:
         return 0
+
+    raw_agents = (settings.default_watchlist_agents or "").strip()
+    requested_agents: list[str] = []
+    if raw_agents:
+        for tok in re.split(r"[,，;\s]+", raw_agents):
+            name = tok.strip()
+            if name and name not in requested_agents:
+                requested_agents.append(name)
 
     need_lookup = any(not sym or not name for sym, name in entries)
     by_symbol: dict[str, dict] = {}
@@ -883,30 +893,72 @@ def seed_watchlist_from_config() -> int:
 
     db = SessionLocal()
     try:
-        existing_symbols = {
-            row[0]
-            for row in db.query(Stock.symbol).filter(Stock.market == "CN").all()
-        }
+        existing_rows = db.query(Stock).filter(Stock.market == "CN").all()
+        stock_by_symbol = {row.symbol: row for row in existing_rows}
         next_order = int(db.query(func.max(Stock.sort_order)).scalar() or 0)
         added = 0
         for sym, name, asset_type in resolved:
-            if sym in existing_symbols:
+            if sym in stock_by_symbol:
                 continue
             next_order += 1
-            db.add(
-                Stock(
-                    symbol=sym,
-                    name=name,
-                    market="CN",
-                    asset_type=asset_type,
-                    sort_order=next_order,
-                )
+            stock_obj = Stock(
+                symbol=sym,
+                name=name,
+                market="CN",
+                asset_type=asset_type,
+                sort_order=next_order,
             )
-            existing_symbols.add(sym)
+            db.add(stock_obj)
+            db.flush()
+            stock_by_symbol[sym] = stock_obj
             added += 1
-        if added:
+
+        bound_added = 0
+        if requested_agents:
+            valid_agents = {
+                row[0]
+                for row in db.query(AgentConfig.name)
+                .filter(AgentConfig.name.in_(requested_agents))
+                .all()
+            }
+            unknown = [a for a in requested_agents if a not in valid_agents]
+            if unknown:
+                logger.warning("DEFAULT_WATCHLIST_AGENTS 包含未知 Agent，已忽略: %s", unknown)
+            target_agents = [a for a in requested_agents if a in valid_agents]
+            target_stock_ids = [
+                stock_by_symbol[sym].id for sym, _, _ in resolved if sym in stock_by_symbol
+            ]
+            if target_agents and target_stock_ids:
+                existing_bindings = {
+                    (row[0], row[1])
+                    for row in db.query(StockAgent.stock_id, StockAgent.agent_name)
+                    .filter(StockAgent.stock_id.in_(target_stock_ids))
+                    .all()
+                }
+                for sid in target_stock_ids:
+                    for agent_name in target_agents:
+                        if (sid, agent_name) in existing_bindings:
+                            continue
+                        db.add(
+                            StockAgent(
+                                stock_id=sid,
+                                agent_name=agent_name,
+                                schedule="",
+                                notify_channel_ids=[],
+                            )
+                        )
+                        existing_bindings.add((sid, agent_name))
+                        bound_added += 1
+
+        if added or bound_added:
             db.commit()
-            logger.info("已从配置 DEFAULT_WATCHLIST 补齐 %d 只自选股", added)
+            if added:
+                logger.info("已从配置 DEFAULT_WATCHLIST 补齐 %d 只自选股", added)
+            if bound_added:
+                logger.info(
+                    "已从配置 DEFAULT_WATCHLIST_AGENTS 补齐 %d 条自选股 Agent 绑定",
+                    bound_added,
+                )
         return added
     finally:
         db.close()

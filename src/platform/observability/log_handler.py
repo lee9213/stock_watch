@@ -8,15 +8,16 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import or_
 
 from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import LogEntry
 
-MAX_LOG_ENTRIES_TOTAL = 120_000
-MAX_INFRA_LOG_ENTRIES = 30_000
+MAX_LOG_ENTRIES_TOTAL = 30_000
+MAX_INFRA_LOG_ENTRIES = 8_000
+DEBUG_LOG_RETENTION_DAYS = 7
 MAX_BUFFERED_ENTRIES = 2_000
 BUFFER_SIZE = 80
 FLUSH_INTERVAL = 1.0  # seconds
@@ -290,6 +291,24 @@ class DBLogHandler(logging.Handler):
 
     def _cleanup(self, db):
         """Retention policy: prioritize preserving business logs."""
+        # 0) drop stale DEBUG logs older than DEBUG_LOG_RETENTION_DAYS
+        debug_cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+            days=DEBUG_LOG_RETENTION_DAYS
+        )
+        stale_debug_ids = [
+            x[0]
+            for x in db.query(LogEntry.id)
+            .filter(LogEntry.level == "DEBUG", LogEntry.timestamp < debug_cutoff)
+            .limit(5000)
+            .all()
+        ]
+        if stale_debug_ids:
+            for start in range(0, len(stale_debug_ids), 500):
+                db.query(LogEntry).filter(
+                    LogEntry.id.in_(stale_debug_ids[start : start + 500])
+                ).delete(synchronize_session=False)
+            db.commit()
+
         # 1) cap infrastructure noise first
         infra_filters = [LogEntry.logger_name.startswith(p) for p in INFRA_LOGGER_PREFIXES]
         infra_count = db.query(LogEntry).filter(or_(*infra_filters)).count()

@@ -32,6 +32,70 @@ _THS_HEADERS = {
     "Accept": "*/*",
 }
 _THS_JSONP_RE = re.compile(r"\((\{.*\})\)\s*$", re.S)
+_SINA_KLINE_URL = (
+    "https://quotes.sina.cn/cn/api/jsonp_v2.php/"
+    "var%20_kline=/CN_MarketDataService.getKLineData"
+)
+_SINA_KLINE_HOST = "quotes.sina.cn"
+_SINA_KLINE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://finance.sina.com.cn/",
+}
+_SINA_KLINE_RE = re.compile(r"\((\[.*\])\)\s*;?\s*$", re.S)
+
+
+def fetch_sina_kline_raw(sina_sym: str, days: int) -> list[Bar]:
+    """新浪日K（支持 sh000001/sz399001/sz399006 等指数与个股符号），免 key。"""
+    want = max(1, min(int(days or 60), 1023))
+    text = market_get(
+        _SINA_KLINE_URL,
+        host_key=_SINA_KLINE_HOST,
+        min_interval_s=0.15,
+        params={"symbol": sina_sym, "scale": "240", "ma": "no", "datalen": str(want)},
+        headers=_SINA_KLINE_HEADERS,
+        timeout=10,
+        retries=1,
+        parse="text",
+        log_label="新浪K线",
+        symbol=sina_sym,
+    )
+    if not text:
+        return []
+    match = _SINA_KLINE_RE.search(text if isinstance(text, str) else str(text))
+    if not match:
+        return []
+    try:
+        rows = json.loads(match.group(1))
+    except Exception:
+        return []
+    if not isinstance(rows, list):
+        return []
+    out: list[Bar] = []
+    for it in rows:
+        if not isinstance(it, dict):
+            continue
+        day = str(it.get("day") or "").strip()[:10]
+        if not day:
+            continue
+        try:
+            out.append(
+                Bar(
+                    date=day,
+                    open=float(it["open"]),
+                    high=float(it["high"]),
+                    low=float(it["low"]),
+                    close=float(it["close"]),
+                    volume=float(it.get("volume") or 0.0),
+                )
+            )
+        except Exception:
+            continue
+    out.sort(key=lambda b: b.date)
+    return out[-want:] if len(out) > want else out
 
 
 def _days(config: dict, default: int = 60) -> int:
@@ -254,14 +318,17 @@ def _ths_parse_data_rows(data_blob: object) -> list[Bar]:
     return out
 
 
-def _ths_get_slice(code: str, slice_name: str) -> dict | None:
+_THS_MAX_YEAR_SLICES = 3
+
+
+def _ths_get_slice(code: str, slice_name: str, *, retries: int = 2) -> dict | None:
     text = market_get(
         _THS_LINE_URL.format(code=code, slice=slice_name),
         host_key=_THS_HOST,
         min_interval_s=0.25,
         headers=_THS_HEADERS,
         timeout=12,
-        retries=2,
+        retries=retries,
         parse="text",
         log_label="同花顺K线",
         symbol=code,
@@ -272,7 +339,14 @@ def _ths_get_slice(code: str, slice_name: str) -> dict | None:
 
 
 def fetch_ths_kline(code: str, days: int) -> list[Bar]:
-    """同花顺 A 股日K:`last.js` 取近约 140 根;不足再按 year 字典补年片。"""
+    """同花顺 A 股日K:`last.js` 取近约 140 根;不足再按 year 字典补近几年年片。
+
+    约束：
+    - 跳过已被 `last.js` 完整覆盖的年份，避免重复拉取；
+    - 最多额外拉取 `_THS_MAX_YEAR_SLICES` 个历史年片（约覆盖近 3 年 750+ 交易日），
+      防止批量机会扫描对每只票狂翻 2018/2019 年片触发同花顺 502；
+    - 任一年片失败即早停返回已获取数据，不再继续轰炸远古年份。
+    """
     want = max(1, int(days or 60))
     last_payload = _ths_get_slice(code, "last")
     if not last_payload:
@@ -283,13 +357,23 @@ def fetch_ths_kline(code: str, days: int) -> list[Bar]:
 
     year_map = last_payload.get("year") if isinstance(last_payload.get("year"), dict) else {}
     if len(by_date) < want and year_map:
+        earliest_year = None
+        if by_date:
+            try:
+                earliest_year = int(min(by_date.keys())[:4])
+            except (TypeError, ValueError):
+                earliest_year = None
         years = sorted((int(y) for y in year_map.keys() if str(y).isdigit()), reverse=True)
+        fetched_slices = 0
         for year in years:
-            if len(by_date) >= want:
+            if len(by_date) >= want or fetched_slices >= _THS_MAX_YEAR_SLICES:
                 break
-            year_payload = _ths_get_slice(code, str(year))
-            if not year_payload:
+            if earliest_year is not None and year > earliest_year:
                 continue
+            fetched_slices += 1
+            year_payload = _ths_get_slice(code, str(year), retries=1)
+            if not year_payload:
+                break
             for bar in _ths_parse_data_rows(year_payload.get("data")):
                 by_date[bar.date] = bar
 

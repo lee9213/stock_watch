@@ -52,7 +52,7 @@ class EastmoneyCapitalFlowVendor(CapitalFlowVendor):
         sym = symbols[0]
 
         params = {
-            "lmt": "0",
+            "lmt": "10",
             "klt": "101",
             "secid": sym.to_eastmoney_secid(),
             "fields1": "f1,f2,f3,f7",
@@ -71,8 +71,8 @@ class EastmoneyCapitalFlowVendor(CapitalFlowVendor):
             params=params,
             headers=headers,
             min_interval_s=_FLOW_MIN_INTERVAL_S,
-            timeout=8,
-            retries=2,
+            timeout=6,
+            retries=1,
             parse="json",
             symbol=sym.code,
             log_label="资金流",

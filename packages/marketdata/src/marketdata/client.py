@@ -41,8 +41,23 @@ INDEX_SECID: dict[str, str] = {
     "HSI": "100.HSI",       # 恒生指数
 }
 
-# 指数的原始腾讯符号(index_klines 的腾讯兜底路径;美股指数东财无 secid,只能走这里,
-# 腾讯对美股指数只返最近几根,短但可用)。
+# 指数的同花顺日K符号（A 股指数首选：实测盘中稳定、140 根日线直出、支持按年片补历史）
+INDEX_THS: dict[str, str] = {
+    "000001": "1A0001",   # 上证指数
+    "399001": "399001",   # 深证成指
+    "399006": "399006",   # 创业板指
+    "000300": "1B0300",   # 沪深300
+}
+
+# 指数的新浪日K符号（A 股指数第二源）
+INDEX_SINA: dict[str, str] = {
+    "000001": "sh000001",   # 上证指数
+    "399001": "sz399001",   # 深证成指
+    "399006": "sz399006",   # 创业板指
+    "000300": "sh000300",   # 沪深300
+}
+
+# 指数的原始腾讯符号(index_klines 的腾讯兜底路径)
 INDEX_TENCENT: dict[str, str] = {
     "000001": "sh000001",   # 上证指数
     "399001": "sz399001",   # 深证成指
@@ -177,31 +192,57 @@ class MarketData:
         return fetch_raw(list(tencent_symbols)) if tencent_symbols else []
 
     def index_klines(self, code: str, *, market: str, days: int = 120) -> list:
-        """指数日K: 优先腾讯原始符号（免代理、延迟低、无风控掐断），失败或条数明显不足时再兜底东财 secid。
+        """指数日K四源有序兜底: 同花顺 → 新浪 → 腾讯(未熔断) → 东财(未熔断)。
 
-        同时遵守 kline 引擎的 eastmoney 熔断状态，避免东财异常时反复撞断连。返回 list[Bar]。
+        规避盘中腾讯 501 / 东财断连导致的大盘均线缺失；返回 list[Bar]。
         """
+        from marketdata.vendors.kline import (
+            fetch_eastmoney_kline,
+            fetch_sina_kline_raw,
+            fetch_tencent_kline_raw,
+            fetch_ths_kline,
+        )
+
         c = str(code).strip()
         need = max(1, int(days or 120))
+        ok_min = min(need, 20)
         best: list = []
+        breaker = self._kline_engine.breaker_snapshot()
 
-        tsym = INDEX_TENCENT.get(c) or INDEX_TENCENT.get(c.upper())
-        if tsym:
-            from marketdata.vendors.kline import fetch_tencent_kline_raw
-            bars = fetch_tencent_kline_raw(tsym, need)
+        # 1. 同花顺（盘中最稳，支持年片补齐长历史）
+        ths_code = INDEX_THS.get(c) or INDEX_THS.get(c.upper())
+        if ths_code and breaker.get("ths", 0.0) <= 0.0:
+            bars = fetch_ths_kline(ths_code, need)
             if bars:
-                if len(bars) >= min(need, 20):
+                if len(bars) >= ok_min:
                     return bars
                 best = bars
 
+        # 2. 新浪（干净 JSON，免 key）
+        sina_sym = INDEX_SINA.get(c) or INDEX_SINA.get(c.upper())
+        if sina_sym:
+            bars = fetch_sina_kline_raw(sina_sym, need)
+            if bars and len(bars) > len(best):
+                best = bars
+                if len(best) >= ok_min:
+                    return best
+
+        # 3. 腾讯（未熔断时兜底）
+        tsym = INDEX_TENCENT.get(c) or INDEX_TENCENT.get(c.upper())
+        if tsym and breaker.get("tencent", 0.0) <= 0.0:
+            bars = fetch_tencent_kline_raw(tsym, need)
+            if bars and len(bars) > len(best):
+                best = bars
+                if len(best) >= ok_min:
+                    return best
+
+        # 4. 东财（未熔断时兜底）
         secid = INDEX_SECID.get(c) or INDEX_SECID.get(c.upper())
-        if secid:
-            breaker = self._kline_engine.breaker_snapshot()
-            if breaker.get("eastmoney", 0.0) <= 0.0:
-                from marketdata.vendors.kline import fetch_eastmoney_kline
-                bars = fetch_eastmoney_kline(secid, need)
-                if bars and len(bars) > len(best):
-                    return bars
+        if secid and breaker.get("eastmoney", 0.0) <= 0.0:
+            bars = fetch_eastmoney_kline(secid, need)
+            if bars and len(bars) > len(best):
+                best = bars
+
         return best
 
     def capital_flow(self, symbol: str, *, market: str = "CN") -> CapitalFlow | None:

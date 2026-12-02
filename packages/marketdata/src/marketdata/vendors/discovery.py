@@ -6,7 +6,10 @@
 """
 from __future__ import annotations
 
+import json
 import logging
+import threading
+import time
 from typing import Any, Callable
 
 import httpx
@@ -27,6 +30,7 @@ _SINA_RANK_URL = (
     "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
     "Market_Center.getHQNodeData"
 )
+_SINA_HY_URL = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
 _SINA_HOST = "vip.stock.finance.sina.com.cn"
 _SINA_NODES = {
     "CN": "hs_a",
@@ -83,28 +87,93 @@ def _normalize_diff(data: dict | None) -> list[dict]:
     return diff
 
 
+# 节点级短熔断与最近健康源记忆：避免东财失效节点在冷却期内每次重复硬撞刷屏。
+_DISCOVERY_STATE_LOCK = threading.Lock()
+_DISCOVERY_FAIL_COUNT: dict[str, int] = {}
+_DISCOVERY_OPEN_UNTIL: dict[str, float] = {}
+_DISCOVERY_LAST_GOOD: dict[str, float] = {}
+_DISCOVERY_FAIL_THRESHOLD = 2
+_DISCOVERY_COOLDOWN_SEC = 120.0
+
+
+def _order_sources_by_health(
+    sources: list[tuple[str, Callable[[], list]]]
+) -> tuple[list[tuple[str, Callable[[], list]]], list[str]]:
+    """按健康度排序：冷却中的节点跳过，最近成功的节点置顶；若全部冷却则 fail-open 全量重试。"""
+    now = time.monotonic()
+    active: list[tuple[int, float, tuple[str, Callable[[], list]]]] = []
+    skipped: list[str] = []
+    with _DISCOVERY_STATE_LOCK:
+        for idx, pair in enumerate(sources):
+            name = pair[0]
+            if _DISCOVERY_OPEN_UNTIL.get(name, 0.0) > now:
+                skipped.append(name)
+                continue
+            active.append((idx, _DISCOVERY_LAST_GOOD.get(name, 0.0), pair))
+    if not active:
+        return sources, []
+    # 最近成功过的节点排在前面（按最近成功时间降序），未记录过成功则保持原声明顺序
+    active.sort(key=lambda item: (0 if item[1] > 0 else 1, -item[1], item[0]))
+    return [item[2] for item in active], skipped
+
+
+def _mark_source_success(name: str) -> None:
+    now = time.monotonic()
+    with _DISCOVERY_STATE_LOCK:
+        _DISCOVERY_FAIL_COUNT.pop(name, None)
+        _DISCOVERY_OPEN_UNTIL.pop(name, None)
+        _DISCOVERY_LAST_GOOD[name] = now
+
+
+def _mark_source_failure(name: str) -> bool:
+    """累加失败次数；若本次刚进入冷却期返回 True。"""
+    now = time.monotonic()
+    with _DISCOVERY_STATE_LOCK:
+        cnt = _DISCOVERY_FAIL_COUNT.get(name, 0) + 1
+        _DISCOVERY_FAIL_COUNT[name] = cnt
+        if cnt >= _DISCOVERY_FAIL_THRESHOLD:
+            _DISCOVERY_OPEN_UNTIL[name] = now + _DISCOVERY_COOLDOWN_SEC
+            _DISCOVERY_FAIL_COUNT[name] = 0
+            return True
+    return False
+
+
 def _first_nonempty(sources: list[tuple[str, Callable[[], list]]]) -> list:
-    """按顺序试源;空结果或异常都切下一源,首个非空即返回。"""
+    """按健康顺序试源;冷却源直接跳过,空结果或异常切下一源,首个非空即返回。"""
+    ordered, skipped = _order_sources_by_health(sources)
     last_err = ""
     tried: list[str] = []
-    for name, fetch in sources:
+    for name, fetch in ordered:
         tried.append(name)
         try:
             items = fetch()
         except Exception as exc:
             last_err = str(exc)
-            logger.warning("发现榜单 %s 失败,切换下一源: %s", name, exc)
+            tripped = _mark_source_failure(name)
+            logger.warning(
+                "发现榜单 %s 失败,切换下一源%s: %s",
+                name,
+                f"（已冷却 {int(_DISCOVERY_COOLDOWN_SEC)}s）" if tripped else "",
+                exc,
+            )
             record_error(f"发现榜单 {name}: {type(exc).__name__}: {exc}")
             continue
         if items:
+            _mark_source_success(name)
             logger.info("发现榜单命中源=%s count=%s", name, len(items))
             return items
         last_err = "empty"
-        logger.warning("发现榜单 %s 返回空,切换下一源", name)
+        tripped = _mark_source_failure(name)
+        logger.warning(
+            "发现榜单 %s 返回空,切换下一源%s",
+            name,
+            f"（已冷却 {int(_DISCOVERY_COOLDOWN_SEC)}s）" if tripped else "",
+        )
     if last_err:
         logger.warning(
-            "发现榜单全部源失败: tried=%s last=%s",
+            "发现榜单全部源失败: tried=%s skipped=%s last=%s",
             ",".join(tried),
+            ",".join(skipped) or "-",
             last_err,
         )
     return []
@@ -334,10 +403,11 @@ class DiscoveryVendor:
         if (market or "CN").upper() != "CN":
             return []
 
+        safe_limit = max(1, min(int(limit), 100))
         fid = "f3" if mode in ("gainers", "hot") else "f6"
         params = {
             "pn": 1,
-            "pz": max(1, min(int(limit), 100)),
+            "pz": safe_limit,
             "po": 1,
             "np": 1,
             "fltt": 2,
@@ -346,7 +416,7 @@ class DiscoveryVendor:
             "fs": "m:90+t:2",
             "fields": "f12,f14,f2,f3,f4,f6",
         }
-        sources = [
+        sources: list[tuple[str, Callable[[], list]]] = [
             (
                 name,
                 lambda url=url, host=host, name=name: self._hot_boards_eastmoney(
@@ -355,6 +425,9 @@ class DiscoveryVendor:
             )
             for name, url, host in _EASTMONEY_CLIST_ENDPOINTS
         ]
+        sources.append(
+            ("sina:hy", lambda: self._hot_boards_sina(mode, safe_limit, proxy))
+        )
         return _first_nonempty(sources)
 
     def board_stocks(
@@ -369,10 +442,14 @@ class DiscoveryVendor:
         if not code:
             return []
 
+        safe_limit = max(1, min(int(limit), 100))
+        if code.startswith("new_"):
+            return self._board_stocks_sina(code, mode, safe_limit, proxy)
+
         fid = "f3" if mode in ("gainers", "hot") else "f6"
         params = {
             "pn": 1,
-            "pz": max(1, min(int(limit), 100)),
+            "pz": safe_limit,
             "po": 1,
             "np": 1,
             "fltt": 2,
@@ -482,6 +559,82 @@ class DiscoveryVendor:
             log_label="发现榜单 sina:hqnode",
         )
         return _map_sina_stocks(data or [], market)
+
+    def _hot_boards_sina(self, mode: str, limit: int, proxy: str | None) -> list[HotBoard]:
+        text = market_get(
+            _SINA_HY_URL,
+            host_key=_SINA_HOST,
+            headers=_SINA_HEADERS,
+            proxy=proxy,
+            verify=False,
+            parse="text",
+            retries=_SOURCE_RETRIES,
+            timeout=_SOURCE_TIMEOUT,
+            min_interval_s=0.0,
+            log_label="发现榜单 sina:hy",
+        )
+        if not text or "=" not in str(text):
+            return []
+        raw_json = str(text).split("=", 1)[1].strip().rstrip(";")
+        try:
+            mapping = json.loads(raw_json)
+        except Exception:
+            return []
+        if not isinstance(mapping, dict):
+            return []
+        boards: list[HotBoard] = []
+        for raw_val in mapping.values():
+            parts = str(raw_val or "").split(",")
+            if len(parts) < 8:
+                continue
+            code = parts[0].strip()
+            name = parts[1].strip()
+            if not code or not name:
+                continue
+            boards.append(
+                HotBoard(
+                    code=code,
+                    name=name,
+                    change_amount=_to_float(parts[4]),
+                    change_pct=_to_float(parts[5]),
+                    turnover=_to_float(parts[7]),
+                )
+            )
+        if mode == "turnover":
+            boards.sort(key=lambda b: b.turnover or 0.0, reverse=True)
+        else:
+            boards.sort(key=lambda b: b.change_pct if b.change_pct is not None else -999.0, reverse=True)
+        return boards[:limit]
+
+    def _board_stocks_sina(
+        self,
+        board_code: str,
+        mode: str,
+        limit: int,
+        proxy: str | None,
+    ) -> list[HotStock]:
+        params = {
+            "page": 1,
+            "num": limit,
+            "sort": "amount" if mode == "turnover" else "changepercent",
+            "asc": 0,
+            "node": board_code,
+            "_s_r_a": "page",
+        }
+        data = market_get(
+            _SINA_RANK_URL,
+            host_key=_SINA_HOST,
+            params=params,
+            headers=_SINA_HEADERS,
+            proxy=proxy,
+            verify=False,
+            parse="json",
+            retries=_SOURCE_RETRIES,
+            timeout=_SOURCE_TIMEOUT,
+            min_interval_s=0.0,
+            log_label="发现榜单 sina:board_stocks",
+        )
+        return _map_sina_stocks(data or [], "CN")
 
     def _hot_stocks_ths(self, limit: int, proxy: str | None) -> list[HotStock]:
         data = market_get(

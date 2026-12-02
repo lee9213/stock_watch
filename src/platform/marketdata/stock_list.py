@@ -170,6 +170,73 @@ HEADERS = {
 }
 
 
+_EASTMONEY_PAGE_WORKERS = 3
+_EASTMONEY_MAX_PAGE_FAILURES = 3
+
+
+def _fetch_eastmoney_paginated(base_params: dict, label: str) -> list[dict]:
+    """东方财富分页列表获取：低并发 + 连续失败早停，避免触发限流刷屏并返回残缺目录。"""
+    with httpx.Client(follow_redirects=True, headers=HEADERS, timeout=30) as client:
+        params = {**base_params, "pn": "1", "pz": str(PAGE_SIZE)}
+        resp = client.get(EASTMONEY_URL, params=params)
+        resp.raise_for_status()
+        root = (resp.json().get("data") or {})
+        total = int(root.get("total") or 0)
+        first_items = root.get("diff") or []
+
+        stocks = [
+            {"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "CN"}
+            for item in first_items
+        ]
+        if total <= PAGE_SIZE:
+            return stocks
+
+        pages_needed = (total + PAGE_SIZE - 1) // PAGE_SIZE
+        failed_pages: list[int] = []
+        last_err: Exception | None = None
+
+        def _fetch_one(pn: int) -> list[dict]:
+            r = client.get(
+                EASTMONEY_URL,
+                params={**base_params, "pn": str(pn), "pz": str(PAGE_SIZE)},
+                timeout=20,
+                follow_redirects=True,
+            )
+            r.raise_for_status()
+            diff = (r.json().get("data") or {}).get("diff") or []
+            return [
+                {"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "CN"}
+                for item in diff
+            ]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=_EASTMONEY_PAGE_WORKERS) as pool:
+            futures = {
+                pool.submit(_fetch_one, pn): pn
+                for pn in range(2, pages_needed + 1)
+            }
+            for future in concurrent.futures.as_completed(futures):
+                pn = futures[future]
+                try:
+                    stocks.extend(future.result())
+                except concurrent.futures.CancelledError:
+                    continue
+                except Exception as exc:
+                    failed_pages.append(pn)
+                    last_err = exc
+                    if len(failed_pages) >= _EASTMONEY_MAX_PAGE_FAILURES:
+                        for pending in futures:
+                            if not pending.done():
+                                pending.cancel()
+                        break
+
+        if failed_pages:
+            raise RuntimeError(
+                f"东方财富{label}分页失败 {len(failed_pages)}/{pages_needed} 页"
+                f"（示例页 {sorted(failed_pages)[:5]}，已早停）: {last_err}"
+            )
+    return stocks
+
+
 def _fetch_page(client: httpx.Client, page: int) -> list[dict]:
     """获取东方财富股票列表的单页"""
     params = {**EASTMONEY_PARAMS, "pn": str(page), "pz": str(PAGE_SIZE)}
@@ -181,32 +248,8 @@ def _fetch_page(client: httpx.Client, page: int) -> list[dict]:
 
 
 def _fetch_from_eastmoney() -> list[dict]:
-    """东方财富 A 股列表（HTTP 分页并发获取）"""
-    with httpx.Client(follow_redirects=True, headers=HEADERS, timeout=30) as client:
-        # 第一页: 获取总数
-        params = {**EASTMONEY_PARAMS, "pn": "1", "pz": str(PAGE_SIZE)}
-        resp = client.get(EASTMONEY_URL, params=params)
-        data = resp.json()
-        root = data.get("data") or {}
-        total = root.get("total", 0)
-        first_items = root.get("diff") or []
-
-        stocks = [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "CN"} for item in first_items]
-
-        if total <= PAGE_SIZE:
-            return stocks
-
-        # 剩余页并发获取
-        pages_needed = (total + PAGE_SIZE - 1) // PAGE_SIZE
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(_fetch_page, client, pn): pn for pn in range(2, pages_needed + 1)}
-            for future in concurrent.futures.as_completed(futures):
-                try:
-                    stocks.extend(future.result())
-                except Exception as e:
-                    logger.warning(f"东方财富第 {futures[future]} 页获取失败: {e}")
-
-    return stocks
+    """东方财富 A 股列表（低并发分页 + 失败早停）"""
+    return _fetch_eastmoney_paginated(EASTMONEY_PARAMS, "A股")
 
 
 def _fetch_bj_page(client: httpx.Client, page: int) -> list[dict]:
@@ -235,32 +278,8 @@ def _keep_bse_only(items: list[dict]) -> list[dict]:
 
 
 def _fetch_bj_from_eastmoney() -> list[dict]:
-    """东方财富北交所列表（HTTP 分页并发获取）"""
-    with httpx.Client(follow_redirects=True, headers=HEADERS, timeout=30) as client:
-        # 第一页: 获取总数
-        params = {**EASTMONEY_BJ_PARAMS, "pn": "1", "pz": str(PAGE_SIZE)}
-        resp = client.get(EASTMONEY_URL, params=params)
-        data = resp.json()
-        root = data.get("data") or {}
-        total = root.get("total", 0)
-        first_items = root.get("diff") or []
-
-        stocks = [{"symbol": str(item["f12"]), "name": str(item["f14"]), "market": "CN"} for item in first_items]
-
-        if total <= PAGE_SIZE:
-            return _keep_bse_only(stocks)
-
-        # 剩余页并发获取
-        pages_needed = (total + PAGE_SIZE - 1) // PAGE_SIZE
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-            futures = {pool.submit(_fetch_bj_page, client, pn): pn for pn in range(2, pages_needed + 1)}
-            for future in concurrent.futures.as_completed(futures):
-                try:
-                    stocks.extend(future.result())
-                except Exception as e:
-                    logger.warning(f"东方财富北交所第 {futures[future]} 页获取失败: {e}")
-
-    return _keep_bse_only(stocks)
+    """东方财富北交所列表（低并发分页 + 失败早停，确保残缺时不覆盖旧缓存）"""
+    return _keep_bse_only(_fetch_eastmoney_paginated(EASTMONEY_BJ_PARAMS, "北交所"))
 
 
 def _fetch_from_akshare() -> list[dict]:
@@ -403,6 +422,24 @@ def refresh_stock_list() -> list[dict]:
             logger.warning("%s supplement failed: %s", label, exc)
 
     previous = _load_cache(allow_stale=True) or []
+    # 防异常缩水保护：若某子目录新拉结果不足旧缓存 70%（如限流导致残缺），保留旧缓存并合并补齐
+    prev_counts: dict[str, int] = {}
+    new_counts: dict[str, int] = {}
+    for item in previous:
+        k = _catalog_key(item)
+        prev_counts[k] = prev_counts.get(k, 0) + 1
+    for item in stocks:
+        k = _catalog_key(item)
+        new_counts[k] = new_counts.get(k, 0) + 1
+    for cat, old_cnt in prev_counts.items():
+        if cat not in failed and old_cnt >= 20 and new_counts.get(cat, 0) < int(old_cnt * 0.7):
+            logger.warning(
+                "%s catalog shrank abnormally (%d -> %d), retaining cached entries",
+                cat,
+                old_cnt,
+                new_counts.get(cat, 0),
+            )
+            failed.add(cat)
     stocks.extend(item for item in previous if _catalog_key(item) in failed)
     by_key = {}
     for item in stocks:

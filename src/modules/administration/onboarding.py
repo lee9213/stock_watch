@@ -59,9 +59,22 @@ def verified(db: Session, kind: str, item_id: int, identity: str) -> bool:
 
 def recover_interrupted_analysis(db: Session) -> None:
     """A worker cannot survive a process restart; make its saved task retryable."""
+    from src.modules.research.orchestration.models import ResearchRun
     from src.platform.persistence.models import AgentRun
 
+    now = datetime.now(timezone.utc)
     db.query(AgentRun).filter(AgentRun.agent_name == "first_analysis", AgentRun.status == "running").update(
         {"status": "failed", "error": "onboarding_analysis_interrupted"}, synchronize_session=False,
+    )
+    db.query(AgentRun).filter(AgentRun.status == "running").update(
+        {"status": "failed", "error": "process_restarted_interrupted"}, synchronize_session=False,
+    )
+    db.query(ResearchRun).filter(ResearchRun.status == "running").update(
+        {
+            "status": "failed",
+            "payload": {"error": "process_restarted_interrupted"},
+            "finished_at": now,
+        },
+        synchronize_session=False,
     )
     db.commit()

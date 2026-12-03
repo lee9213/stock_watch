@@ -22,6 +22,7 @@ async def prepare(agent, context, run_id):
     securities, evidence, details, snapshots, signals = [], [], [], {}, []
     context._research_gate_observations = {}
     market_snapshots = {}
+    emitted_market_snapshots: set[str] = set()
     for stocks in groups.values():
         scoped = scoped_context(context, stocks)
         scoped.config = deepcopy(scoped.config)
@@ -74,9 +75,19 @@ async def prepare(agent, context, run_id):
                 data["indices"] = market_snapshots[stock.market]
             indices = to_jsonable(data.get("indices") or data.get("us_indices") or [])
             if indices:
-                captured = datetime.now(timezone.utc)
-                evidence.append(Evidence(id=f"{stock_key}/market-snapshot", stock_key=stock_key, domain="market",
-                    source="PanWatch captured indices", observed_at=captured, available_at=captured, content={"indices": indices}))
+                market_tag = stock.market.value
+                if market_tag not in emitted_market_snapshots:
+                    emitted_market_snapshots.add(market_tag)
+                    captured = datetime.now(timezone.utc)
+                    evidence.append(Evidence(
+                        id=f"*/market-snapshot/{market_tag}",
+                        stock_key="*",
+                        domain="market",
+                        source="PanWatch captured indices",
+                        observed_at=captured,
+                        available_at=captured,
+                        content={"market": market_tag, "indices": indices},
+                    ))
             snapshots[stock_key] = to_jsonable(symbol_context)
             if agent.name == "daily_report":
                 prior = await prior_plan(stock_key, observed, context.config.settings.app_timezone)

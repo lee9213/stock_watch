@@ -28,6 +28,46 @@ def strip_code_fence(content: str) -> str:
     return content
 
 
+def parse_role_report(content: str, role: str) -> RoleReport:
+    """Parse RoleReport JSON while catching role-disallowed fields before Pydantic sub-model errors.
+
+    If a non-strategy role emits malformed ``session_notes`` (e.g. a list of strings), raw
+    ``RoleReport.model_validate_json`` reports misleading sub-field errors that trick repair
+    attempts into rewriting the forbidden field instead of removing it.
+    """
+    raw_text = strip_code_fence(content)
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON: {exc}") from exc
+    if isinstance(parsed, dict):
+        if role != "strategy":
+            if parsed.get("session_notes"):
+                raise ValueError(
+                    "only strategy authors session notes; omit the 'session_notes' field completely"
+                )
+            parsed.pop("session_notes", None)
+        if role not in {"strategy", "decision"}:
+            if parsed.get("recommendations"):
+                raise ValueError(
+                    "role cannot issue a trading plan; omit the 'recommendations' field completely"
+                )
+            parsed.pop("recommendations", None)
+        if role != "manager":
+            if parsed.get("accepted_claim_ids"):
+                raise ValueError(
+                    "only manager produces accepted_claim_ids; omit the 'accepted_claim_ids' field completely"
+                )
+            parsed.pop("accepted_claim_ids", None)
+        if role in {"manager", "strategy", "risk", "decision"}:
+            if parsed.get("claims"):
+                raise ValueError(
+                    f"role '{role}' does not author claims; omit the 'claims' field completely"
+                )
+            parsed.pop("claims", None)
+    return RoleReport.model_validate(parsed)
+
+
 def merge_artifacts(left, right):
     for key in left.keys() & right.keys():
         if left[key] != right[key]:
@@ -67,6 +107,22 @@ def compact_input(prepared):
         if len(content) > 600:
             item["content"] = {"preview": content[:600], "details": "See cited specialist findings; request targeted evidence if material"}
     return value
+
+
+def compact_cited_evidence(items, *, max_chars: int = 2500):
+    """Bound per-item cited detail payloads sent to risk without dropping evidence identity."""
+    out = []
+    for item in items:
+        dumped = item.model_dump(mode="json")
+        content = json.dumps(dumped["content"], ensure_ascii=False)
+        if len(content) > max_chars:
+            dumped["content"] = {
+                "preview": content[:max_chars],
+                "truncated": True,
+                "original_chars": len(content),
+            }
+        out.append(dumped)
+    return out
 
 
 class State(TypedDict, total=False):
@@ -241,6 +297,8 @@ class InvestmentResearch:
                 raise ValueError("; ".join(errors))
         if role in {"manager", "strategy", "risk", "decision"} and report.verdict in {"ready", "pass"} and report.issues:
             raise ValueError("ready/pass cannot leave unresolved issues")
+        if role == "risk" and report.verdict in {"revise", "evidence_needed"} and not report.issues:
+            raise ValueError("risk revise/evidence_needed requires at least one concrete blocking issue; return pass if no blocking issues remain")
 
     async def _report(self, role, payload, deps, prepared=None, *, repair_key=None):
         scoped_prepared = prepared or deps.prepared
@@ -248,7 +306,7 @@ class InvestmentResearch:
         budget_key = repair_key or role
         for attempt in range(2):
             try:
-                report = RoleReport.model_validate_json(strip_code_fence(reply.content))
+                report = parse_role_report(reply.content, role)
                 evidence = scoped_prepared.evidence + [e for a in deps.artifacts.values() for e in a.evidence]
                 self._validate(report, scoped_prepared, evidence, role)
                 if role == "strategy":
@@ -373,7 +431,7 @@ class InvestmentResearch:
             deps, reply = runtime.context, state["reply"]
             key = f"{state.get('group', 'portfolio')}/{state.get('epoch', 0)}/{state['role']}"
             try:
-                report = RoleReport.model_validate_json(strip_code_fence(reply.content))
+                report = parse_role_report(reply.content, state["role"])
                 self._validate(report, prepared, prepared.evidence, state["role"])
             except ValueError as exc:
                 if key in deps.repaired:
@@ -383,7 +441,7 @@ class InvestmentResearch:
                     {"role": "user", "content": f"Repair the JSON contract without adding facts: {exc} "
                      "Return only the raw JSON object matching the schema; no Markdown fences or commentary."}]
                 reply, _ = await self._model(state["role"], {"input": market_input(prepared)}, deps, messages=messages)
-                report = RoleReport.model_validate_json(strip_code_fence(reply.content))
+                report = parse_role_report(reply.content, state["role"])
                 self._validate(report, prepared, prepared.evidence, state["role"])
             return self._store(state, state["role"], report, reply.model,
                                runtime.context, prepared.evidence)
@@ -524,7 +582,16 @@ class InvestmentResearch:
                 requested = {i for r in state.get("plan", []) for i in r["evidence_ids"]}
                 sources = {e.id: e for e in deps.prepared.evidence}
                 sources.update({e.id: e for a in deps.artifacts.values() for e in a.evidence})
-                payload["cited_evidence"] = [sources[i].model_dump(mode="json") for i in sorted(requested)]
+                cited_ids = [i for i in sorted(requested) if i in sources]
+                payload["cited_evidence"] = compact_cited_evidence([sources[i] for i in cited_ids])
+                # Avoid duplicating the same evidence IDs inside both input.evidence and cited_evidence.
+                cited_set = set(cited_ids)
+                if cited_set and isinstance(payload.get("input"), dict):
+                    payload["input"]["evidence"] = [
+                        e for e in payload["input"].get("evidence", [])
+                        if e.get("id") not in cited_set
+                    ]
+                payload["feedback_budget_remaining"] = max(0, deps.policy.max_feedback - deps.budget.feedback)
             repair_key = f"{state.get('group', 'portfolio')}/{state.get('epoch', 0)}/{role}"
             report, model = await self._report(role, payload, deps, repair_key=repair_key)
             if role in {"strategy", "decision"}:

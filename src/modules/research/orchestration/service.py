@@ -22,6 +22,17 @@ from .policies import PROFILES, validate_config
 
 logger = logging.getLogger(__name__)
 
+# InvestmentResearch holds reusable compiled LangGraph graphs with all per-run
+# mutable state isolated in Runtime.context; instantiate once per process.
+_RESEARCH_ENGINE: InvestmentResearch | None = None
+
+
+def _get_research_engine() -> InvestmentResearch:
+    global _RESEARCH_ENGINE
+    if _RESEARCH_ENGINE is None:
+        _RESEARCH_ENGINE = InvestmentResearch()
+    return _RESEARCH_ENGINE
+
 
 def scope_policy(policy, config, targets):
     """Size default capacities for target coverage, retaining explicit global caps."""
@@ -76,7 +87,7 @@ async def execute(agent, context, config):
         if remaining <= 0:
             raise TimeoutError("Research preparation exhausted the deadline")
         policy = policy.model_copy(update={"deadline_seconds": remaining})
-        research = await InvestmentResearch().run(prepared, model=ResearchModelGateway(context.ai_client),
+        research = await _get_research_engine().run(prepared, model=ResearchModelGateway(context.ai_client),
             tools=EvidenceTools(details), events=Events(run_id), policy=policy)
         result = present(agent, context, prepared, research, elapsed_seconds=time.monotonic() - started)
         agent.localize_result_title(result, context)

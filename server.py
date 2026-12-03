@@ -1598,10 +1598,19 @@ async def _run_agent_manually(agent_name: str) -> str:
                 # 批量模式：所有股票一起分析
                 result = await agent.run(context)
                 raw = result.raw_data or {}
+                completion = str(raw.get("completion") or "").strip()
+                incomplete = bool(completion and completion not in {"complete", "skipped"})
+                research_reason = str(raw.get("research_reason") or "").strip()
+                err_text = (
+                    f"{completion}: {research_reason}"[:400]
+                    if incomplete and research_reason
+                    else (completion if incomplete else "")
+                )
                 record_agent_run(
                     agent_name=agent_name,
-                    status="success",
+                    status="failed" if incomplete else "success",
                     result=result.content,
+                    error=err_text,
                     duration_ms=int((time.monotonic() - start) * 1000),
                     trace_id=trace_id,
                     trigger_source="manual",
@@ -1724,10 +1733,19 @@ async def trigger_agent_for_stock(
         try:
             result = await agent.run(context)
             raw = result.raw_data or {}
+            completion = str(raw.get("completion") or "").strip()
+            incomplete = bool(completion and completion not in {"complete", "skipped"})
+            research_reason = str(raw.get("research_reason") or "").strip()
+            err_text = (
+                f"{completion}: {research_reason}"[:400]
+                if incomplete and research_reason
+                else (completion if incomplete else "")
+            )
             record_agent_run(
                 agent_name=agent_name,
-                status="success",
+                status="failed" if incomplete else "success",
                 result=result.content,
+                error=err_text,
                 duration_ms=int((time.monotonic() - start) * 1000),
                 trace_id=trace_id,
                 trigger_source="manual",

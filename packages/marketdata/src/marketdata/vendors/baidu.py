@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
-from marketdata.http import market_get, record_error
+from marketdata.http import capture_errors, market_get, record_error
 from marketdata.symbol import Market, Symbol
 from marketdata.types import Bar
 from marketdata.vendors.base import KlineVendor
@@ -25,6 +27,40 @@ logger = logging.getLogger(__name__)
 
 _URL = "https://finance.pae.baidu.com/sapi/v1/get_analysis_quotation"
 _HOST = "finance.pae.baidu.com"
+
+# 百度风控(403)短冷却：连续 2 次触发 403 即暂停 600s，避免批量扫描每只票重复硬撞。
+_BAIDU_RISK_LOCK = threading.Lock()
+_BAIDU_RISK_HITS = 0
+_BAIDU_RISK_OPEN_UNTIL = 0.0
+_BAIDU_RISK_THRESHOLD = 2
+_BAIDU_RISK_COOLDOWN_SEC = 600.0
+
+
+def _baidu_risk_open() -> bool:
+    with _BAIDU_RISK_LOCK:
+        return _BAIDU_RISK_OPEN_UNTIL > time.monotonic()
+
+
+def _mark_baidu_ok() -> None:
+    global _BAIDU_RISK_HITS, _BAIDU_RISK_OPEN_UNTIL
+    with _BAIDU_RISK_LOCK:
+        _BAIDU_RISK_HITS = 0
+        _BAIDU_RISK_OPEN_UNTIL = 0.0
+
+
+def _mark_baidu_risk_hit() -> None:
+    global _BAIDU_RISK_HITS, _BAIDU_RISK_OPEN_UNTIL
+    now = time.monotonic()
+    with _BAIDU_RISK_LOCK:
+        _BAIDU_RISK_HITS += 1
+        if _BAIDU_RISK_HITS >= _BAIDU_RISK_THRESHOLD:
+            _BAIDU_RISK_OPEN_UNTIL = now + _BAIDU_RISK_COOLDOWN_SEC
+            _BAIDU_RISK_HITS = 0
+            logger.warning(
+                "百度K线连续触发 403 风控拦截 %d 次，源级冷却 %.0fs",
+                _BAIDU_RISK_THRESHOLD,
+                _BAIDU_RISK_COOLDOWN_SEC,
+            )
 
 # 缺了 Accept/Referer 会被直接判风控,三者一起才能稳定命中 sapi 层。
 _HEADERS = {
@@ -93,6 +129,8 @@ def _parse_bars(payload: object) -> list[Bar]:
 
 def fetch_baidu_bars(symbol: Symbol) -> list[Bar]:
     """按 Symbol 取百度日线(最近 100 交易日)。风控/无数据时返回 []。"""
+    if _baidu_risk_open():
+        return []
     market_type = _MARKET_TYPE.get(symbol.market.value)
     if not market_type:
         return []
@@ -100,27 +138,36 @@ def fetch_baidu_bars(symbol: Symbol) -> list[Bar]:
     if symbol.market == Market.HK and code.isdigit():
         code = code.zfill(5)   # 百度港股用 5 位(00700)
 
-    payload = market_get(
-        _URL,
-        host_key=_HOST,
-        min_interval_s=0.08,
-        headers=_HEADERS,
-        params={"code": code, "market_type": market_type, "finClientType": "pc"},
-        timeout=10,
-        retries=1,
-        parse="json",
-        log_label="百度K线",
-        symbol=code,
-    )
+    with capture_errors() as errs:
+        payload = market_get(
+            _URL,
+            host_key=_HOST,
+            min_interval_s=0.08,
+            headers=_HEADERS,
+            params={"code": code, "market_type": market_type, "finClientType": "pc"},
+            timeout=10,
+            retries=1,
+            parse="json",
+            log_label="百度K线",
+            symbol=code,
+        )
+    for err in errs:
+        record_error(err)
     if not payload:
+        if any("403" in str(e) for e in errs):
+            _mark_baidu_risk_hit()
         return []
     if isinstance(payload, dict):
         result = payload.get("Result")
         if isinstance(result, dict) and str(result.get("code")) == "403":
             # 风控命中:按"无数据"处理,让 Engine 继续回落,不打警告噪音。
             record_error(f"baidu: 风控拦截 {code}")
+            _mark_baidu_risk_hit()
             return []
-    return _parse_bars(payload)
+    bars = _parse_bars(payload)
+    if bars:
+        _mark_baidu_ok()
+    return bars
 
 
 class BaiduKlineVendor(KlineVendor):

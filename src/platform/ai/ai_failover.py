@@ -56,13 +56,18 @@ _LONG_COOLDOWN_MARKERS = (
     "余额不足",
     "无可用资源包",
     "请充值",
+    "额度已耗尽",
+    "free trial quota",
     "insufficient_quota",
     "quota exceeded",
     "billing",
     "account overdue",
+    "error code: 402",
     "'code': '1113'",
     '"code": "1113"',
     "code=1113",
+    "'code': '401008'",
+    '"code": "401008"',
 )
 
 
@@ -80,6 +85,9 @@ def _is_long_cooldown_error(exc: Exception | None) -> bool:
     if exc is None:
         return False
     if isinstance(exc, (AuthenticationError, PermissionDeniedError, NotFoundError)):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status in (401, 402, 403, 404):
         return True
     msg = str(exc).lower()
     return any(m in msg for m in _LONG_COOLDOWN_MARKERS)
@@ -130,10 +138,12 @@ def classify_ai_error(exc: Exception) -> str:
     # 400 / 422:区分"参数不兼容"(摘参重试)与"内容/prompt 问题"(直接抛)
     if isinstance(exc, BadRequestError):
         return ERR_PARAM if _looks_like_param_error(exc) else ERR_FATAL
-    # 其余带 HTTP 状态码的异常:5xx 视为可降级,4xx 视为致命
+    # 其余带 HTTP 状态码的异常:402(欠费/配额耗尽)/408(超时)/429/5xx 视为可降级,其余 4xx 视为致命
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):
-        return ERR_SWITCH if status >= 500 else ERR_FATAL
+        if status >= 500 or status in (402, 408, 429):
+            return ERR_SWITCH
+        return ERR_FATAL
     # 未知异常:保守降级(下一候选可能是不同服务商,或链耗尽后统一抛)
     return ERR_SWITCH
 

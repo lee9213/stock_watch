@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -18,6 +20,18 @@ _SUPPORTED_QUOTE_PROVIDERS = frozenset({"tencent", "eastmoney", "ths"})
 _SUPPORTED_KLINE_PROVIDERS = frozenset({"ths", "baidu", "tencent", "eastmoney"})
 _SUPPORTED_CAPITAL_FLOW_PROVIDERS = frozenset({"sina", "eastmoney"})
 _SIGNAL_PACK_CONCURRENCY = 4
+
+# DataSource 优先级策略短缓存：盘中单只监测一轮 9 股 × 4 源避免 36 次重复建连查库；
+# 数据源 CRUD 接口修改后主动调用 invalidate_source_policy_cache() 即刻生效。
+_SOURCE_POLICY_TTL_SEC = 30.0
+_SOURCE_POLICY_LOCK = threading.Lock()
+_SOURCE_POLICY_CACHE: dict[str, tuple[float, list[tuple[str, dict]], bool]] = {}
+
+
+def invalidate_source_policy_cache() -> None:
+    """清空 SignalPack 数据源策略缓存。"""
+    with _SOURCE_POLICY_LOCK:
+        _SOURCE_POLICY_CACHE.clear()
 
 
 @dataclass(frozen=True)
@@ -82,6 +96,11 @@ class SignalPackBuilder:
         - If DB has sources but all are disabled: disabled=True.
         - If some enabled: return them ordered by priority.
         """
+        now = time.monotonic()
+        with _SOURCE_POLICY_LOCK:
+            cached = _SOURCE_POLICY_CACHE.get(source_type)
+            if cached is not None and cached[0] > now:
+                return [(p, dict(cfg)) for p, cfg in cached[1]], cached[2]
 
         try:
             from src.platform.persistence.database import SessionLocal
@@ -95,24 +114,37 @@ class SignalPackBuilder:
                     .count()
                 )
                 if total == 0:
-                    return [(p, {}) for p in default_providers], False
-                enabled = (
-                    db.query(DataSource)
-                    .filter(DataSource.type == source_type, DataSource.enabled == True)
-                    .order_by(DataSource.priority)
-                    .all()
-                )
-                if not enabled:
-                    return [], True
-                return [
-                    ((r.provider or "").strip(), (r.config or {}))
-                    for r in enabled
-                    if (r.provider or "").strip()
-                ], False
+                    result = ([(p, {}) for p in default_providers], False)
+                else:
+                    enabled = (
+                        db.query(DataSource)
+                        .filter(DataSource.type == source_type, DataSource.enabled == True)
+                        .order_by(DataSource.priority)
+                        .all()
+                    )
+                    if not enabled:
+                        result = ([], True)
+                    else:
+                        result = (
+                            [
+                                ((r.provider or "").strip(), dict(r.config or {}))
+                                for r in enabled
+                                if (r.provider or "").strip()
+                            ],
+                            False,
+                        )
             finally:
                 db.close()
         except Exception:
             return [(p, {}) for p in default_providers], False
+
+        with _SOURCE_POLICY_LOCK:
+            _SOURCE_POLICY_CACHE[source_type] = (
+                time.monotonic() + _SOURCE_POLICY_TTL_SEC,
+                [(p, dict(cfg)) for p, cfg in result[0]],
+                result[1],
+            )
+        return result
 
     @staticmethod
     def _now_iso() -> str:

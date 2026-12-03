@@ -1201,7 +1201,12 @@ class NewsFlowScheduler:
 
         db = SessionLocal()
         try:
-            pending = count_pending_analysis(db)
+            newer_than = (
+                datetime.now(timezone.utc) - timedelta(hours=int(CATCHUP_MAX_AGE_HOURS))
+                if CATCHUP_MAX_AGE_HOURS > 0
+                else None
+            )
+            pending = count_pending_analysis(db, newer_than=newer_than)
             sources = source_summary(db)
         except Exception:
             pending = -1

@@ -87,13 +87,16 @@ def _normalize_diff(data: dict | None) -> list[dict]:
     return diff
 
 
-# 节点级短熔断与最近健康源记忆：避免东财失效节点在冷却期内每次重复硬撞刷屏。
+# 节点级短熔断与最近健康源记忆：失败按 300s -> 900s -> 1800s 指数退避，成功即重置，
+# 避免东财失效节点每 5 分钟齐刷刷硬撞刷屏。
 _DISCOVERY_STATE_LOCK = threading.Lock()
 _DISCOVERY_FAIL_COUNT: dict[str, int] = {}
+_DISCOVERY_BACKOFF_STEPS: dict[str, int] = {}
 _DISCOVERY_OPEN_UNTIL: dict[str, float] = {}
 _DISCOVERY_LAST_GOOD: dict[str, float] = {}
 _DISCOVERY_FAIL_THRESHOLD = 1
 _DISCOVERY_COOLDOWN_SEC = 300.0
+_DISCOVERY_COOLDOWN_SCHEDULE = (300.0, 900.0, 1800.0)
 
 
 def _order_sources_by_health(
@@ -121,21 +124,27 @@ def _mark_source_success(name: str) -> None:
     now = time.monotonic()
     with _DISCOVERY_STATE_LOCK:
         _DISCOVERY_FAIL_COUNT.pop(name, None)
+        _DISCOVERY_BACKOFF_STEPS.pop(name, None)
         _DISCOVERY_OPEN_UNTIL.pop(name, None)
         _DISCOVERY_LAST_GOOD[name] = now
 
 
-def _mark_source_failure(name: str) -> bool:
-    """累加失败次数；若本次刚进入冷却期返回 True。"""
+def _mark_source_failure(name: str) -> float:
+    """累加失败次数；若本次刚进入冷却期返回实际冷却秒数，否则返回 0。"""
     now = time.monotonic()
     with _DISCOVERY_STATE_LOCK:
         cnt = _DISCOVERY_FAIL_COUNT.get(name, 0) + 1
         _DISCOVERY_FAIL_COUNT[name] = cnt
         if cnt >= _DISCOVERY_FAIL_THRESHOLD:
-            _DISCOVERY_OPEN_UNTIL[name] = now + _DISCOVERY_COOLDOWN_SEC
+            step = _DISCOVERY_BACKOFF_STEPS.get(name, 0)
+            cooldown = _DISCOVERY_COOLDOWN_SCHEDULE[
+                min(step, len(_DISCOVERY_COOLDOWN_SCHEDULE) - 1)
+            ]
+            _DISCOVERY_BACKOFF_STEPS[name] = min(step + 1, len(_DISCOVERY_COOLDOWN_SCHEDULE))
+            _DISCOVERY_OPEN_UNTIL[name] = now + cooldown
             _DISCOVERY_FAIL_COUNT[name] = 0
-            return True
-    return False
+            return cooldown
+    return 0.0
 
 
 def _first_nonempty(sources: list[tuple[str, Callable[[], list]]]) -> list:
@@ -149,11 +158,11 @@ def _first_nonempty(sources: list[tuple[str, Callable[[], list]]]) -> list:
             items = fetch()
         except Exception as exc:
             last_err = str(exc)
-            tripped = _mark_source_failure(name)
+            cooldown = _mark_source_failure(name)
             logger.warning(
                 "发现榜单 %s 失败,切换下一源%s: %s",
                 name,
-                f"（已冷却 {int(_DISCOVERY_COOLDOWN_SEC)}s）" if tripped else "",
+                f"（已冷却 {int(cooldown)}s）" if cooldown > 0 else "",
                 exc,
             )
             record_error(f"发现榜单 {name}: {type(exc).__name__}: {exc}")
@@ -163,11 +172,11 @@ def _first_nonempty(sources: list[tuple[str, Callable[[], list]]]) -> list:
             logger.info("发现榜单命中源=%s count=%s", name, len(items))
             return items
         last_err = "empty"
-        tripped = _mark_source_failure(name)
+        cooldown = _mark_source_failure(name)
         logger.warning(
             "发现榜单 %s 返回空,切换下一源%s",
             name,
-            f"（已冷却 {int(_DISCOVERY_COOLDOWN_SEC)}s）" if tripped else "",
+            f"（已冷却 {int(cooldown)}s）" if cooldown > 0 else "",
         )
     if skipped:
         skipped_set = set(skipped)

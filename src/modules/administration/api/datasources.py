@@ -151,8 +151,10 @@ def get_datasource_types():
 def reset_datasources_to_seed(db: Session = Depends(get_db)):
     """恢复内置数据源默认值:补齐/删除孤儿并重置测试股票,保留用户配置与凭证。"""
     from server import reconcile_data_sources
+    from src.modules.research.signals.signal_pack import invalidate_source_policy_cache
 
     summary = reconcile_data_sources(db, reset_test_symbols=True)
+    invalidate_source_policy_cache()
     logger.info(f"数据源手动对账完成: {summary}")
     return summary
 
@@ -192,6 +194,9 @@ def reorder_datasources(data: DataSourceReorder, db: Session = Depends(get_db)):
             source.priority = priority
             changed += 1
     db.commit()
+    from src.modules.research.signals.signal_pack import invalidate_source_policy_cache
+
+    invalidate_source_policy_cache()
     logger.info("数据源顺序更新: %s", wanted)
     return {"updated": changed}
 
@@ -221,6 +226,9 @@ def create_datasource(data: DataSourceCreate, db: Session = Depends(get_db)):
     db.add(source)
     db.commit()
     db.refresh(source)
+    from src.modules.research.signals.signal_pack import invalidate_source_policy_cache
+
+    invalidate_source_policy_cache()
     logger.info(f"创建数据源: {source.name} ({source.provider})")
     return _to_response(source)
 
@@ -239,6 +247,9 @@ def update_datasource(
 
     db.commit()
     db.refresh(source)
+    from src.modules.research.signals.signal_pack import invalidate_source_policy_cache
+
+    invalidate_source_policy_cache()
     logger.info(f"更新数据源: {source.name}")
     return _to_response(source)
 
@@ -252,6 +263,9 @@ def delete_datasource(source_id: int, db: Session = Depends(get_db)):
 
     db.delete(source)
     db.commit()
+    from src.modules.research.signals.signal_pack import invalidate_source_policy_cache
+
+    invalidate_source_policy_cache()
     logger.info(f"删除数据源: {source.name}")
     return {"ok": True, "message": f"已删除 {source.name}"}
 

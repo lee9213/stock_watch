@@ -940,20 +940,27 @@ def list_news_in_window(
     return [to_view(row) for row in rows]
 
 
-def count_pending_analysis(db: Session) -> int:
-    """待分析条数（不含失败次数用尽的），用于监控面板显示积压。"""
-    return int(
-        db.query(func.count(MarketNews.id))
-        .filter(
-            MarketNews.analyzed == 0,
-            or_(
-                MarketNews.analyze_fail_count.is_(None),
-                MarketNews.analyze_fail_count < MAX_ANALYZE_FAILS,
-            ),
-        )
-        .scalar()
-        or 0
+def count_pending_analysis(
+    db: Session,
+    *,
+    newer_than: datetime | None = None,
+) -> int:
+    """待分析条数（不含失败次数用尽或超出补扫时效上限的旧新闻），用于监控面板显示积压。"""
+    query = db.query(func.count(MarketNews.id)).filter(
+        MarketNews.analyzed == 0,
+        or_(
+            MarketNews.analyze_fail_count.is_(None),
+            MarketNews.analyze_fail_count < MAX_ANALYZE_FAILS,
+        ),
     )
+    if newer_than is not None:
+        cutoff = (
+            newer_than.astimezone(timezone.utc).replace(tzinfo=None)
+            if newer_than.tzinfo is not None
+            else newer_than
+        )
+        query = query.filter(MarketNews.created_at >= cutoff)
+    return int(query.scalar() or 0)
 
 
 def list_unanalyzed(

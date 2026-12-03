@@ -83,6 +83,8 @@ _ACCOUNT_OR_QUOTA_ERROR_MARKERS = (
     "余额不足",
     "无可用资源包",
     "请充值",
+    "额度已耗尽",
+    "free trial quota",
     "insufficient_quota",
     "insufficient balance",
     "quota exceeded",
@@ -91,8 +93,11 @@ _ACCOUNT_OR_QUOTA_ERROR_MARKERS = (
     "invalid_api_key",
     "incorrect api key",
     "authentication",
+    "error code: 402",
     "'code': '1113'",
     '"code": "1113"',
+    "'code': '401008'",
+    '"code": "401008"',
 )
 
 ANALYSIS_SYSTEM = (

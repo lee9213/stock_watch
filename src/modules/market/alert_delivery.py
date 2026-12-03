@@ -7,6 +7,7 @@ still receive a duplicate. Credentials are loaded only when sending.
 from __future__ import annotations
 
 import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -16,6 +17,27 @@ from src.platform.notifications.notifier import NotifierManager
 from src.platform.notifications.notify_policy import load_notify_policy
 from src.platform.persistence.database import SessionLocal
 from src.platform.persistence.models import NotifyChannel, PriceAlertDelivery, PriceAlertHit
+
+
+# 轻量进程内投递提示：enqueue / retry_delivery 时置位，调度器空队列时可跳过无意义的 10s SQLite 建连轮询。
+_DELIVERY_HINT_LOCK = threading.Lock()
+_DELIVERY_HINT_PENDING = True
+
+
+def notify_delivery_pending() -> None:
+    """标记有新的待投递/重试价格提醒，促使投递 worker 在下个 tick 立即执行。"""
+    global _DELIVERY_HINT_PENDING
+    with _DELIVERY_HINT_LOCK:
+        _DELIVERY_HINT_PENDING = True
+
+
+def consume_delivery_hint() -> bool:
+    """读取并清除待投递提示。"""
+    global _DELIVERY_HINT_PENDING
+    with _DELIVERY_HINT_LOCK:
+        pending = _DELIVERY_HINT_PENDING
+        _DELIVERY_HINT_PENDING = False
+        return pending
 
 
 def now_utc():
@@ -37,6 +59,7 @@ def enqueue(db, hit, rule, title, content):
             error_code="" if channel_id is not None else "channel_missing",
             next_attempt_at=now_utc() if channel_id is not None else None,
         ))
+    notify_delivery_pending()
 
 
 def serialize(row):
@@ -76,6 +99,7 @@ def retry_delivery(db, delivery_id):
     db.expire_all()
     update_hit_receipt(db, row.hit_id)
     db.commit()
+    notify_delivery_pending()
     return serialize(db.get(PriceAlertDelivery, delivery_id))
 
 

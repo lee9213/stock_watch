@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.modules.market.price_alert_engine import ENGINE
-from src.modules.market.alert_delivery import AlertDeliveryWorker
+from src.modules.market.alert_delivery import AlertDeliveryWorker, consume_delivery_hint
 
 logger = logging.getLogger(__name__)
+
+# 空队列时兜底巡检间隔（秒）：避免无提醒任务时每 10s 建连查 SQLite；
+# 有新告警入队或手动重试时会经由 delivery hint 在 10s 内立即处理，且 _scan_job 命中后会立刻 drain。
+_DELIVERY_IDLE_POLL_SEC = 60.0
 
 
 class PriceAlertScheduler:
@@ -26,15 +31,30 @@ class PriceAlertScheduler:
         self.interval_seconds = max(15, int(interval_seconds))
         self._running = False
         self._delivering = False
+        self._last_delivery_check_at = 0.0
+        self._last_delivery_had_work = True
         self.delivery_worker = AlertDeliveryWorker()
 
-    async def _delivery_job(self):
+    async def _delivery_job(self, *, force: bool = False):
         if self._delivering:
+            return
+        now = time.monotonic()
+        hinted = consume_delivery_hint()
+        if (
+            not force
+            and not hinted
+            and not self._last_delivery_had_work
+            and (now - self._last_delivery_check_at) < _DELIVERY_IDLE_POLL_SEC
+        ):
             return
         self._delivering = True
         try:
-            await self.delivery_worker.drain()
+            res = await self.delivery_worker.drain()
+            self._last_delivery_check_at = time.monotonic()
+            self._last_delivery_had_work = bool((res or {}).get("processed", 0) > 0)
         except Exception:
+            self._last_delivery_check_at = time.monotonic()
+            self._last_delivery_had_work = True
             logger.exception("[价格提醒] 投递队列处理失败")
         finally:
             self._delivering = False
@@ -57,6 +77,8 @@ class PriceAlertScheduler:
                     triggered,
                     result.get("skipped", 0),
                 )
+                # 刚触发提醒立刻排空投递队列，不必等待下一个 10s tick
+                await self._delivery_job(force=True)
             elif total_rules:
                 logger.debug(
                     "[价格提醒] 扫描完成: rules=%s triggered=0 skipped=%s",

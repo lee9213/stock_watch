@@ -38,6 +38,9 @@ NOISY_LOGGER_PREFIXES = (
     "openai",
     "anthropic",
     "sqlalchemy.engine",
+    "asyncio",
+    "apprise",
+    "tzlocal",
 )
 
 # access log 不整体丢弃:4xx/5xx 仍有排查价值,由 AccessLogFilter 只留错误请求。

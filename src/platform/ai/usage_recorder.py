@@ -15,6 +15,11 @@ from typing import Iterator
 logger = logging.getLogger(__name__)
 
 _MAX_TEXT_LEN = 6000
+# 高频快讯分析场景占全库 Token 日志 80%+，适当压短落库文本预览可省 70%+ SQLite 体积，
+# 且不影响 prompt/completion/total token 数值统计。
+_SCENE_MAX_TEXT_LEN: dict[str, int] = {
+    "news_analysis": 1200,
+}
 
 _usage_scene: ContextVar[str | None] = ContextVar("llm_usage_scene", default=None)
 _usage_platform: ContextVar[str | None] = ContextVar("llm_usage_platform", default=None)
@@ -108,6 +113,7 @@ def record_llm_usage(
         prompt_n = int(prompt_tokens or 0)
         completion_n = int(completion_tokens or 0)
         total_n = int(total_tokens or 0) or (prompt_n + completion_n)
+        text_limit = _SCENE_MAX_TEXT_LEN.get(str(resolved_scene or ""), _MAX_TEXT_LEN)
         with SessionLocal() as session:
             session.add(
                 LlmTokenUsage(
@@ -118,8 +124,8 @@ def record_llm_usage(
                     prompt_tokens=prompt_n,
                     completion_tokens=completion_n,
                     total_tokens=total_n,
-                    input_text=_truncate(input_text),
-                    output_text=_truncate(output_text),
+                    input_text=_truncate(input_text, limit=text_limit),
+                    output_text=_truncate(output_text, limit=text_limit),
                 )
             )
             session.commit()
@@ -127,11 +133,22 @@ def record_llm_usage(
         logger.warning("LLM token 使用记录失败（已忽略）：%s", exc)
 
 
-def cleanup_llm_token_usage(retention_days: int = 90) -> int:
-    """按保留天数清理过期 LLM Token 明细记录，防止 input/output 全文长期膨胀 SQLite。"""
+def cleanup_llm_token_usage(
+    retention_days: int = 90,
+    payload_retention_days: int = 7,
+) -> int:
+    """清理过期 LLM Token 明细，并提前清空超过 payload_retention_days 的大文本以控库体积。
+
+    超期记录整行删除；7~90 天之间的记录保留数值统计（prompt/completion/total_tokens），
+    只将 input_text / output_text 置空。
+    """
     days = max(7, int(retention_days or 90))
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    cutoff = now_naive - timedelta(days=days)
+    payload_days = max(1, min(days, int(payload_retention_days or 7)))
+    payload_cutoff = now_naive - timedelta(days=payload_days)
     try:
+        from sqlalchemy import or_
         from src.platform.persistence.database import SessionLocal
         from src.platform.persistence.models import LlmTokenUsage
 
@@ -140,6 +157,16 @@ def cleanup_llm_token_usage(retention_days: int = 90) -> int:
                 session.query(LlmTokenUsage)
                 .filter(LlmTokenUsage.created_at < cutoff)
                 .delete(synchronize_session=False)
+            )
+            session.query(LlmTokenUsage).filter(
+                LlmTokenUsage.created_at < payload_cutoff,
+                or_(
+                    LlmTokenUsage.input_text.isnot(None),
+                    LlmTokenUsage.output_text.isnot(None),
+                ),
+            ).update(
+                {"input_text": None, "output_text": None},
+                synchronize_session=False,
             )
             session.commit()
             return int(deleted or 0)

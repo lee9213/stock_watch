@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.platform.marketdata.collectors.kline_collector import kline_source
+from src.modules.automation.agent_runs import cleanup_agent_runs
 from src.modules.automation.suggestion_pool import cleanup_expired_suggestions
 from src.modules.research.context_store import cleanup_context_data
 from src.modules.research.orchestration.repository import cleanup_research_audit_data
@@ -23,9 +24,20 @@ from src.modules.strategy.strategy_engine import (
     refresh_strategy_signals,
 )
 from src.platform.ai.usage_recorder import cleanup_llm_token_usage
+from src.platform.persistence.database import engine as db_engine
 from src.platform.scheduling.job_runs import cleanup_job_runs, track_job_run
 
 logger = logging.getLogger(__name__)
+
+
+def _run_sqlite_maintenance() -> None:
+    """每日清理末尾执行轻量 SQLite 维护：刷新统计信息并做非阻塞 WAL checkpoint。"""
+    try:
+        with db_engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA optimize")
+            conn.exec_driver_sql("PRAGMA wal_checkpoint(PASSIVE)")
+    except Exception as exc:
+        logger.debug("[上下文维护] SQLite 轻量维护跳过: %s", exc)
 
 # 机会自动刷新：交易日盘中每 3 分钟 + 盘后 22:00 汇总
 # APScheduler CronTrigger 直接接受 "mon-fri" 作为 day_of_week
@@ -259,17 +271,23 @@ class ContextMaintenanceScheduler:
                 suggestions_deleted = await asyncio.to_thread(
                     cleanup_expired_suggestions, days=30
                 )
+                agent_runs_deleted = await asyncio.to_thread(
+                    cleanup_agent_runs, retention_days=60
+                )
+                await asyncio.to_thread(_run_sqlite_maintenance)
                 summary["context_deleted"] = deleted if isinstance(deleted, dict) else {"deleted": deleted}
                 summary["strategy_deleted"] = strategy_deleted
                 summary["scheduler_job_runs_deleted"] = int(job_runs_deleted or 0)
                 summary["llm_token_usage_deleted"] = int(token_usage_deleted or 0)
                 summary["research_audit_deleted"] = research_audit_deleted
                 summary["expired_suggestions_deleted"] = int(suggestions_deleted or 0)
+                summary["agent_runs_deleted"] = int(agent_runs_deleted or 0)
                 has_work = (
                     bool(deleted and any(deleted.values()) if isinstance(deleted, dict) else deleted)
                     or bool(job_runs_deleted)
                     or bool(token_usage_deleted)
                     or bool(suggestions_deleted)
+                    or bool(agent_runs_deleted)
                     or bool(strategy_deleted and any(strategy_deleted.values()))
                     or bool(research_audit_deleted and any(research_audit_deleted.values()))
                 )
@@ -278,9 +296,10 @@ class ContextMaintenanceScheduler:
                 level = logging.INFO if has_work else logging.DEBUG
                 logger.log(
                     level,
-                    "[上下文维护] 清理完成: %s job_runs=%s llm_token_usage=%s research_audit=%s suggestions=%s",
+                    "[上下文维护] 清理完成: %s job_runs=%s agent_runs=%s llm_token_usage=%s research_audit=%s suggestions=%s",
                     deleted,
                     job_runs_deleted,
+                    agent_runs_deleted,
                     token_usage_deleted,
                     research_audit_deleted,
                     suggestions_deleted,
@@ -482,6 +501,10 @@ class ContextMaintenanceScheduler:
         deleted["expired_suggestions"] = await asyncio.to_thread(
             cleanup_expired_suggestions, days=30
         )
+        deleted["agent_runs"] = await asyncio.to_thread(
+            cleanup_agent_runs, retention_days=60
+        )
+        await asyncio.to_thread(_run_sqlite_maintenance)
         return deleted
 
     async def _refresh_trading_calendar_job(self):

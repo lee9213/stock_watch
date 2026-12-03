@@ -188,3 +188,27 @@ def find_active_tradingagents_trace(db: Session, stock_symbol: str) -> str | Non
     if last_ts and (now - last_ts).total_seconds() > 300:
         return None
     return trace_id
+
+
+def cleanup_agent_runs(*, retention_days: int = 60) -> int:
+    """清理过期的 AgentRun 历史执行记录，防止长周期无限增长。"""
+    days = max(7, int(retention_days or 60))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
+    db = SessionLocal()
+    try:
+        deleted = (
+            db.query(AgentRun)
+            .filter(
+                AgentRun.status != "running",
+                AgentRun.created_at < cutoff,
+            )
+            .delete(synchronize_session=False)
+        )
+        db.commit()
+        return int(deleted or 0)
+    except Exception as exc:
+        logger.warning("清理过期 AgentRun 记录失败（已忽略）: %s", exc)
+        db.rollback()
+        return 0
+    finally:
+        db.close()

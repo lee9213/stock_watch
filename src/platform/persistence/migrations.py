@@ -3617,6 +3617,35 @@ def _m172_discard_exhausted_rows(conn: Connection) -> None:
     logger.info("清理重试耗尽的新闻：移入 discard %s 条，删除 %s 条", discarded, removed)
 
 
+def _m173_research_audit_indexes(conn: Connection) -> None:
+    """为投研编排审计表补齐高频查询与清理索引，消除全表扫描。"""
+    index_specs = (
+        (
+            "research_runs",
+            "CREATE INDEX IF NOT EXISTS ix_research_runs_scope_status_asof "
+            "ON research_runs(agent_name, scope_hash, status, as_of)",
+        ),
+        (
+            "research_runs",
+            "CREATE INDEX IF NOT EXISTS ix_research_runs_created_at "
+            "ON research_runs(created_at)",
+        ),
+        (
+            "research_deliveries",
+            "CREATE INDEX IF NOT EXISTS ix_research_deliveries_status "
+            "ON research_deliveries(status)",
+        ),
+        (
+            "research_notification_outbox",
+            "CREATE INDEX IF NOT EXISTS ix_research_outbox_scope_status_updated "
+            "ON research_notification_outbox(policy_scope, status, updated_at)",
+        ),
+    )
+    for table, ddl in index_specs:
+        if _has_table(conn, table):
+            conn.execute(text(ddl))
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -3689,6 +3718,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(170, "drop_neeq_stocks", _m170_drop_neeq_stocks),
     Migration(171, "drop_unlisted_stocks", _m171_drop_unlisted_stocks),
     Migration(172, "discard_exhausted_rows", _m172_discard_exhausted_rows),
+    Migration(173, "research_audit_indexes", _m173_research_audit_indexes),
 )
 
 

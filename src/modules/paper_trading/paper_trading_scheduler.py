@@ -42,6 +42,7 @@ class PaperTradingScheduler:
         self._running = False
         # 休市只在状态切换时提示一次,避免每分钟一条“跳过本轮”的心跳日志。
         self._closed_notified = False
+        self._last_idle_status: str | None = None
 
     async def _scan_job(self):
         if self._running:
@@ -71,15 +72,23 @@ class PaperTradingScheduler:
                     raise RuntimeError(str(result.get("error") or "paper_trading_scan_error"))
                 if not opened and not closed:
                     summary["_idle"] = True
-                # 有实际开/平仓才是业务事件,否则只是心跳。
-                level = logging.INFO if (opened or closed) else logging.DEBUG
-                logger.log(
-                    level,
-                    "[模拟盘] 扫描完成: opened=%s closed=%s status=%s",
-                    opened,
-                    closed,
-                    status,
-                )
+                # 有实际开/平仓或扫描状态发生变化时再记日志，避免盘中每分钟写入空转心跳。
+                if opened or closed:
+                    self._last_idle_status = None
+                    logger.info(
+                        "[模拟盘] 扫描完成: opened=%s closed=%s status=%s",
+                        opened,
+                        closed,
+                        status,
+                    )
+                elif status != self._last_idle_status:
+                    self._last_idle_status = status
+                    logger.debug(
+                        "[模拟盘] 扫描状态: opened=%s closed=%s status=%s",
+                        opened,
+                        closed,
+                        status,
+                    )
         except Exception as e:
             logger.exception(f"[模拟盘] 扫描异常: {e}")
         finally:

@@ -1,11 +1,21 @@
 """Research audit and delivery records; existing business tables remain compatible."""
-from sqlalchemy import Column, DateTime, Integer, JSON, String, func
+from sqlalchemy import Column, DateTime, Index, Integer, JSON, String, func
 
 from src.platform.persistence.database import Base
 
 
 class ResearchRun(Base):
     __tablename__ = "research_runs"
+    __table_args__ = (
+        Index(
+            "ix_research_runs_scope_status_asof",
+            "agent_name",
+            "scope_hash",
+            "status",
+            "as_of",
+        ),
+        Index("ix_research_runs_created_at", "created_at"),
+    )
     id = Column(String, primary_key=True)
     trace_id = Column(String, index=True, nullable=False)
     agent_name = Column(String, nullable=False)
@@ -28,6 +38,9 @@ class ResearchArtifact(Base):
 
 class ResearchDelivery(Base):
     __tablename__ = "research_deliveries"
+    __table_args__ = (
+        Index("ix_research_deliveries_status", "status"),
+    )
     run_id = Column(String, primary_key=True)
     payload_hash = Column(String, nullable=False)
     payload = Column(JSON, nullable=False)
@@ -36,6 +49,14 @@ class ResearchDelivery(Base):
 
 class ResearchOutbox(Base):
     __tablename__ = "research_notification_outbox"
+    __table_args__ = (
+        Index(
+            "ix_research_outbox_scope_status_updated",
+            "policy_scope",
+            "status",
+            "updated_at",
+        ),
+    )
     run_id = Column(String, primary_key=True)
     channel_key = Column(String, primary_key=True)
     status = Column(String, nullable=False, default="pending")

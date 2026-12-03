@@ -146,13 +146,22 @@ async def sent(run_id, channel, outcome):
     await transaction(apply)
 
 
-def cleanup_research_audit_data(retention_days: int = 30) -> dict[str, int]:
+def cleanup_research_audit_data(
+    retention_days: int = 30,
+    skipped_retention_days: int = 3,
+) -> dict[str, int]:
     """按保留天数级联清理过期的投研编排审计表（runs / artifacts / deliveries / outbox）。
 
+    - 常规审计记录保留 ``retention_days`` 天（默认 30 天）；
+    - 盘中门禁跳过的空转记录（``ResearchDelivery.status == 'skipped'``）保留
+      ``skipped_retention_days`` 天（默认 3 天），防止每 5 分钟空跑迅速撑大 SQLite。
     仅清理编排过程审计记录，不影响业务层 AnalysisHistory、StockSuggestion 及预测后验表。
     """
     days = max(7, int(retention_days or 30))
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
+    skipped_days = max(1, min(days, int(skipped_retention_days or 3)))
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    cutoff = now_naive - timedelta(days=days)
+    skipped_cutoff = now_naive - timedelta(days=skipped_days)
     counts = {
         "research_runs": 0,
         "research_artifacts": 0,
@@ -161,12 +170,23 @@ def cleanup_research_audit_data(retention_days: int = 30) -> dict[str, int]:
     }
     db = SessionLocal()
     try:
-        stale_ids = [
+        expired_ids = {
             row[0]
             for row in db.query(ResearchRun.id)
             .filter(ResearchRun.created_at < cutoff)
             .all()
-        ]
+        }
+        skipped_ids = {
+            row[0]
+            for row in db.query(ResearchRun.id)
+            .join(ResearchDelivery, ResearchDelivery.run_id == ResearchRun.id)
+            .filter(
+                ResearchDelivery.status == "skipped",
+                ResearchRun.created_at < skipped_cutoff,
+            )
+            .all()
+        }
+        stale_ids = sorted(expired_ids | skipped_ids)
         batch_size = 500
         for idx in range(0, len(stale_ids), batch_size):
             chunk = stale_ids[idx : idx + batch_size]

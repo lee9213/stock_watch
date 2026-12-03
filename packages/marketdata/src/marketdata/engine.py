@@ -27,7 +27,17 @@ _BREAKER_THRESHOLD = max(2, int(os.environ.get("MARKETDATA_VENDOR_BREAKER_THRESH
 _BREAKER_HARD_REJECT_THRESHOLD = 2
 _BREAKER_COOLDOWN_S = max(30.0, float(os.environ.get("MARKETDATA_VENDOR_BREAKER_COOLDOWN_SEC", "300") or 300))
 _BREAKER_HARD_REJECT_COOLDOWN_S = max(_BREAKER_COOLDOWN_S, 600.0)
-_HARD_REJECT_MARKERS = ("501", "not implemented", "403", "forbidden", "401", "unauthorized")
+_HARD_REJECT_MARKERS = (
+    "501",
+    "not implemented",
+    "403",
+    "forbidden",
+    "401",
+    "unauthorized",
+    "server disconnected",
+    "remoteprotocolerror",
+    "connection reset",
+)
 
 
 def _is_hard_reject_error(err: str) -> bool:
@@ -129,6 +139,7 @@ class Engine:
 
         last_err = ""
         best: Response | None = None
+        short_consensus_count: int | None = None
         for src, vendor in eligible:
             t0 = time.monotonic()
             try:
@@ -157,6 +168,12 @@ class Engine:
                 # 非空但不足:记为候选,继续试更优
                 if best is None or len(data) > len(best.data):
                     best = resp
+                # K线次新股早停：连续 2 个健康源均返回相同极短条数（<=30），
+                # 说明该标的本身上市时间极短，无需继续穿透打爆后排兜底源（如 eastmoney）。
+                if self.datatype == "kline" and min_count > 1 and len(data) <= 30:
+                    if short_consensus_count is not None and len(data) == short_consensus_count:
+                        break
+                    short_consensus_count = len(data)
             else:
                 self.metrics.record(vendor=src.vendor, datatype=self.datatype, market=market,
                                     ok=False, count=0, latency_ms=latency, error="empty")

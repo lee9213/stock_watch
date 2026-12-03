@@ -284,6 +284,8 @@ def _fetch_bj_from_eastmoney() -> list[dict]:
 
 def _fetch_from_akshare() -> list[dict]:
     """akshare 数据源（备用，可能有 SSL 问题）"""
+    import os
+    os.environ.setdefault("TQDM_DISABLE", "1")
     import akshare as ak
 
     df = ak.stock_info_a_code_name()

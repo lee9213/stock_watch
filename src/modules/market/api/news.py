@@ -14,6 +14,7 @@ from src.modules.market.news_digest_job import (
     release_refresh_lock,
 )
 from src.modules.market.news_store import recent_digests
+from src.platform.marketdata.collectors.market_http import TTLCache
 from src.platform.marketdata.collectors.news_collector import NewsCollector, NewsItem
 from src.platform.persistence.database import get_db
 from src.platform.persistence.models import Stock
@@ -21,6 +22,7 @@ from src.web.datetime import as_utc
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+_NEWS_LIST_CACHE = TTLCache(default_ttl_sec=90.0, max_size=64)
 
 # 来源显示名称
 SOURCE_LABELS = {
@@ -86,6 +88,19 @@ async def get_news(
 
     source_filters = {s.strip() for s in source.split(",") if s.strip()} if source else set()
 
+    cache_key = "|".join(
+        [
+            ",".join(sorted(set(symbol_list))),
+            str(hours),
+            str(limit),
+            "1" if filter_related else "0",
+            ",".join(sorted(source_filters)),
+        ]
+    )
+    cached_items = _NEWS_LIST_CACHE.get(cache_key)
+    if cached_items is not None:
+        return cached_items
+
     # 构建匹配关键词（股票代码 + 股票名称）
     keywords = set(symbol_list)
     for sym in symbol_list:
@@ -145,6 +160,8 @@ async def get_news(
         if len(result) >= limit:
             break
 
+    if result:
+        _NEWS_LIST_CACHE.set(cache_key, result)
     return result
 
 

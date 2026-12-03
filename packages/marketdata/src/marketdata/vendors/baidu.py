@@ -103,6 +103,7 @@ def fetch_baidu_bars(symbol: Symbol) -> list[Bar]:
     payload = market_get(
         _URL,
         host_key=_HOST,
+        min_interval_s=0.08,
         headers=_HEADERS,
         params={"code": code, "market_type": market_type, "finClientType": "pc"},
         timeout=10,
@@ -129,12 +130,17 @@ class BaiduKlineVendor(KlineVendor):
     def fetch(self, symbols: list[Symbol], config: dict) -> list[Bar]:
         if not symbols:
             return []
+        sym = symbols[0]
+        # 百度个股诊股 K 线接口不支持 A 股场内 ETF/LOF（51/56/58/15/16 开头），直接跳过交由同花顺，
+        # 避免无效请求并防止给 baidu 累加 empty 失败计数。
+        if sym.market == Market.CN and sym.code.startswith(("51", "56", "58", "15", "16")):
+            return []
         days = config.get("days")
         try:
             days = int(days) if days else 0
         except (TypeError, ValueError):
             days = 0
-        bars = fetch_baidu_bars(symbols[0])
+        bars = fetch_baidu_bars(sym)
         if days > 0:
             return bars[-days:]
         return bars

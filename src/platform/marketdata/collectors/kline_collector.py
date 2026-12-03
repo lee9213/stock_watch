@@ -31,7 +31,8 @@ kline_source = fetch_source
 # 交易时段用短 TTL(末根K线盘中会动),收盘后用长 TTL(数据已定稿,无需重复拉)。
 _KLINE_CACHE: dict[str, tuple[float, int, list["KlineData"]]] = {}
 _KLINE_CACHE_MAX_SIZE = 512
-_KLINE_TTL_TRADING_S = 180
+# 盘中 300s 略长于机会扫描 180s 周期，避免每轮 3 分钟全盘缓存雪崩；盘中事件快车道用 force_refresh=True 直连最新
+_KLINE_TTL_TRADING_S = 300
 _KLINE_TTL_CLOSED_S = 1800
 
 # 失败负缓存:源短暂故障(Server disconnected/限流)时,冷却窗口内不再联网。
@@ -39,7 +40,8 @@ _KLINE_TTL_CLOSED_S = 1800
 # 对同一批标的取数,空结果若不缓存则每个消费者每轮都重复打爆数据源。
 _FAIL_UNTIL: dict[str, float] = {}
 _FAIL_UNTIL_MAX_SIZE = 1024
-_FAIL_COOLDOWN_S = 60.0  # 交易时段:短冷却,便于尽快重试
+_FAIL_COOLDOWN_S = 60.0  # 交易时段空结果(疑似瞬时故障):短冷却,便于尽快重试
+_SHORT_HISTORY_COOLDOWN_S = 600.0  # 交易时段拿到非空但不足 need(如刚上市次新股):长冷却,避免反复打穿所有数据源
 _FAIL_COOLDOWN_CLOSED_S = 900.0  # 收盘后:数据已定稿,失败/不足时长冷却,避免批量任务反复刷屏
 
 
@@ -436,17 +438,18 @@ class KlineCollector:
         """
         cache_key = f"{self.market.value}:{symbol}"
         need = max(1, int(days or 1))
+        min_ok = self._min_sufficient_count(need)
 
         # 1) 快路径:命中新鲜正缓存,无需加锁
         if not force_refresh:
-            hit = self._cache_hit(cache_key, need)
+            hit = self._cache_hit(cache_key, need, min_ok=min_ok)
             if hit is not None:
                 return hit
 
         # 2) 同标的并发合并:仅一个线程实际联网,其余等待后复用结果
         with _get_fetch_lock(cache_key):
             if not force_refresh:
-                hit = self._cache_hit(cache_key, need)
+                hit = self._cache_hit(cache_key, need, min_ok=min_ok)
                 if hit is not None:
                     return hit
 
@@ -458,25 +461,43 @@ class KlineCollector:
                 return bars[-need:] if len(bars) > need else bars
 
             klines = self._fetch_all_sources(symbol, days)
-            if klines and len(klines) >= need:
-                # 成功且条数足够:固化正缓存并清除冷却标记
+            if klines and len(klines) >= min_ok:
+                # 成功且条数达标:固化正缓存并清除冷却标记
                 _store_kline_cache(cache_key, now, klines)
                 _FAIL_UNTIL.pop(cache_key, None)
             else:
-                # 空 或 拿到部分但不足 need → 固化冷却。
+                # 空 或 拿到部分但不足 min_ok → 固化冷却。
                 # 部分结果仍缓存下来,冷却窗口内直接服务,避免反复联网。
+                # 若拿到非空短历史（典型如上市不足几天的次新股），适当拉长冷却避免每分钟打穿多源。
+                cooldown = _fail_cooldown(self.market)
                 if klines:
                     _store_kline_cache(cache_key, now, klines)
-                _set_fail_until(cache_key, now + _fail_cooldown(self.market))
+                    cooldown = max(cooldown, _SHORT_HISTORY_COOLDOWN_S)
+                _set_fail_until(cache_key, now + cooldown)
             return klines[-need:] if len(klines) > need else klines
 
-    def _cache_hit(self, cache_key: str, need: int) -> list[KlineData] | None:
-        """命中新鲜正缓存(TTL 内且条数足够)则返回切片,否则 None。"""
+    def _min_sufficient_count(self, need: int) -> int:
+        """计算有效最低条数阈值。
+
+        A 股长请求（如 days=120）允许 80% 容忍（>=96 根，最低 60 根），
+        既保证 MA60/MACD/RSI/KDJ/ATR 指标完整，又能接纳百度源 100 根北交所完整日 K，
+        避免因差几根被迫穿透打爆后排兜底源。
+        """
+        n = max(1, int(need or 1))
+        if self.market == MarketCode.CN and n > 60:
+            return max(60, min(n, int(n * 0.8)))
+        return n
+
+    def _cache_hit(
+        self, cache_key: str, need: int, *, min_ok: int | None = None
+    ) -> list[KlineData] | None:
+        """命中新鲜正缓存(TTL 内且条数达标)则返回切片,否则 None。"""
+        threshold = min_ok if min_ok is not None else need
         cached = _KLINE_CACHE.get(cache_key)
         if (
             cached
             and (time.time() - cached[0]) < _kline_cache_ttl(self.market)
-            and cached[1] >= need
+            and cached[1] >= threshold
         ):
             bars = cached[2]
             return bars[-need:] if len(bars) > need else bars
@@ -484,10 +505,11 @@ class KlineCollector:
 
     def _fetch_all_sources(self, symbol: str, days: int) -> list[KlineData]:
         """走 marketdata 包取数(不含缓存/合并逻辑):Engine 按 DataSource 优先级 +
-        min_count 取数(条数不足则换源/取最长,tencent → eastmoney → ths → baidu)。
+        min_count 取数(条数不足则换源/取最长)。
+        按调用方实际 days 取数（最少 120 满足常规指标），不再无脑放大到 3000 触发多余历史切片请求。
         """
-        need = max(120, int(days * 0.6)) if self.market == MarketCode.CN else 1
-        want = min(max(days, 3000), 20000) if self.market == MarketCode.CN else days
+        need = self._min_sufficient_count(days) if self.market == MarketCode.CN else 1
+        want = min(max(days, 120), 20000) if self.market == MarketCode.CN else days
         bars = get_market_data().klines(symbol, market=self.market.value, days=want, min_count=need)
         return [KlineData(date=b.date, open=b.open, close=b.close, high=b.high,
                           low=b.low, volume=b.volume) for b in bars]

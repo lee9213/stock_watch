@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 
 from marketdata import MarketData, Quote, SourceConfig
 
@@ -51,6 +53,10 @@ class DbConfigProvider:
 
 
 _md: MarketData | None = None
+_QUOTE_SF_LOCK = threading.Lock()
+_QUOTE_INFLIGHT: dict[tuple[str, tuple[str, ...]], threading.Event] = {}
+_QUOTE_SHORT_CACHE: dict[tuple[str, str], tuple[float, Quote]] = {}
+_QUOTE_SHORT_TTL_S = 3.0
 
 
 def get_market_data() -> MarketData:
@@ -62,9 +68,71 @@ def get_market_data() -> MarketData:
 
 
 def reset_market_data() -> None:
-    """测试或热重载时重置单例。"""
+    """测试或热重载时重置单例并清空行情短缓存。"""
     global _md
     _md = None
+    with _QUOTE_SF_LOCK:
+        _QUOTE_SHORT_CACHE.clear()
+
+
+def _fetch_quotes_coalesced(symbols: list[str], market: str) -> list[Quote]:
+    """批量报价单飞合并 + 3 秒微缓存，消除首页多接口并发冷启动对同一批标的的重复拉取。"""
+    uniq_syms = list(dict.fromkeys(s for s in symbols if s))
+    if not uniq_syms:
+        return []
+    now = time.monotonic()
+    hit_map: dict[str, Quote] = {}
+    missing: list[str] = []
+    with _QUOTE_SF_LOCK:
+        for sym in uniq_syms:
+            cached = _QUOTE_SHORT_CACHE.get((market, sym))
+            if cached and now - cached[0] < _QUOTE_SHORT_TTL_S:
+                hit_map[sym] = cached[1]
+            else:
+                missing.append(sym)
+    if not missing:
+        return [hit_map[s] for s in uniq_syms if s in hit_map]
+
+    req_key = (market, tuple(sorted(missing)))
+    wait_event: threading.Event | None = None
+    owner_event: threading.Event | None = None
+    with _QUOTE_SF_LOCK:
+        wait_event = _QUOTE_INFLIGHT.get(req_key)
+        if wait_event is None:
+            owner_event = threading.Event()
+            _QUOTE_INFLIGHT[req_key] = owner_event
+
+    if wait_event is not None:
+        wait_event.wait(timeout=15.0)
+        now2 = time.monotonic()
+        with _QUOTE_SF_LOCK:
+            for sym in missing:
+                cached = _QUOTE_SHORT_CACHE.get((market, sym))
+                if cached and now2 - cached[0] < _QUOTE_SHORT_TTL_S + 2.0:
+                    hit_map[sym] = cached[1]
+        still_missing = [s for s in missing if s not in hit_map]
+        if not still_missing:
+            return [hit_map[s] for s in uniq_syms if s in hit_map]
+        fetched = get_market_data().quotes(still_missing, market=market)
+        for q in fetched:
+            hit_map[q.symbol] = q
+        return [hit_map[s] for s in uniq_syms if s in hit_map]
+
+    try:
+        fetched = get_market_data().quotes(missing, market=market)
+        ts = time.monotonic()
+        with _QUOTE_SF_LOCK:
+            if len(_QUOTE_SHORT_CACHE) > 2048:
+                _QUOTE_SHORT_CACHE.clear()
+            for q in fetched:
+                _QUOTE_SHORT_CACHE[(market, q.symbol)] = (ts, q)
+                hit_map[q.symbol] = q
+    finally:
+        with _QUOTE_SF_LOCK:
+            _QUOTE_INFLIGHT.pop(req_key, None)
+        if owner_event is not None:
+            owner_event.set()
+    return [hit_map[s] for s in uniq_syms if s in hit_map]
 
 
 def _quote_to_row(q: Quote) -> dict:
@@ -102,7 +170,7 @@ def md_quote_rows(symbols: list[str], market: str) -> list[dict]:
     syms = list(symbols)
     if not syms:
         return []
-    quotes = get_market_data().quotes(syms, market=market)
+    quotes = _fetch_quotes_coalesced(syms, market)
     return [_quote_to_row(q) for q in quotes]
 
 
@@ -160,7 +228,7 @@ def md_stock_data(symbols: list[str], market: str) -> list:
     syms = list(symbols)
     if not syms:
         return []
-    quotes = get_market_data().quotes(syms, market=market)
+    quotes = _fetch_quotes_coalesced(syms, market)
     return [StockData(
         symbol=q.symbol, name=q.name or "", market=MarketCode(q.market),
         current_price=q.current_price or 0.0, change_pct=q.change_pct or 0.0,

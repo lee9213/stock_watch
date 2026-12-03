@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import time
 from datetime import datetime, timezone
 
 from marketdata.http import market_get
@@ -319,13 +321,45 @@ def _ths_parse_data_rows(data_blob: object) -> list[Bar]:
 
 
 _THS_MAX_YEAR_SLICES = 3
+# 同花顺历史年片（{year}.js）常阶段性全线 502（但 last.js 正常）；连续失败后短熔断，避免逐股白撞 502。
+_THS_YEAR_LOCK = threading.Lock()
+_THS_YEAR_FAIL_COUNT = 0
+_THS_YEAR_OPEN_UNTIL = 0.0
+_THS_YEAR_FAIL_THRESHOLD = 3
+_THS_YEAR_COOLDOWN_SEC = 600.0
+# 往年历史年片（year < 当年）已定稿永不变，进程内缓存避免回测/长周期重复请求同花顺年片
+_THS_YEAR_SLICE_CACHE: dict[tuple[str, int], list[Bar]] = {}
+_THS_YEAR_SLICE_CACHE_MAX = 2048
+
+
+def _ths_year_circuit_open() -> bool:
+    with _THS_YEAR_LOCK:
+        return _THS_YEAR_OPEN_UNTIL > time.monotonic()
+
+
+def _ths_year_mark_success() -> None:
+    global _THS_YEAR_FAIL_COUNT, _THS_YEAR_OPEN_UNTIL
+    with _THS_YEAR_LOCK:
+        _THS_YEAR_FAIL_COUNT = 0
+        _THS_YEAR_OPEN_UNTIL = 0.0
+
+
+def _ths_year_mark_failure() -> None:
+    global _THS_YEAR_FAIL_COUNT, _THS_YEAR_OPEN_UNTIL
+    now = time.monotonic()
+    with _THS_YEAR_LOCK:
+        _THS_YEAR_FAIL_COUNT += 1
+        if _THS_YEAR_FAIL_COUNT >= _THS_YEAR_FAIL_THRESHOLD:
+            _THS_YEAR_OPEN_UNTIL = now + _THS_YEAR_COOLDOWN_SEC
+            _THS_YEAR_FAIL_COUNT = 0
+            logger.warning("同花顺历史年片连续失败 %d 次，跳过历史年片拉取 %.0fs（仅用 last.js）", _THS_YEAR_FAIL_THRESHOLD, _THS_YEAR_COOLDOWN_SEC)
 
 
 def _ths_get_slice(code: str, slice_name: str, *, retries: int = 2) -> dict | None:
     text = market_get(
         _THS_LINE_URL.format(code=code, slice=slice_name),
         host_key=_THS_HOST,
-        min_interval_s=0.25,
+        min_interval_s=0.12,
         headers=_THS_HEADERS,
         timeout=12,
         retries=retries,
@@ -356,25 +390,57 @@ def fetch_ths_kline(code: str, days: int) -> list[Bar]:
         by_date[bar.date] = bar
 
     year_map = last_payload.get("year") if isinstance(last_payload.get("year"), dict) else {}
-    if len(by_date) < want and year_map:
+    if len(by_date) < want and year_map and not _ths_year_circuit_open():
+        year_counts: dict[int, int] = {}
         earliest_year = None
-        if by_date:
+        for d in by_date:
             try:
-                earliest_year = int(min(by_date.keys())[:4])
+                yr = int(d[:4])
             except (TypeError, ValueError):
-                earliest_year = None
+                continue
+            year_counts[yr] = year_counts.get(yr, 0) + 1
+            if earliest_year is None or yr < earliest_year:
+                earliest_year = yr
         years = sorted((int(y) for y in year_map.keys() if str(y).isdigit()), reverse=True)
         fetched_slices = 0
         for year in years:
-            if len(by_date) >= want or fetched_slices >= _THS_MAX_YEAR_SLICES:
+            if len(by_date) >= want or fetched_slices >= _THS_MAX_YEAR_SLICES or _ths_year_circuit_open():
                 break
             if earliest_year is not None and year > earliest_year:
                 continue
+            expected_cnt = year_map.get(str(year))
+            try:
+                expected_int = int(expected_cnt) if expected_cnt is not None else 0
+            except (TypeError, ValueError):
+                expected_int = 0
+            # 该年若已被 last.js 完整覆盖则直接跳过，减少无效年片请求
+            if expected_int > 0 and year_counts.get(year, 0) >= expected_int:
+                continue
+            current_year = int(max(by_date)[:4]) if by_date else 0
+            cache_key = (code, year)
+            cached_bars = None
+            if current_year and year < current_year:
+                with _THS_YEAR_LOCK:
+                    cached_bars = _THS_YEAR_SLICE_CACHE.get(cache_key)
+            if cached_bars is not None:
+                for bar in cached_bars:
+                    by_date[bar.date] = bar
+                continue
             fetched_slices += 1
-            year_payload = _ths_get_slice(code, str(year), retries=1)
+            # 历史年片不重试（次新股或早期年份 502 时立刻早停，已有 last.js 数据兜底）
+            year_payload = _ths_get_slice(code, str(year), retries=0)
             if not year_payload:
+                _ths_year_mark_failure()
                 break
-            for bar in _ths_parse_data_rows(year_payload.get("data")):
+            _ths_year_mark_success()
+            parsed_bars = _ths_parse_data_rows(year_payload.get("data"))
+            if current_year and year < current_year and parsed_bars:
+                with _THS_YEAR_LOCK:
+                    if len(_THS_YEAR_SLICE_CACHE) >= _THS_YEAR_SLICE_CACHE_MAX:
+                        for k in list(_THS_YEAR_SLICE_CACHE.keys())[: _THS_YEAR_SLICE_CACHE_MAX // 2]:
+                            _THS_YEAR_SLICE_CACHE.pop(k, None)
+                    _THS_YEAR_SLICE_CACHE[cache_key] = parsed_bars
+            for bar in parsed_bars:
                 by_date[bar.date] = bar
 
     out = sorted(by_date.values(), key=lambda b: b.date)
@@ -384,7 +450,7 @@ def fetch_ths_kline(code: str, days: int) -> list[Bar]:
 
 
 class ThsKlineVendor(KlineVendor):
-    """同花顺日K,A 股第三源(腾讯 → 东财 → 同花顺)。"""
+    """同花顺日K,A 股主力源（沪深股票/ETF）。"""
 
     name = "ths"
     supports_markets = {"CN"}
@@ -394,6 +460,9 @@ class ThsKlineVendor(KlineVendor):
             return []
         sym = symbols[0]
         if sym.market != Market.CN:
+            return []
+        # 同花顺 hs_{code} 路径不支持北交所（920/83/87/43 开头），快速跳过交由下一源，避免无效重试
+        if sym.code.startswith(("920", "83", "87", "43")):
             return []
         return fetch_ths_kline(sym.code, _days(config))
 

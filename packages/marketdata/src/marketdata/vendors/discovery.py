@@ -92,8 +92,8 @@ _DISCOVERY_STATE_LOCK = threading.Lock()
 _DISCOVERY_FAIL_COUNT: dict[str, int] = {}
 _DISCOVERY_OPEN_UNTIL: dict[str, float] = {}
 _DISCOVERY_LAST_GOOD: dict[str, float] = {}
-_DISCOVERY_FAIL_THRESHOLD = 2
-_DISCOVERY_COOLDOWN_SEC = 120.0
+_DISCOVERY_FAIL_THRESHOLD = 1
+_DISCOVERY_COOLDOWN_SEC = 300.0
 
 
 def _order_sources_by_health(
@@ -169,6 +169,24 @@ def _first_nonempty(sources: list[tuple[str, Callable[[], list]]]) -> list:
             name,
             f"（已冷却 {int(_DISCOVERY_COOLDOWN_SEC)}s）" if tripped else "",
         )
+    if skipped:
+        skipped_set = set(skipped)
+        for name, fetch in sources:
+            if name not in skipped_set:
+                continue
+            tried.append(f"{name}(probe)")
+            try:
+                items = fetch()
+            except Exception as exc:
+                last_err = str(exc)
+                _mark_source_failure(name)
+                continue
+            if items:
+                _mark_source_success(name)
+                logger.info("发现榜单冷却探测恢复命中源=%s count=%s", name, len(items))
+                return items
+            last_err = "empty"
+            _mark_source_failure(name)
     if last_err:
         logger.warning(
             "发现榜单全部源失败: tried=%s skipped=%s last=%s",

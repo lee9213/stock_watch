@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timedelta
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from src.platform.marketdata.collectors.kline_collector import kline_source
+from src.modules.automation.suggestion_pool import cleanup_expired_suggestions
 from src.modules.research.context_store import cleanup_context_data
+from src.modules.research.orchestration.repository import cleanup_research_audit_data
 from src.modules.strategy.entry_candidates import evaluate_entry_candidate_outcomes
 from src.modules.strategy import refresh_state
 from src.modules.strategy.retention import cleanup_strategy_data
@@ -19,7 +22,7 @@ from src.modules.strategy.strategy_engine import (
     rebalance_strategy_weights,
     refresh_strategy_signals,
 )
-from src.platform.scheduling.job_runs import cleanup_job_runs, track_job_run
+from src.platform.ai.usage_recorder import cleanup_llm_token_usage
 from src.platform.scheduling.job_runs import cleanup_job_runs, track_job_run
 
 logger = logging.getLogger(__name__)
@@ -92,7 +95,14 @@ class ContextMaintenanceScheduler:
         snapshot_retention_days: int = 180,
         outcome_retention_days: int = 365,
     ):
-        self.scheduler = AsyncIOScheduler(timezone=timezone)
+        self.scheduler = AsyncIOScheduler(
+            timezone=timezone,
+            job_defaults={
+                "coalesce": True,
+                "max_instances": 1,
+                "misfire_grace_time": 120,
+            },
+        )
         self.evaluation_hour = max(0, min(23, int(evaluation_hour)))
         self.evaluation_minute = max(0, min(59, int(evaluation_minute)))
         self.snapshot_retention_days = max(30, int(snapshot_retention_days))
@@ -100,6 +110,7 @@ class ContextMaintenanceScheduler:
         self._evaluating = False
         self._cleaning = False
         self._refreshing = False
+        self._last_opportunity_refresh_finished_at = 0.0
 
     async def _evaluate_job(self):
         if self._evaluating:
@@ -239,16 +250,41 @@ class ContextMaintenanceScheduler:
                 )
                 # 策略链路（候选/信号/评估/热榜快照）此前完全没清理，一年后是几十万行。
                 strategy_deleted = await asyncio.to_thread(cleanup_strategy_data)
+                token_usage_deleted = await asyncio.to_thread(
+                    cleanup_llm_token_usage, retention_days=90
+                )
+                research_audit_deleted = await asyncio.to_thread(
+                    cleanup_research_audit_data, retention_days=30
+                )
+                suggestions_deleted = await asyncio.to_thread(
+                    cleanup_expired_suggestions, days=30
+                )
                 summary["context_deleted"] = deleted if isinstance(deleted, dict) else {"deleted": deleted}
                 summary["strategy_deleted"] = strategy_deleted
                 summary["scheduler_job_runs_deleted"] = int(job_runs_deleted or 0)
-                has_work = bool(
-                    deleted and any(deleted.values()) if isinstance(deleted, dict) else deleted
-                ) or bool(job_runs_deleted) or bool(strategy_deleted and any(strategy_deleted.values()))
+                summary["llm_token_usage_deleted"] = int(token_usage_deleted or 0)
+                summary["research_audit_deleted"] = research_audit_deleted
+                summary["expired_suggestions_deleted"] = int(suggestions_deleted or 0)
+                has_work = (
+                    bool(deleted and any(deleted.values()) if isinstance(deleted, dict) else deleted)
+                    or bool(job_runs_deleted)
+                    or bool(token_usage_deleted)
+                    or bool(suggestions_deleted)
+                    or bool(strategy_deleted and any(strategy_deleted.values()))
+                    or bool(research_audit_deleted and any(research_audit_deleted.values()))
+                )
                 if not has_work:
                     summary["_idle"] = True
                 level = logging.INFO if has_work else logging.DEBUG
-                logger.log(level, "[上下文维护] 清理完成: %s job_runs=%s", deleted, job_runs_deleted)
+                logger.log(
+                    level,
+                    "[上下文维护] 清理完成: %s job_runs=%s llm_token_usage=%s research_audit=%s suggestions=%s",
+                    deleted,
+                    job_runs_deleted,
+                    token_usage_deleted,
+                    research_audit_deleted,
+                    suggestions_deleted,
+                )
         except Exception as e:
             logger.exception(f"[上下文维护] 清理异常: {e}")
         finally:
@@ -318,6 +354,14 @@ class ContextMaintenanceScheduler:
         from src.platform.scheduling.trading_calendar import eligible_markets
         from src.modules.strategy.opportunity_markets import resolve_opportunity_markets
 
+        # 若刚通过事件驱动/手动完成全量刷新（<60s），跳过本次定时轮询，避免背靠背重复扫盘
+        if (
+            self._last_opportunity_refresh_finished_at > 0
+            and (time.monotonic() - self._last_opportunity_refresh_finished_at) < 60.0
+        ):
+            logger.debug("[上下文维护] 距上次机会全量刷新不足 60s，跳过本轮定时刷新")
+            return
+
         markets = resolve_opportunity_markets(eligible_markets())
         active_markets = _intraday_refresh_markets(markets)
         if not active_markets:
@@ -373,6 +417,7 @@ class ContextMaintenanceScheduler:
                     snapshot_date=result.get("snapshot_date", "") or "",
                     count=int(result.get("count", 0) or 0),
                 )
+                self._last_opportunity_refresh_finished_at = time.monotonic()
         except Exception as e:
             logger.exception(f"[上下文维护] 机会自动刷新异常: {e}")
             refresh_state.finish(error=str(e))
@@ -413,6 +458,7 @@ class ContextMaintenanceScheduler:
                 snapshot_date=(result or {}).get("snapshot_date", "") or "",
                 count=int((result or {}).get("count", 0) or 0),
             )
+            self._last_opportunity_refresh_finished_at = time.monotonic()
             return result
         except Exception as e:
             refresh_state.finish(error=str(e))
@@ -427,6 +473,15 @@ class ContextMaintenanceScheduler:
             outcome_days=self.outcome_retention_days,
         )
         deleted["strategy"] = await asyncio.to_thread(cleanup_strategy_data)
+        deleted["llm_token_usage"] = await asyncio.to_thread(
+            cleanup_llm_token_usage, retention_days=90
+        )
+        deleted["research_audit"] = await asyncio.to_thread(
+            cleanup_research_audit_data, retention_days=30
+        )
+        deleted["expired_suggestions"] = await asyncio.to_thread(
+            cleanup_expired_suggestions, days=30
+        )
         return deleted
 
     async def _refresh_trading_calendar_job(self):

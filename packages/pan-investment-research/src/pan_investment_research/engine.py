@@ -498,8 +498,11 @@ class InvestmentResearch:
                 start = int(group) * deps.policy.max_group_size
                 stocks = deps.prepared.securities[start:start + deps.policy.max_group_size]
                 keys = {s.key for s in stocks}
-                prepared = deps.prepared.model_copy(update={"securities": stocks,
-                    "evidence": [e for e in deps.prepared.evidence if e.stock_key in keys or e.stock_key == "*"]})
+                prepared = deps.prepared.model_copy(update={
+                    "securities": stocks,
+                    "evidence": [e for e in deps.prepared.evidence if e.stock_key in keys or e.stock_key == "*"],
+                    "signals": [s for s in deps.prepared.signals if s.stock_key in keys],
+                })
                 jobs.append(Send("research", {"prepared": prepared.model_dump(mode="json"), "group": group, "artifacts": {}}))
             return jobs
 
@@ -566,8 +569,11 @@ class InvestmentResearch:
                     issues = [i for i in state["issues"] if i["stock_key"] in keys | {"*"}]
                     if not issues:
                         continue
-                    prepared = deps.prepared.model_copy(update={"securities": stocks,
-                        "evidence": [e for e in deps.prepared.evidence if e.stock_key in keys or e.stock_key == "*"]})
+                    prepared = deps.prepared.model_copy(update={
+                        "securities": stocks,
+                        "evidence": [e for e in deps.prepared.evidence if e.stock_key in keys or e.stock_key == "*"],
+                        "signals": [s for s in deps.prepared.signals if s.stock_key in keys],
+                    })
                     group_id = str(index // deps.policy.max_group_size)
                     current = {**state, "prepared": prepared.model_dump(mode="json"),
                                "group": group_id, "epoch": next_epoch,

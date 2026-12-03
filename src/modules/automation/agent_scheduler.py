@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import time
 from typing import Callable
@@ -21,7 +22,13 @@ class AgentScheduler:
     """Agent 调度器"""
 
     def __init__(self, timezone: str = "UTC"):
-        self.scheduler = AsyncIOScheduler()
+        self.scheduler = AsyncIOScheduler(
+            job_defaults={
+                "coalesce": True,
+                "max_instances": 1,
+                "misfire_grace_time": 120,
+            }
+        )
         self.agents: dict[str, BaseAgent] = {}
         self.execution_modes: dict[str, str] = {}
         self.timezone = timezone
@@ -127,31 +134,46 @@ class AgentScheduler:
                     errors: list[str] = []
                     notify_attempted = False
                     notify_sent = False
-                    for stock in list(context.watchlist):
-                        # Recheck after preceding symbols may have taken minutes to analyze.
-                        if not market_allowed(agent_name, stock.market):
+                    stocks_to_run = list(context.watchlist)
+                    sem = asyncio.Semaphore(3)
+
+                    async def _run_one(stock):
+                        async with sem:
+                            # Recheck after preceding symbols may have waited in semaphore.
+                            if not market_allowed(agent_name, stock.market):
+                                return ("skipped", stock.symbol, None, None)
+                            try:
+                                with kline_source(f"agent:{agent_name}"):
+                                    res = await agent.run_single(context, stock.symbol)  # type: ignore[attr-defined]
+                                raw = (res.raw_data or {}) if res else {}
+                                if res is None or raw.get("skipped"):
+                                    return ("skipped", stock.symbol, None, None)
+                                completion = str(raw.get("completion") or "").strip()
+                                if completion and completion not in {"complete", "skipped"}:
+                                    reason = str(raw.get("research_reason") or "").strip()
+                                    detail = f"{completion}: {reason}" if reason else completion
+                                    return ("error", stock.symbol, raw, detail[:240])
+                                return ("ok", stock.symbol, raw, None)
+                            except Exception as e:
+                                logger.error(
+                                    f"Agent [{agent_name}] 单只执行失败 {stock.symbol}: {e}",
+                                    exc_info=True,
+                                )
+                                return ("error", stock.symbol, None, diagnostic_ai_error_message(e))
+
+                    outcomes = await asyncio.gather(*(_run_one(s) for s in stocks_to_run))
+                    for status, sym, raw, err_msg in outcomes:
+                        if status == "skipped":
                             skipped += 1
-                            continue
-                        try:
-                            with kline_source(f"agent:{agent_name}"):
-                                res = await agent.run_single(context, stock.symbol)  # type: ignore[attr-defined]
-                            raw = (res.raw_data or {}) if res else {}
-                            if res is None or raw.get("skipped"):
-                                skipped += 1
-                                continue
+                        elif status == "error":
+                            errors.append(f"{sym}: {err_msg}")
+                        else:
                             processed += 1
+                            raw = raw or {}
                             attempted = any(key in raw for key in ("notified", "notify_error", "notify_skipped"))
                             if attempted:
                                 notify_sent = (notify_sent if notify_attempted else True) and bool(raw.get("notified", False))
                                 notify_attempted = True
-                        except Exception as e:
-                            logger.error(
-                                f"Agent [{agent_name}] 单只执行失败 {stock.symbol}: {e}",
-                                exc_info=True,
-                            )
-                            errors.append(
-                                f"{stock.symbol}: {diagnostic_ai_error_message(e)}"
-                            )
                     logger.info(
                         f"[调度] Agent 单只模式执行完成: {agent.display_name}（执行{processed}，跳过{skipped}，共{len(targets)}）"
                     )
@@ -183,11 +205,19 @@ class AgentScheduler:
                     if raw.get("skipped"):
                         logger.info(f"[调度] Agent 无分析结果，跳过报告记录: {agent.display_name}")
                         return
+                    completion = str(raw.get("completion") or "").strip()
+                    incomplete = bool(completion and completion not in {"complete", "skipped"})
+                    research_reason = str(raw.get("research_reason") or "").strip()
+                    err_text = (
+                        f"{completion}: {research_reason}"[:400]
+                        if incomplete and research_reason
+                        else (completion if incomplete else "")
+                    )
                     record_agent_run(
                         agent_name=agent_name,
-                        status="success",
+                        status="failed" if incomplete else "success",
                         result=result.content or "",
-                        error="",
+                        error=err_text,
                         duration_ms=duration_ms,
                         trace_id=trace_id,
                         trigger_source="schedule",

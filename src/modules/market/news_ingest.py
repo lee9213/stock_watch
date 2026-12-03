@@ -425,8 +425,13 @@ def ingest_news_sources(
         total = len(created)
         # 「抓 38 / 入 23」要分开打印：入库数被别的源先报到压低是常态，
         # 只看得数是 0 时无法判断源是真死了还是全是重复稿。
+        # 无新增且所有源都抓到数据时降级为 debug，避免每 30 秒空轮询刷屏 INFO 及高频写 log_entries。
         health = news_source_health.snapshot()
-        logger.info(
+        all_fetched_ok = bool(order) and all(
+            (health.get(key, {}).get("last_fetched", 0) or 0) > 0 for key in order
+        )
+        log_fn = logger.debug if (total == 0 and all_fetched_ok) else logger.info
+        log_fn(
             "事件驱动采集完成 %s 条：%s",
             total,
             " / ".join(

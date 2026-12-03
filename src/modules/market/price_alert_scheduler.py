@@ -15,7 +15,14 @@ logger = logging.getLogger(__name__)
 
 class PriceAlertScheduler:
     def __init__(self, timezone: str = "UTC", interval_seconds: int = 60):
-        self.scheduler = AsyncIOScheduler(timezone=timezone)
+        self.scheduler = AsyncIOScheduler(
+            timezone=timezone,
+            job_defaults={
+                "coalesce": True,
+                "max_instances": 1,
+                "misfire_grace_time": 120,
+            },
+        )
         self.interval_seconds = max(15, int(interval_seconds))
         self._running = False
         self._delivering = False

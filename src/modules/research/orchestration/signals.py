@@ -84,6 +84,13 @@ def inspect_changes(key, pack, positions, now, agent, *, event_only=True):
     warnings = []
     for p in positions:
         if price and p.cost_price > 0:
+            qty = float(getattr(p, "quantity", 0) or 0)
+            mv = price * qty
+            ratio = p.cost_price / price
+            # 小额观察底仓（市值<1000且成本偏离>=5x）多为历史清仓/减仓已实现盈亏摊薄所致，
+            # 不按重仓浮亏触发盘中止损预警，避免每日开盘误报。
+            if qty > 0 and mv < 1000.0 and (ratio >= 5.0 or ratio <= 0.2):
+                continue
             pnl = (price / p.cost_price - 1) * 100
             if pnl <= agent.stop_loss_warning:
                 warnings.append(f"{p.account_id}:stop_loss")

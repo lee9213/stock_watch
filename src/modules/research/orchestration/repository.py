@@ -13,7 +13,7 @@ from src.modules.research.analysis_history import save_analysis
 from src.modules.research.context_store import save_agent_context_run, save_agent_prediction_outcome
 from src.modules.research.signals.actions import normalize_suggestion
 from src.platform.notifications.notify_dedupe import build_notify_dedupe_key
-from src.platform.persistence.database import engine
+from src.platform.persistence.database import SessionLocal, engine
 from src.platform.persistence.worker import run_db_operation
 from .models import ResearchRun, ResearchArtifact, ResearchDelivery, ResearchOutbox
 
@@ -96,9 +96,16 @@ async def commit(run_id, agent, prepared, research, result, snapshots, targets, 
                     prediction_date=day, horizon_days=horizon, action=rec.action, action_label=suggestion["action_label"],
                     prediction_group_id=prediction_id, confidence=rec.confidence,
                     meta={"run_id": run_id, "suggestion_state": suggestion}, db_session=db)
-        save_agent_context_run(agent_name=agent.name, stock_symbol="*", analysis_date=day,
+        # 单只标的研究（如 intraday_monitor 逐只模式）按具体股票代码独立落库，
+        # 避免同一天多只自选股的分析历史互相覆盖在 stock_symbol="*" 上。
+        history_symbol = (
+            prepared.securities[0].key.split(":", 1)[1]
+            if len(prepared.securities) == 1
+            else "*"
+        )
+        save_agent_context_run(agent_name=agent.name, stock_symbol=history_symbol, analysis_date=day,
             context_payload={"run_id": run_id, "symbols": snapshots}, db_session=db)
-        save_analysis(agent.name, "*", result.content, result.title, raw_data=result.raw_data,
+        save_analysis(agent.name, history_symbol, result.content, result.title, raw_data=result.raw_data,
                       analysis_date=date.fromisoformat(day), db_session=db)
         for channel_key in targets:
             # Intraday throttles are scope-based; other reports also dedupe content.
@@ -137,3 +144,56 @@ async def sent(run_id, channel, outcome):
         row.status = "sent" if outcome.get("success") else "suppressed" if outcome.get("skipped") else "unknown"
         row.error = str(outcome.get("error") or outcome.get("skipped") or "")[:500]
     await transaction(apply)
+
+
+def cleanup_research_audit_data(retention_days: int = 30) -> dict[str, int]:
+    """按保留天数级联清理过期的投研编排审计表（runs / artifacts / deliveries / outbox）。
+
+    仅清理编排过程审计记录，不影响业务层 AnalysisHistory、StockSuggestion 及预测后验表。
+    """
+    days = max(7, int(retention_days or 30))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
+    counts = {
+        "research_runs": 0,
+        "research_artifacts": 0,
+        "research_deliveries": 0,
+        "research_outbox": 0,
+    }
+    db = SessionLocal()
+    try:
+        stale_ids = [
+            row[0]
+            for row in db.query(ResearchRun.id)
+            .filter(ResearchRun.created_at < cutoff)
+            .all()
+        ]
+        batch_size = 500
+        for idx in range(0, len(stale_ids), batch_size):
+            chunk = stale_ids[idx : idx + batch_size]
+            counts["research_artifacts"] += (
+                db.query(ResearchArtifact)
+                .filter(ResearchArtifact.run_id.in_(chunk))
+                .delete(synchronize_session=False)
+            )
+            counts["research_deliveries"] += (
+                db.query(ResearchDelivery)
+                .filter(ResearchDelivery.run_id.in_(chunk))
+                .delete(synchronize_session=False)
+            )
+            counts["research_outbox"] += (
+                db.query(ResearchOutbox)
+                .filter(ResearchOutbox.run_id.in_(chunk))
+                .delete(synchronize_session=False)
+            )
+            counts["research_runs"] += (
+                db.query(ResearchRun)
+                .filter(ResearchRun.id.in_(chunk))
+                .delete(synchronize_session=False)
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+    return counts

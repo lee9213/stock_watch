@@ -54,6 +54,9 @@ def _build_proxies(proxy: str | None) -> dict[str, str] | None:
     return {"http": p, "https": p}
 
 
+_HTTP_TIMEOUT = (2.5, 4.0)
+
+
 def _fetch_latest_from_hub(repo: str, proxy: str | None = None) -> tuple[str | None, str | None, str | None]:
     # Docker Hub API:
     # GET /v2/namespaces/{namespace}/repositories/{repository}/tags?page_size=100
@@ -63,7 +66,7 @@ def _fetch_latest_from_hub(repo: str, proxy: str | None = None) -> tuple[str | N
     namespace, repository = parts
     url = f"https://hub.docker.com/v2/namespaces/{namespace}/repositories/{repository}/tags?page_size=100"
     try:
-        resp = requests.get(url, timeout=8, proxies=_build_proxies(proxy))
+        resp = requests.get(url, timeout=_HTTP_TIMEOUT, proxies=_build_proxies(proxy))
         if resp.status_code != 200:
             return None, None, f"hub_http_{resp.status_code}"
         data = resp.json() or {}
@@ -99,7 +102,7 @@ def _fetch_latest_from_registry(repo: str, proxy: str | None = None) -> tuple[st
                 "service": "registry.docker.io",
                 "scope": f"repository:{repo_path}:pull",
             },
-            timeout=8,
+            timeout=_HTTP_TIMEOUT,
             proxies=_build_proxies(proxy),
         )
         if token_resp.status_code != 200:
@@ -112,7 +115,7 @@ def _fetch_latest_from_registry(repo: str, proxy: str | None = None) -> tuple[st
             f"https://registry-1.docker.io/v2/{repo_path}/tags/list",
             headers={"Authorization": f"Bearer {token}"},
             params={"n": 200},
-            timeout=8,
+            timeout=_HTTP_TIMEOUT,
             proxies=_build_proxies(proxy),
         )
         if tags_resp.status_code != 200:
@@ -190,20 +193,29 @@ def check_update(current_version: str, proxy: str | None = None) -> dict[str, ob
         }
 
     now = time.monotonic()
+    hit_cache = False
+    latest: str | None = None
+    release_url: str | None = None
+    raw_err: str | None = None
     with _CACHE_LOCK:
         age = now - float(_CACHE["ts"] or 0)
         cache_has_value = _CACHE.get("latest_version") is not None or _CACHE.get("error") is not None
         if age <= _CACHE_TTL_SECONDS and cache_has_value:
-            latest = str(_CACHE.get("latest_version") or "")
+            hit_cache = True
+            latest = str(_CACHE.get("latest_version") or "") or None
             release_url = str(_CACHE.get("release_url") or f"https://hub.docker.com/r/{repo}/tags")
-            err = _human_error(str(_CACHE.get("error") or ""))
-        else:
-            latest, release_url, err = _fetch_latest_docker_tag(repo, proxy=proxy)
-            _CACHE["ts"] = now
+            raw_err = str(_CACHE.get("error") or "") or None
+
+    if not hit_cache:
+        # 联网检测移出全局锁外执行，避免并发请求互相阻塞在锁上
+        latest, release_url, raw_err = _fetch_latest_docker_tag(repo, proxy=proxy)
+        with _CACHE_LOCK:
+            _CACHE["ts"] = time.monotonic()
             _CACHE["latest_version"] = latest
             _CACHE["release_url"] = release_url
-            _CACHE["error"] = err
-            err = _human_error(err)
+            _CACHE["error"] = raw_err
+
+    err = _human_error(raw_err)
 
     current_norm = _normalize(current_version)
     cur_sem = _parse_semver(current_norm)

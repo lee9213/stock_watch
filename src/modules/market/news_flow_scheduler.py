@@ -298,7 +298,14 @@ def _prioritize_stock_news_ids(news_ids: list[int]) -> list[int]:
 
 class NewsFlowScheduler:
     def __init__(self, timezone: str = "Asia/Shanghai"):
-        self.scheduler = AsyncIOScheduler(timezone=timezone)
+        self.scheduler = AsyncIOScheduler(
+            timezone=timezone,
+            job_defaults={
+                "coalesce": True,
+                "max_instances": 1,
+                "misfire_grace_time": 120,
+            },
+        )
         self._ingesting = False
         self._digesting = False
         self._manual_ingest_until = 0.0

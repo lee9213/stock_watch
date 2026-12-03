@@ -5,7 +5,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from src.platform.ai.ai_client import AIClient
+from src.platform.ai.ai_client import AIClient, normalize_openai_base_url
 from src.platform.persistence.database import get_db
 from src.platform.persistence.models import AIModel, AIService
 from src.web.errors import ai_api_error, api_error
@@ -77,7 +77,11 @@ def _service_to_response(service: AIService) -> dict:
 
 @router.post("/services", response_model=ServiceResponse)
 def create_service(body: ServiceCreate, db: Session = Depends(get_db)):
-    service = AIService(**body.model_dump())
+    data = body.model_dump()
+    data["name"] = (data.get("name") or "").strip()
+    data["base_url"] = normalize_openai_base_url(data.get("base_url") or "")
+    data["api_key"] = (data.get("api_key") or "").strip()
+    service = AIService(**data)
     db.add(service)
     db.commit()
     db.refresh(service)
@@ -90,11 +94,23 @@ def update_service(service_id: int, body: ServiceUpdate, db: Session = Depends(g
     if not service:
         raise api_error(404, "ai_service_not_found", "AI 服务商不存在")
 
-    for key, value in body.model_dump(exclude_unset=True).items():
+    data = body.model_dump(exclude_unset=True)
+    if "name" in data and data["name"] is not None:
+        data["name"] = data["name"].strip()
+    if "base_url" in data and data["base_url"] is not None:
+        data["base_url"] = normalize_openai_base_url(data["base_url"])
+    if "api_key" in data and data["api_key"] is not None:
+        data["api_key"] = data["api_key"].strip()
+
+    for key, value in data.items():
         setattr(service, key, value)
 
     db.commit()
     db.refresh(service)
+    from src.platform.ai.ai_failover import clear_ai_failover_state
+    from src.modules.market.news_analysis import reset_analysis_breaker
+    clear_ai_failover_state()
+    reset_analysis_breaker()
     return _service_to_response(service)
 
 
@@ -174,6 +190,10 @@ def update_model(model_id: int, body: ModelUpdate, db: Session = Depends(get_db)
 
     db.commit()
     db.refresh(model)
+    from src.platform.ai.ai_failover import clear_ai_failover_state
+    from src.modules.market.news_analysis import reset_analysis_breaker
+    clear_ai_failover_state()
+    reset_analysis_breaker()
     return model
 
 
@@ -205,6 +225,7 @@ async def test_model(model_id: int, db: Session = Depends(get_db)):
             base_url=service.base_url,
             api_key=service.api_key,
             model=model.model,
+            scene="model_test",
         )
         # 测试连通性时不下发 temperature:部分模型(如 o1/claude-opus 等)不接受该参数,
         # 省略后对所有模型都安全,避免因 temperature 报错而误判模型不可用。
@@ -216,6 +237,10 @@ async def test_model(model_id: int, db: Session = Depends(get_db)):
         if not reply.strip():
             raise ValueError("Empty model test response")
         record_check(db, "model", model.id, identity, True)
+        from src.platform.ai.ai_failover import clear_ai_failover_state
+        from src.modules.market.news_analysis import reset_analysis_breaker
+        clear_ai_failover_state()
+        reset_analysis_breaker()
         return {"ok": True, "reply": reply.strip()}
     except Exception as exc:
         record_check(db, "model", model.id, identity, False)

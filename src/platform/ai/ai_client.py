@@ -1,7 +1,10 @@
 import base64
 import logging
+import os
+import re
 from pathlib import Path
 
+import httpx
 from openai import AsyncOpenAI
 from pan_agent_token_meter import normalize_provider_usage
 
@@ -9,6 +12,98 @@ from src.platform.ai.usage_recorder import messages_to_input_text, record_llm_us
 from src.platform.observability import otel
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_AI_TIMEOUT_SECONDS = float(os.getenv("AI_CLIENT_TIMEOUT_SECONDS", "120") or 120)
+_OPENAI_ENDPOINT_SUFFIX_RE = re.compile(
+    r"(?:/(?:chat/completions|completions|models))+\s*$",
+    re.IGNORECASE,
+)
+
+
+def normalize_openai_base_url(base_url: str) -> str:
+    """规范化 OpenAI 兼容服务地址：去首尾空白，自动剥离误填的 /chat/completions 等接口后缀。"""
+    raw = (base_url or "").strip()
+    if not raw:
+        return ""
+    trimmed = raw.rstrip("/")
+    cleaned = _OPENAI_ENDPOINT_SUFFIX_RE.sub("", trimmed).rstrip("/")
+    return cleaned or trimmed
+
+
+_UNSUPPORTED_EXTRA_MARKERS = (
+    "reasoning_effort",
+    "response_format",
+    "thinking",
+    "extra_body",
+    "unrecognized",
+    "unknown parameter",
+    "unsupported",
+    "not supported",
+    "extra_forbidden",
+    "unexpected keyword",
+)
+
+
+def build_low_thinking_kwargs(model_name: str, *, json_mode: bool = False) -> dict:
+    """为极简/结构化交互构造低思考参数，避免小文本任务白烧大量隐藏思考 Token。"""
+    m = (model_name or "").strip().lower()
+    if not m:
+        return {}
+    extra: dict = {}
+    if m.startswith("glm-5.3"):
+        extra["reasoning_effort"] = "low"
+        if json_mode:
+            extra["response_format"] = {"type": "json_object"}
+        return extra
+    if "deepseek" in m:
+        extra["extra_body"] = {"thinking": {"type": "disabled"}}
+        if json_mode:
+            extra["response_format"] = {"type": "json_object"}
+        return extra
+    if (
+        m.startswith(("glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5"))
+        or "gemini-2.5" in m
+        or "qwen3" in m
+    ):
+        extra["reasoning_effort"] = "low"
+    if json_mode:
+        extra["response_format"] = {"type": "json_object"}
+    return extra
+
+
+async def chat_fast(
+    client,
+    system_prompt: str,
+    user_content: str,
+    *,
+    temperature: float | None = 0.3,
+    json_mode: bool = False,
+    scene: str | None = None,
+) -> str:
+    """轻量文本/结构化交互调用：自动附加低思考参数并在网关不兼容时安全回退。"""
+    from src.platform.ai.usage_recorder import llm_usage_context
+
+    model_name = str(getattr(client, "model", "") or "")
+    extra = build_low_thinking_kwargs(model_name, json_mode=json_mode)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+    with llm_usage_context(scene=scene):
+        if extra and hasattr(client, "chat_multi"):
+            try:
+                return await client.chat_multi(messages, temperature=temperature, **extra)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if any(k in msg for k in _UNSUPPORTED_EXTRA_MARKERS):
+                    logger.info(
+                        "轻量调用模型不支持低思考扩展参数，回退标准调用 model=%s scene=%s",
+                        model_name,
+                        scene or "-",
+                    )
+                    return await client.chat(system_prompt, user_content, temperature=temperature)
+                raise
+        return await client.chat(system_prompt, user_content, temperature=temperature)
 
 
 class AIClient:
@@ -23,18 +118,30 @@ class AIClient:
         *,
         platform: str = "",
         scene: str = "",
+        timeout: float | None = None,
     ):
-        kwargs = {
-            "base_url": base_url,
-            "api_key": api_key,
+        normalized_base_url = normalize_openai_base_url(base_url)
+        resolved_timeout = (
+            _DEFAULT_AI_TIMEOUT_SECONDS
+            if timeout is None
+            else max(5.0, float(timeout))
+        )
+        kwargs: dict = {
+            "base_url": normalized_base_url,
+            "api_key": (api_key or "").strip(),
+            "timeout": resolved_timeout,
         }
-        if proxy:
-            kwargs["http_client"] = None  # TODO: 如需代理，用 httpx 配置
+        proxy_url = (proxy or "").strip()
+        if proxy_url:
+            kwargs["http_client"] = httpx.AsyncClient(
+                proxy=proxy_url,
+                timeout=resolved_timeout,
+            )
         self.client = AsyncOpenAI(**kwargs)
         # 保留原始配置作为实例属性,供需要桥接到第三方 LLM 框架的 agent 使用
         # (e.g. TradingAgents 需要 base_url+api_key 重新构造 langchain 的 LLM)
-        self.base_url = base_url
-        self.api_key = api_key
+        self.base_url = normalized_base_url
+        self.api_key = (api_key or "").strip()
         self.model = model
         self.platform = platform or ""
         self.scene = scene or ""

@@ -31,6 +31,7 @@ from openai import (
     AuthenticationError,
     BadRequestError,
     InternalServerError,
+    NotFoundError,
     PermissionDeniedError,
     RateLimitError,
 )
@@ -49,10 +50,24 @@ ERR_FATAL = "fatal"    # 不可降级:直接抛(prompt/内容类)
 # key = 模型标签(如 "智谱/glm-4-flash");value = 冷却截止的 monotonic 时间戳。
 _AI_FAIL_UNTIL: dict[str, float] = {}
 _AI_FAIL_COOLDOWN_S = 60.0
+# 欠费/余额不足/鉴权失效/模型 404 等不可短期自愈故障使用长冷却，避免每 60s 白撞主模型
+_AI_QUOTA_OR_AUTH_COOLDOWN_S = 900.0
+_LONG_COOLDOWN_MARKERS = (
+    "余额不足",
+    "无可用资源包",
+    "请充值",
+    "insufficient_quota",
+    "quota exceeded",
+    "billing",
+    "account overdue",
+    "'code': '1113'",
+    '"code": "1113"',
+    "code=1113",
+)
 
 
 def clear_ai_failover_state() -> None:
-    """清空冷却状态(测试隔离用)。"""
+    """清空冷却状态(测试隔离 / 用户修改模型或充值后立即恢复用)。"""
     _AI_FAIL_UNTIL.clear()
 
 
@@ -60,8 +75,20 @@ def _is_cooling(label: str) -> bool:
     return time.monotonic() < _AI_FAIL_UNTIL.get(label, 0.0)
 
 
-def _mark_fail(label: str) -> None:
-    _AI_FAIL_UNTIL[label] = time.monotonic() + _AI_FAIL_COOLDOWN_S
+def _is_long_cooldown_error(exc: Exception | None) -> bool:
+    """判断是否为欠费/配额耗尽/鉴权失效/端点不存在等不可短期自愈的故障。"""
+    if exc is None:
+        return False
+    if isinstance(exc, (AuthenticationError, PermissionDeniedError, NotFoundError)):
+        return True
+    msg = str(exc).lower()
+    return any(m in msg for m in _LONG_COOLDOWN_MARKERS)
+
+
+def _mark_fail(label: str, exc: Exception | None = None) -> float:
+    cooldown = _AI_QUOTA_OR_AUTH_COOLDOWN_S if _is_long_cooldown_error(exc) else _AI_FAIL_COOLDOWN_S
+    _AI_FAIL_UNTIL[label] = time.monotonic() + cooldown
+    return cooldown
 
 
 def _mark_ok(label: str) -> None:
@@ -86,7 +113,7 @@ def _looks_like_param_error(exc: Exception) -> bool:
 
 def classify_ai_error(exc: Exception) -> str:
     """把 AI 调用异常分流到三类:ERR_PARAM / ERR_SWITCH / ERR_FATAL。"""
-    # 网络 / 超时 / 5xx / 限流 / 鉴权失效 / 权限 → 换模型
+    # 网络 / 超时 / 5xx / 限流 / 鉴权失效 / 权限 / 厂商模型 404 → 换下一候选模型
     if isinstance(
         exc,
         (
@@ -96,6 +123,7 @@ def classify_ai_error(exc: Exception) -> str:
             InternalServerError,
             AuthenticationError,
             PermissionDeniedError,
+            NotFoundError,
         ),
     ):
         return ERR_SWITCH
@@ -219,7 +247,7 @@ class FailoverAIClient:
                 if kind == ERR_FATAL:
                     raise
                 # ERR_SWITCH:记冷却 + 打日志 + 试下一候选
-                _mark_fail(label)
+                _mark_fail(label, exc)
                 last_exc = exc
                 self._log_switch(label, exc)
                 continue
@@ -304,7 +332,7 @@ class FailoverAIClient:
                         kind = classify_ai_error(exc2)
                 if kind == ERR_FATAL:
                     raise
-                _mark_fail(label)
+                _mark_fail(label, exc)
                 last_exc = exc
                 self._log_switch(label, exc)
                 continue

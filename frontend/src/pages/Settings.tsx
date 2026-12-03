@@ -1232,6 +1232,9 @@ export default function SettingsPage() {
                 placeholder="https://api.openai.com/v1"
                 className="font-mono"
               />
+              <p className="text-[11px] text-muted-foreground mt-1">
+                {configT('configuration:settingsPage.dialogs.baseUrlHint')}
+              </p>
             </div>
             <div>
               <Label>{configT('configuration:settingsPage.dialogs.apiKey')}</Label>

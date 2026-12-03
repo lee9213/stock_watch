@@ -63,6 +63,12 @@ _ERRORS: dict[str, AIErrorDescriptor] = {
         status_code=502,
         retryable=False,
     ),
+    "ai_endpoint_not_found": AIErrorDescriptor(
+        code="ai_endpoint_not_found",
+        message="AI 服务接口地址不存在（404），请检查服务地址是否多填了 /chat/completions 等路径后缀。",
+        status_code=502,
+        retryable=False,
+    ),
     "ai_context_limit_exceeded": AIErrorDescriptor(
         code="ai_context_limit_exceeded",
         message="对话内容超过模型上下文限制，请新建会话、压缩上下文或切换更大上下文模型。",
@@ -227,6 +233,27 @@ def classify_ai_service_error(error: BaseException) -> AIErrorDescriptor:
         "no such model",
         "does not exist or you do not have access",
     ):
+        is_model_missing = _matches(
+            text,
+            "model_not_found",
+            "model not found",
+            "no such model",
+            "does not exist or you do not have access",
+            "invalid model",
+            "unknown model",
+        )
+        is_route_missing = _matches(
+            text,
+            "page not found",
+            "cannot post",
+            "cannot get",
+            "route not found",
+            "endpoint not found",
+            "no route",
+            "url not found",
+        )
+        if is_route_missing and not is_model_missing:
+            return _ERRORS["ai_endpoint_not_found"]
         return _ERRORS["ai_model_unavailable"]
     if isinstance(error, BadRequestError) or status in {400, 422}:
         return _ERRORS["ai_request_invalid"]

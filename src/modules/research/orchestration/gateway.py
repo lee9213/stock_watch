@@ -6,6 +6,17 @@ from openai import BadRequestError
 from pan_investment_research import ModelReply
 
 from src.platform.ai.ai_failover import _mark_fail, _mark_ok, classify_ai_error, ERR_FATAL
+from src.platform.ai.usage_recorder import llm_usage_context
+
+_EXTRAS_REJECT_MARKERS = (
+    "response_format",
+    "thinking",
+    "extra_body",
+    "reasoning_effort",
+    "unsupported",
+    "unknown",
+    "not supported",
+)
 
 
 class ResearchModelGateway:
@@ -20,17 +31,28 @@ class ResearchModelGateway:
         extras = {}
         if not tools:
             extras["response_format"] = {"type": "json_object"}
-        if "glm-5.3" in model.lower():
+        lower = (model or "").lower()
+        if "glm-5.3" in lower:
             extras["reasoning_effort"] = "low"
+        elif "deepseek" in lower:
+            extras["extra_body"] = {"thinking": {"type": "disabled"}}
         return extras
 
     @staticmethod
-    def _reply(reply, label):
+    def _reply(reply, label, *, client=None, messages=None, role: str = ""):
         _mark_ok(label)
         message = reply.choices[0].message
+        content = message.content or ""
         usage = {"input_tokens": reply.usage.prompt_tokens, "output_tokens": reply.usage.completion_tokens} if reply.usage else {}
+        if client is not None and reply.usage and hasattr(client, "_persist_usage"):
+            try:
+                scene = f"research_{role}" if role else "research"
+                with llm_usage_context(scene=scene):
+                    client._persist_usage(reply.usage, messages=messages, output_text=content)
+            except Exception:
+                pass
         calls = [c.model_dump() for c in (message.tool_calls or [])]
-        return ModelReply(message.content or "", str(getattr(reply, "model", None) or label), calls, usage, reply.choices[0].finish_reason or "")
+        return ModelReply(content, str(getattr(reply, "model", None) or label), calls, usage, reply.choices[0].finish_reason or "")
 
     async def complete(self, *, role, messages, tools, schema, max_output_tokens, timeout, before_attempt):
         candidates = self.client._iter_candidates() if hasattr(self.client, "_iter_candidates") else [(self.client, self.client.model)]
@@ -49,27 +71,32 @@ class ResearchModelGateway:
             kwargs = {"model": client.model, "messages": messages, "max_tokens": max_output_tokens}
             if tools:
                 kwargs["tools"] = tools
+            extras = self._extras(client.model, tools)
             try:
-                reply = await call(client, {**kwargs, **self._extras(client.model, tools)})
+                reply = await call(client, {**kwargs, **extras})
             except Exception as exc:
-                if not (isinstance(exc, BadRequestError) and "response_format" in str(exc).lower()):
+                err_low = str(exc).lower()
+                can_strip_extras = bool(extras) and isinstance(exc, BadRequestError) and any(
+                    marker in err_low for marker in _EXTRAS_REJECT_MARKERS
+                )
+                if not can_strip_extras:
                     if classify_ai_error(exc) == ERR_FATAL:
                         raise
-                    _mark_fail(label)
+                    _mark_fail(label, exc)
                     last_error = exc
                     continue
-                # JSON mode rejected by this endpoint: retry the same candidate without it.
+                # JSON mode / thinking extras rejected by this endpoint: retry the same candidate without extras.
                 await before_attempt()
                 try:
                     reply = await call(client, kwargs)
                 except Exception as retry_exc:
                     if classify_ai_error(retry_exc) == ERR_FATAL:
                         raise
-                    _mark_fail(label)
+                    _mark_fail(label, retry_exc)
                     last_error = retry_exc
                     continue
-                return self._reply(reply, label)
-            return self._reply(reply, label)
+                return self._reply(reply, label, client=client, messages=messages, role=role)
+            return self._reply(reply, label, client=client, messages=messages, role=role)
         raise RuntimeError("All configured research model candidates failed") from last_error
 
 

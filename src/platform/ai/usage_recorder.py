@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timedelta, timezone
 from typing import Iterator
 
 logger = logging.getLogger(__name__)
@@ -124,3 +125,24 @@ def record_llm_usage(
             session.commit()
     except Exception as exc:  # noqa: BLE001 — 统计失败不得影响主链路
         logger.warning("LLM token 使用记录失败（已忽略）：%s", exc)
+
+
+def cleanup_llm_token_usage(retention_days: int = 90) -> int:
+    """按保留天数清理过期 LLM Token 明细记录，防止 input/output 全文长期膨胀 SQLite。"""
+    days = max(7, int(retention_days or 90))
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).replace(tzinfo=None)
+    try:
+        from src.platform.persistence.database import SessionLocal
+        from src.platform.persistence.models import LlmTokenUsage
+
+        with SessionLocal() as session:
+            deleted = (
+                session.query(LlmTokenUsage)
+                .filter(LlmTokenUsage.created_at < cutoff)
+                .delete(synchronize_session=False)
+            )
+            session.commit()
+            return int(deleted or 0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("清理过期 LLM token 记录失败（已忽略）：%s", exc)
+        return 0

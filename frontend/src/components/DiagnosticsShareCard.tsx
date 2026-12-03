@@ -1,4 +1,4 @@
-import { type PortfolioDiagnostics } from '@panwatch/api'
+import { type HighCorrelationPair, type PortfolioDiagnostics } from '@panwatch/api'
 import ShareCardDialog from './ShareCardDialog'
 import { useTranslation } from 'react-i18next'
 import { useMarketColors } from '@/hooks/use-market-colors'
@@ -11,6 +11,7 @@ interface DiagnosticsShareCardProps {
   /** 可选:近 N 日相对大盘超额(%),有则展示在副指标里。 */
   excessReturn?: number | null
   benchmarkLabel?: string
+  highCorrelations?: HighCorrelationPair[]
 }
 
 const NEUTRAL = '#d97706'
@@ -68,6 +69,7 @@ export default function DiagnosticsShareCard({
   diag,
   excessReturn,
   benchmarkLabel,
+  highCorrelations,
 }: DiagnosticsShareCardProps) {
   const { t } = useTranslation('configuration')
   const { palette } = useMarketColors()
@@ -83,14 +85,31 @@ export default function DiagnosticsShareCard({
   const markets = Object.entries(diag.by_market || {})
     .map(([m, v]) => ({ m, w: totalMv > 0 ? (v / totalMv) * 100 : 0 }))
     .sort((a, b) => b.w - a.w)
-  const alerts = (
-    diag.alert_details?.length
-      ? diag.alert_details.map((alert) => {
-          const market = alert.market ? marketLabel(alert.market) : ''
-          return shareT(`dashboard.diagnosticAlerts.${alert.code}`, { ...alert, market, defaultValue: alert.code })
-        })
-      : (diag.alerts || [])
-  ).slice(0, 3)
+  const holdingBars = (() => {
+    const list = diag.position_weights || []
+    if (list.length === 0) return []
+    const top = list.slice(0, 4).map((p) => ({ label: p.name || p.symbol, w: p.weight * 100 }))
+    if (list.length > 4) {
+      const rest = list.slice(4).reduce((acc, p) => acc + p.weight * 100, 0)
+      if (rest > 0.05) top.push({ label: tr('otherHoldings'), w: rest })
+    }
+    return top
+  })()
+  const showHoldings = markets.length <= 1 && holdingBars.length > 0
+  const baseAlerts = diag.alert_details?.length
+    ? diag.alert_details.map((alert) => {
+        const market = alert.market ? marketLabel(alert.market) : ''
+        return shareT(`dashboard.diagnosticAlerts.${alert.code}`, { ...alert, market, defaultValue: alert.code })
+      })
+    : (diag.alerts || [])
+  const corrAlerts = (highCorrelations || []).map((pair) =>
+    shareT('dashboard.diagnosticAlerts.high_correlation', {
+      name_a: pair.name_a,
+      name_b: pair.name_b,
+      corr: pair.corr.toFixed(2),
+    }),
+  )
+  const alerts = [...baseAlerts, ...corrAlerts].slice(0, 4)
   const hasExcess = excessReturn != null && isFinite(excessReturn)
 
   return (
@@ -98,7 +117,10 @@ export default function DiagnosticsShareCard({
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12 }}>
         <div style={{ fontSize: 22, fontWeight: 800, lineHeight: 1.2, color: SLATE }}>{tr('title')}</div>
-        <div style={{ fontSize: 14, color: '#94a3b8', fontWeight: 500, flexShrink: 0 }}>{tr('subtitle')}</div>
+        <div style={{ fontSize: 14, color: '#94a3b8', fontWeight: 500, flexShrink: 0 }}>
+          {diag.health_score != null ? `${shareT('dashboard.healthScore', { score: diag.health_score })} · ` : ''}
+          {tr('subtitle')}
+        </div>
       </div>
 
       {/* Hero:集中度(HHI) */}
@@ -142,8 +164,34 @@ export default function DiagnosticsShareCard({
         )}
       </div>
 
-      {/* 市场分布 */}
-      {markets.length > 0 && (
+      {/* 持仓结构分布（纯单市场）或市场分布 */}
+      {showHoldings ? (
+        <div style={{ marginTop: 16 }}>
+          <div style={{ fontSize: 13, fontWeight: 600, color: '#334155', marginBottom: 8 }}>{tr('holdingDistribution')}</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            {holdingBars.map(({ label, w }) => (
+              <div key={label}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
+                  <span style={{ color: '#475569' }}>{label}</span>
+                  <span style={{ color: SLATE, fontWeight: 700, fontVariantNumeric: 'tabular-nums' }}>
+                    {w.toFixed(0)}%
+                  </span>
+                </div>
+                <div style={{ height: 8, borderRadius: 999, background: '#e2e8f0', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      height: '100%',
+                      width: `${Math.min(100, w)}%`,
+                      borderRadius: 999,
+                      background: '#6366f1',
+                    }}
+                  />
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : markets.length > 0 && (
         <div style={{ marginTop: 16 }}>
           <div style={{ fontSize: 13, fontWeight: 600, color: '#334155', marginBottom: 8 }}>{tr('marketDistribution')}</div>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

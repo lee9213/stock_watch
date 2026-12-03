@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from src.platform.runtime.config import Settings
 from src.modules.strategy.strategy_engine import get_strategy_stats, list_strategy_signals
 from src.platform.ai.ai_failover import get_configured_failover_client
+from src.platform.marketdata.collectors.market_http import TTLCache
 from src.platform.persistence.database import get_db
 from src.platform.persistence.models import (
     AnalysisHistory,
@@ -406,27 +407,44 @@ class CurateRequest(BaseModel):
     model_id: int | None = None
 
 
+_CURATE_CACHE = TTLCache(default_ttl_sec=300.0, max_size=64)
+
+
+def _curate_cache_key(cands: list[CurateCandidate], model_id: int | None, english: bool) -> str:
+    """将候选事件归一化为粗粒度指纹：涨跌幅按 1% 分桶，避免盘中 0.01% 微小波动反复消耗 LLM Token。"""
+    parts = [f"lang={'en' if english else 'zh'}", f"m={model_id or 0}"]
+    for c in cands:
+        pct_bucket = "" if c.change_pct is None else str(round(c.change_pct))
+        parts.append(f"{c.type}|{c.symbol}|{c.name}|{pct_bucket}|{c.signal}")
+    return "\n".join(parts)
+
+
 @router.post("/curate")
 async def curate_today(req: CurateRequest, db: Session = Depends(get_db)):
-    """把首页候选事件交 AI 排序+精炼,返回 [{index, importance, why}];AI 失败按原序兜底。"""
+    """把首页候选事件交 AI 排序+精炼,返回 [{index, importance, why}];5 分钟内同结构命中缓存，AI 失败按原序兜底。"""
     cands = req.candidates[:20]
     if not cands:
         return {"items": []}
 
+    from src.platform.language import resolve_report_language
+
+    english = resolve_report_language(db) == "en-US"
+    ckey = _curate_cache_key(cands, req.model_id, english)
+    cached = _CURATE_CACHE.get(ckey)
+    if cached is not None:
+        return {"items": cached}
+
     listing = "\n".join(
-        f"{i}. [{c.type}] {c.name or c.symbol}"
+        f"{i + 1}. [{c.type}] {c.name or c.symbol}"
         + (f" {c.change_pct:+.2f}%" if c.change_pct is not None else "")
         + (f" {c.signal}" if c.signal else "")
         for i, c in enumerate(cands)
     )
-    from src.platform.language import resolve_report_language
-
-    english = resolve_report_language(db) == "en-US"
     system_prompt = (
         "You are a market-monitoring assistant. Rank the user's candidate events by importance, prioritizing triggered alerts, large moves in holdings, and portfolio risk. "
-        "Write the explanation in English even when an input description is Chinese. Output one item per line using: index|importance (integer 0-100)|one-sentence reason. Do not explain the format or invent facts."
+        "Write the explanation in English even when an input description is Chinese. Output one item per line using: index|importance (integer 0-100)|one-sentence reason, keeping the original 1-based index. Do not explain the format or invent facts."
         if english
-        else "你是盯盘助手。从用户今日候选事件里挑出最值得关注的,按重要度排序,重点关照:已触发的提醒、持仓的大幅异动、组合风险。只输出每条一行,格式: 序号|重要度(0-100整数)|一句话说明为什么值得看。不解释、不臆造。"
+        else "你是盯盘助手。从用户今日候选事件里挑出最值得关注的,按重要度排序,重点关照:已触发的提醒、持仓的大幅异动、组合风险。只输出每条一行,格式: 序号|重要度(0-100整数)|一句话说明为什么值得看（序号保持输入中的原始编号，从 1 开始）。不解释、不臆造。"
     )
     user_content = (
         f"Today's candidates (from this user's holdings, watchlist, alerts, and opportunities):\n{listing}"
@@ -434,21 +452,38 @@ async def curate_today(req: CurateRequest, db: Session = Depends(get_db)):
     )
 
     items: list[dict] = []
+    used_ai = False
     try:
-        content = await get_configured_failover_client(db, req.model_id).chat(
-            system_prompt, user_content, temperature=0.3
+        from src.platform.ai.ai_client import chat_fast
+
+        client = get_configured_failover_client(db, req.model_id)
+        content = await chat_fast(
+            client,
+            system_prompt,
+            user_content,
+            temperature=0.3,
+            scene="dashboard_curate",
         )
+        parsed_rows: list[tuple[int, int, str]] = []
         for line in (content or "").splitlines():
             parts = line.split("|")
             idx_raw = parts[0].strip().rstrip(".、) ")
             if len(parts) >= 3 and idx_raw.isdigit():
-                i = int(idx_raw)
-                if 0 <= i < len(cands):
-                    try:
-                        imp = int(re.sub(r"[^0-9]", "", parts[1]) or 0)
-                    except Exception:
-                        imp = 0
-                    items.append({"index": i, "importance": imp, "why": parts[2].strip()})
+                raw_i = int(idx_raw)
+                try:
+                    imp = int(re.sub(r"[^0-9]", "", parts[1]) or 0)
+                except Exception:
+                    imp = 0
+                parsed_rows.append((raw_i, imp, parts[2].strip()))
+        # 兼容模型按 1-based（预期）或 0-based 输出序号
+        has_zero = any(raw_i == 0 for raw_i, _, _ in parsed_rows)
+        seen_idx: set[int] = set()
+        for raw_i, imp, why in parsed_rows:
+            i = raw_i if has_zero else raw_i - 1
+            if 0 <= i < len(cands) and i not in seen_idx:
+                seen_idx.add(i)
+                items.append({"index": i, "importance": imp, "why": why})
+        used_ai = bool(items)
     except Exception as e:
         logger.debug(f"curate AI 失败,按原序兜底: {e}")
 
@@ -458,6 +493,8 @@ async def curate_today(req: CurateRequest, db: Session = Depends(get_db)):
             for i, c in enumerate(cands)
         ]
     items.sort(key=lambda x: x["importance"], reverse=True)
+    if used_ai:
+        _CURATE_CACHE.set(ckey, items)
     return {"items": items}
 
 

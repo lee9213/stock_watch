@@ -1,16 +1,21 @@
-"""组合 vs 基准对比(M2):超额收益 / 信息比率 / 相对回撤 + 归一化净值曲线。
+"""组合 vs 基准对比(M2):超额收益 / 信息比率 / 相对回撤 / 绝对回撤 / 波动率 / Beta / 高相关性检测 + 归一化净值曲线。
 
 净值序列由各持仓的日K(KlineCollector,带缓存)按**当前持仓量**重构 —— 近似假设
 区间内持仓不变(忽略区间内加减仓),用于"当前这篮子相对大盘"的对比视角。
-基准默认沪深300;指数需显式腾讯前缀(cn_symbol 会把 000300 误判成 sz)。
+基准默认沪深300;优先走四源 get_index_klines,异常时兜底腾讯。
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 
-from src.platform.marketdata.collectors.kline_collector import KlineCollector, KlineData
+from src.platform.marketdata.collectors.kline_collector import (
+    KlineCollector,
+    KlineData,
+    get_index_klines,
+)
 from src.platform.marketdata.collectors.market_http import market_get
 from src.platform.marketdata.models import MarketCode
 
@@ -57,6 +62,7 @@ def _parse_tencent_kline(text: str, tencent_sym: str) -> list[KlineData]:
                 continue
     return out
 
+
 # 常见指数 → (腾讯行情符号, 中文名);指数前缀特殊,不能走 cn_symbol 自动判断
 INDEX_TENCENT: dict[str, tuple[str, str]] = {
     "000300": ("sh000300", "沪深300"),
@@ -80,7 +86,7 @@ def compute_benchmark_metrics(
     *,
     annualize: int = _ANNUALIZE,
 ) -> dict | None:
-    """两条等长、按日期对齐的净值序列 → 对比指标 + 归一化曲线(归一到 100)。
+    """两条等长、按日期对齐的净值序列 → 对比指标 + 组合风控指标 + 归一化曲线(归一到 100)。
 
     无效(长度 <2 / 不等长 / 起点非正)返回 None。
     """
@@ -104,6 +110,24 @@ def compute_benchmark_metrics(
     std = var**0.5
     info_ratio = (mean_excess / std * (annualize**0.5)) if std > 0 else 0.0
 
+    # 组合自身风险：绝对最大回撤、年化波动率、相对基准 Beta、胜率
+    p_peak, port_max_dd = pnorm[0], 0.0
+    for pn in pnorm:
+        p_peak = max(p_peak, pn)
+        port_max_dd = min(port_max_dd, pn / p_peak - 1)
+
+    mean_rp = sum(rp) / len(rp)
+    var_rp = sum((x - mean_rp) ** 2 for x in rp) / len(rp)
+    ann_vol = (var_rp**0.5) * (annualize**0.5)
+
+    mean_rb = sum(rb) / len(rb)
+    var_rb = sum((x - mean_rb) ** 2 for x in rb) / len(rb)
+    cov_pb = sum((a - mean_rp) * (b - mean_rb) for a, b in zip(rp, rb)) / len(rp)
+    beta = round(cov_pb / var_rb, 2) if var_rb > 1e-12 else None
+
+    win_days = sum(1 for a, b in zip(rp, rb) if a > b)
+    win_rate = round(win_days / len(rp) * 100, 1)
+
     # 相对回撤:组合/基准 归一比值序列的最大回撤
     ratio = [pn / bn for pn, bn in zip(pnorm, bnorm)]
     peak, max_dd = ratio[0], 0.0
@@ -121,15 +145,27 @@ def compute_benchmark_metrics(
         "excess_return": round((port_return - bench_return) * 100, 2),
         "information_ratio": round(info_ratio, 2),
         "relative_drawdown": round(max_dd * 100, 2),
+        "portfolio_max_drawdown": round(port_max_dd * 100, 2),
+        "annualized_volatility": round(ann_vol * 100, 2),
+        "beta": beta,
+        "win_rate_vs_benchmark": win_rate,
         "curve": curve,
         "days": n,
     }
 
 
 def _fetch_benchmark_series(code: str, days: int) -> tuple[list[str], list[float]]:
-    """取基准指数日K → (dates, closes);失败返回 ([], [])。"""
+    """取基准指数日K → (dates, closes);优先四源 get_index_klines（同花顺/新浪/腾讯/东财），失败返回 ([], [])。"""
+    clean_code = str(code or DEFAULT_BENCHMARK).strip()
+    try:
+        bars = get_index_klines(clean_code, MarketCode.CN, days=max(2, int(days)))
+        if bars:
+            return [b.date for b in bars], [b.close for b in bars]
+    except Exception as e:
+        logger.warning("基准指数 %s 四源拉取异常，尝试兜底: %s", clean_code, e)
+
     tsym = INDEX_TENCENT.get(
-        code, (code if code.startswith(("sh", "sz")) else f"sh{code}", code)
+        clean_code, (clean_code if clean_code.startswith(("sh", "sz")) else f"sh{clean_code}", clean_code)
     )[0]
     text = market_get(
         _TENCENT_KLINE_URL,
@@ -147,6 +183,53 @@ def _fetch_benchmark_series(code: str, days: int) -> tuple[list[str], list[float
     return [b.date for b in bars], [b.close for b in bars]
 
 
+def _fetch_holdings_klines(holdings: list[dict], fetch) -> list[tuple[dict, list[KlineData], str]]:
+    """并发拉取全部持仓 K 线（<=1 只直接同步执行，>1 只并发提速）。"""
+    if len(holdings) <= 1:
+        out: list[tuple[dict, list[KlineData], str]] = []
+        for h in holdings:
+            bars = fetch(h["symbol"], h["market"]) or []
+            if bars:
+                out.append((h, bars, min(b.date for b in bars)))
+        return out
+
+    workers = min(6, len(holdings))
+    out = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [(h, pool.submit(fetch, h["symbol"], h["market"])) for h in holdings]
+        for h, fut in futures:
+            try:
+                bars = fut.result() or []
+            except Exception:
+                bars = []
+            if bars:
+                out.append((h, bars, min(b.date for b in bars)))
+    return out
+
+
+def _align_holding_window(
+    holding_series: list[tuple[dict, list[KlineData], str]],
+    bench_dates: list[str],
+) -> tuple[list[tuple[dict, list[KlineData], str]], list[str], list[str]]:
+    """统一对齐持仓与基准交易日窗口，剔除覆盖极差（坏源/新股）的单只持仓以免一票否决。
+
+    返回: (kept_series, excluded_symbols, aligned_dates)
+    """
+    if not holding_series or len(bench_dates) < 2:
+        return [], [], []
+    min_window = min(len(bench_dates), max(10, len(bench_dates) // 2))
+    floor_date = bench_dates[-min_window]
+    kept = [hs for hs in holding_series if hs[2] <= floor_date]
+    excluded = [hs[0]["symbol"] for hs in holding_series if hs[2] > floor_date]
+    if not kept:
+        return [], excluded, []
+    start_date = max(hs[2] for hs in kept)
+    dates = [d for d in bench_dates if d >= start_date]
+    if len(dates) < 2:
+        return [], excluded, []
+    return kept, excluded, dates
+
+
 def _ffill_closes(bars: list[KlineData], dates: list[str]) -> list[float]:
     """把持仓日K前向填充到给定(升序)交易日序列上。dates 均 >= bars 首日。"""
     series = sorted(((b.date, b.close) for b in bars), key=lambda x: x[0])
@@ -161,6 +244,62 @@ def _ffill_closes(bars: list[KlineData], dates: list[str]) -> list[float]:
     return out
 
 
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    n = len(xs)
+    if n < 15 or len(ys) != n:
+        return None
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    vx = sum((x - mx) ** 2 for x in xs)
+    vy = sum((y - my) ** 2 for y in ys)
+    if vx <= 1e-12 or vy <= 1e-12:
+        return None
+    cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    return cov / ((vx * vy) ** 0.5)
+
+
+def _compute_high_correlations(
+    kept_closes: list[tuple[dict, list[float]]],
+    *,
+    threshold: float = 0.75,
+    min_weight: float = 0.05,
+) -> list[dict]:
+    """基于已对齐的持仓收盘价计算两两日收益率相关系数，识别权重 >=5% 的高同向波动对（伪分散）。"""
+    if len(kept_closes) < 2:
+        return []
+    total_mv = sum(max(0.0, float(h.get("market_value") or 0.0)) for h, _ in kept_closes)
+    eligible: list[tuple[dict, list[float]]] = []
+    for h, closes in kept_closes:
+        if len(closes) < 16:
+            continue
+        if total_mv > 0 and float(h.get("market_value") or 0.0) / total_mv < min_weight:
+            continue
+        rets = [
+            (closes[i] / closes[i - 1] - 1.0) if closes[i - 1] > 0 else 0.0
+            for i in range(1, len(closes))
+        ]
+        eligible.append((h, rets))
+
+    pairs: list[dict] = []
+    for i in range(len(eligible)):
+        hi, ri = eligible[i]
+        for j in range(i + 1, len(eligible)):
+            hj, rj = eligible[j]
+            corr = _pearson(ri, rj)
+            if corr is not None and corr >= threshold:
+                pairs.append(
+                    {
+                        "symbol_a": hi["symbol"],
+                        "name_a": hi.get("name") or hi["symbol"],
+                        "symbol_b": hj["symbol"],
+                        "name_b": hj.get("name") or hj["symbol"],
+                        "corr": round(corr, 2),
+                    }
+                )
+    pairs.sort(key=lambda x: x["corr"], reverse=True)
+    return pairs[:3]
+
+
 def build_portfolio_benchmark(
     holdings: list[dict],
     *,
@@ -168,7 +307,7 @@ def build_portfolio_benchmark(
     benchmark_code: str = DEFAULT_BENCHMARK,
     kline_fetch=None,
 ) -> dict | None:
-    """holdings: [{symbol, market, quantity, fx}] → 基准对比结果(含归一化曲线)。
+    """holdings: [{symbol, market, quantity, fx}] → 基准对比结果(含归一化曲线 + 风控指标 + 高相关性)。
 
     kline_fetch(symbol, market) -> list[KlineData];默认用 KlineCollector(带缓存)。
     """
@@ -184,32 +323,16 @@ def build_portfolio_benchmark(
 
     fetch = kline_fetch or _default_fetch
 
-    holding_series = []
-    for h in holdings:
-        bars = fetch(h["symbol"], h["market"]) or []
-        if bars:
-            holding_series.append((h, bars, min(b.date for b in bars)))
-    if not holding_series:
-        return None
-
-    # 所有持仓都有数据的起点,避免早期持仓缺数导致 NAV 失真;
-    # 但覆盖极差的单只持仓(坏源/新股,只有最近 1-2 根)不许一票否决整个窗口:
-    # 保底窗口 = max(10, 基准天数一半),覆盖不到保底窗口起点的持仓剔除出 NAV(记入 excluded)。
-    min_window = max(10, len(bench_dates) // 2)
-    floor_date = bench_dates[-min_window] if len(bench_dates) >= min_window else bench_dates[0]
-    kept = [hs for hs in holding_series if hs[2] <= floor_date]
-    excluded = [hs[0]["symbol"] for hs in holding_series if hs[2] > floor_date]
-    if not kept:
-        return None
-
-    start_date = max(hs[2] for hs in kept)
-    dates = [d for d in bench_dates if d >= start_date]
-    if len(dates) < 2:
+    holding_series = _fetch_holdings_klines(holdings, fetch)
+    kept, excluded, dates = _align_holding_window(holding_series, bench_dates)
+    if not kept or len(dates) < 2:
         return None
 
     nav = [0.0] * len(dates)
+    kept_closes: list[tuple[dict, list[float]]] = []
     for h, bars, _ in kept:
         closes = _ffill_closes(bars, dates)
+        kept_closes.append((h, closes))
         qfx = float(h.get("quantity", 0)) * float(h.get("fx", 1.0))
         for k in range(len(dates)):
             nav[k] += closes[k] * qfx
@@ -223,6 +346,9 @@ def build_portfolio_benchmark(
         if excluded:
             # 覆盖不足被剔除的持仓(如坏源/新股),供上层展示"基于 N-x 只计算"
             metrics["excluded"] = excluded
+        high_corrs = _compute_high_correlations(kept_closes)
+        if high_corrs:
+            metrics["high_correlations"] = high_corrs
     return metrics
 
 
@@ -235,6 +361,7 @@ def build_attribution(
 ) -> list[dict]:
     """近 days 日各持仓对组合收益的贡献(weight×return),按贡献降序。
 
+    与 build_portfolio_benchmark 共享 _align_holding_window 兜底逻辑，防止单只新股/坏源拖垮归因窗口。
     contribution_i ≈ 起始权重_i × 区间收益_i;和≈组合收益。用于"谁拖累/贡献"。
     """
     bench_dates, _ = _fetch_benchmark_series(benchmark_code, days)
@@ -249,22 +376,14 @@ def build_attribution(
 
     fetch = kline_fetch or _default_fetch
 
-    series = []
-    for h in holdings:
-        bars = fetch(h["symbol"], h["market"]) or []
-        if bars:
-            series.append((h, bars, min(b.date for b in bars)))
-    if not series:
-        return []
-
-    start_date = max(s[2] for s in series)
-    dates = [d for d in bench_dates if d >= start_date]
-    if len(dates) < 2:
+    series = _fetch_holdings_klines(holdings, fetch)
+    kept, _, dates = _align_holding_window(series, bench_dates)
+    if not kept or len(dates) < 2:
         return []
 
     tmp = []
     nav_start = 0.0
-    for h, bars, _ in series:
+    for h, bars, _ in kept:
         closes = _ffill_closes(bars, dates)
         qfx = float(h.get("quantity", 0)) * float(h.get("fx", 1.0))
         v_start = closes[0] * qfx

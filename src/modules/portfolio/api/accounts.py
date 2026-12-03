@@ -1,5 +1,6 @@
 """账户和持仓管理 API"""
 import asyncio
+import json
 import logging
 import time
 import httpx
@@ -12,7 +13,7 @@ from pydantic import BaseModel
 from datetime import datetime, timedelta, timezone
 
 from src.platform.persistence.database import get_db
-from src.platform.persistence.models import Account, PriceAlertRule, Position, Stock
+from src.platform.persistence.models import Account, AppSettings, PriceAlertRule, Position, Stock
 from src.platform.marketdata.marketdata_client import md_quote_rows
 from src.platform.marketdata.collectors.market_http import TTLCache
 from src.platform.marketdata.models import MarketCode
@@ -566,7 +567,7 @@ _PORTFOLIO_RESULT_CACHE = TTLCache(default_ttl_sec=600.0)
 
 
 def _holdings_signature(db: Session) -> str:
-    """启用账户持仓的稳定指纹(stock_id + 合并后数量);仅查 DB,不拉行情/K 线。"""
+    """启用账户持仓的稳定指纹(stock_id + 合并后数量);仅查 DB,不拉行情/K 线，跳过零股残留。"""
     rows = (
         db.query(Position.stock_id, Position.quantity)
         .join(Account, Account.id == Position.account_id)
@@ -575,14 +576,57 @@ def _holdings_signature(db: Session) -> str:
     )
     agg: dict[int, float] = {}
     for sid, qty in rows:
-        agg[sid] = agg.get(sid, 0.0) + (qty or 0)
+        q = float(qty or 0.0)
+        if q <= 0:
+            continue
+        agg[sid] = agg.get(sid, 0.0) + q
     return ";".join(f"{sid}:{agg[sid]:g}" for sid in sorted(agg))
 
 
+def _ai_review_signature(db: Session) -> str:
+    """AI 体检报告过期指纹：覆盖持仓数量、成本价与启用账户可用资金，跳过零股残留。"""
+    rows = (
+        db.query(Position.stock_id, Position.quantity, Position.cost_price)
+        .join(Account, Account.id == Position.account_id)
+        .filter(Account.enabled == True)  # noqa: E712
+        .all()
+    )
+    agg: dict[int, list[float]] = {}
+    for sid, qty, cp in rows:
+        q = float(qty or 0.0)
+        if q <= 0:
+            continue
+        c = float(cp or 0.0)
+        if sid in agg:
+            agg[sid][0] += q
+            agg[sid][1] += q * c
+        else:
+            agg[sid] = [q, q * c]
+    if not agg:
+        return ""
+    parts = [
+        f"{sid}:{q:g}:{(cost_sum / q) if q > 0 else 0:.3f}"
+        for sid, (q, cost_sum) in sorted(agg.items())
+    ]
+    cash = float(
+        db.query(func.sum(Account.available_funds))
+        .filter(Account.enabled == True)  # noqa: E712
+        .scalar()
+        or 0.0
+    )
+    parts.append(f"cash:{round(cash, 2):g}")
+    return ";".join(parts)
+
+
 def _gather_holdings(db: Session) -> list[dict]:
-    """汇总所有启用账户的真实持仓为统一列表(CNY 市值/浮盈 + fx),多账户同股合并。"""
+    """汇总所有启用账户的真实持仓为统一列表(CNY 市值/浮盈 + fx),多账户同股合并，跳过零股残留。"""
     accounts = db.query(Account).filter(Account.enabled == True).all()  # noqa: E712
-    stock_ids = {p.stock_id for acc in accounts for p in acc.positions}
+    stock_ids = {
+        p.stock_id
+        for acc in accounts
+        for p in acc.positions
+        if (p.quantity or 0) > 0
+    }
     stocks = db.query(Stock).filter(Stock.id.in_(stock_ids)).all() if stock_ids else []
     stock_map = {s.id: s for s in stocks}
     quotes = _fetch_quotes_for_stocks(stocks) if stocks else {}
@@ -591,6 +635,8 @@ def _gather_holdings(db: Session) -> list[dict]:
     seen: dict[tuple[str, str], dict] = {}
     for acc in accounts:
         for pos in acc.positions:
+            if (pos.quantity or 0) <= 0:
+                continue
             stock = stock_map.get(pos.stock_id)
             if not stock:
                 continue
@@ -603,7 +649,11 @@ def _gather_holdings(db: Session) -> list[dict]:
             key = (stock.market, stock.symbol)
             if key in seen:  # 多账户同一标的合并
                 h = seen[key]
-                h["quantity"] += pos.quantity
+                old_qty = h["quantity"]
+                new_qty = old_qty + pos.quantity
+                if new_qty > 0:
+                    h["cost_price"] = (h["cost_price"] * old_qty + pos.cost_price * pos.quantity) / new_qty
+                h["quantity"] = new_qty
                 h["market_value"] += mv_cny
                 h["unrealized_pnl"] += pnl_cny
             else:
@@ -611,7 +661,10 @@ def _gather_holdings(db: Session) -> list[dict]:
                     "symbol": stock.symbol,
                     "market": stock.market,
                     "name": stock.name,
+                    "asset_type": getattr(stock, "asset_type", None) or "stock",
                     "quantity": pos.quantity,
+                    "cost_price": pos.cost_price,
+                    "current_price": price,
                     "fx": rate,
                     "market_value": mv_cny,
                     "unrealized_pnl": pnl_cny,
@@ -622,12 +675,24 @@ def _gather_holdings(db: Session) -> list[dict]:
     return out
 
 
+_PORTFOLIO_AI_REVIEW_KEY = "portfolio_ai_review_latest"
+
+
 @router.get("/portfolio/diagnostics")
 def portfolio_diagnostics(db: Session = Depends(get_db)):
-    """真实持仓组合诊断:集中度(HHI)/最大单仓/市场分布/风险提示(只读)。"""
+    """真实持仓组合诊断:集中度(HHI)/最大单仓/持仓与行业分布/异常成本/仓位敞口联动健康分(只读)。"""
     from src.modules.portfolio.portfolio_diagnostics import diagnose_positions
 
-    return diagnose_positions(_gather_holdings(db))
+    holdings = _gather_holdings(db)
+    mv = sum(max(0.0, float(h.get("market_value") or 0.0)) for h in holdings)
+    totals = _gather_account_totals(db, market_value=mv)
+    diag = diagnose_positions(
+        holdings,
+        check_market_concentration=False,
+        equity_ratio=totals["equity_ratio"],
+    )
+    diag["account_totals"] = totals
+    return diag
 
 
 @router.get("/portfolio/benchmark")
@@ -756,29 +821,64 @@ def _gather_account_totals(db: Session, *, market_value: float) -> dict:
     }
 
 
-def _prepare_portfolio_review(model_id, bind):
+def _prepare_portfolio_review(
+    model_id,
+    bind,
+    *,
+    days: int = 60,
+    benchmark: str = "000300",
+):
     """Own the session and all blocking market-data work in the worker."""
     with Session(bind) as db:
-        from src.modules.portfolio.portfolio_benchmark import build_attribution, build_portfolio_benchmark
+        from src.modules.portfolio.portfolio_benchmark import (
+            DEFAULT_BENCHMARK,
+            build_attribution,
+            build_portfolio_benchmark,
+        )
         from src.modules.portfolio.portfolio_diagnostics import diagnose_positions
         from src.platform.ai.ai_failover import get_configured_failover_client
         from src.platform.language import resolve_report_language
+
+        days = max(20, min(int(days), 250))
+        bcode = benchmark or DEFAULT_BENCHMARK
 
         holdings = _gather_holdings(db)
         if not holdings:
             return {"empty": True, "reason": "no_holdings"}
 
-        diag = diagnose_positions(holdings)
-        totals = _gather_account_totals(db, market_value=diag["total_market_value"])
-        bench = build_portfolio_benchmark(holdings, days=60) or {}
-        attr = build_attribution(holdings, days=60)
+        mv = sum(max(0.0, float(h.get("market_value") or 0.0)) for h in holdings)
+        totals = _gather_account_totals(db, market_value=mv)
+        diag = diagnose_positions(
+            holdings,
+            check_market_concentration=False,
+            equity_ratio=totals["equity_ratio"],
+        )
+
+        # 复用基准/归因缓存（仅在 DB 有真实持仓指纹时启用，避免覆盖空仓测试桩）
+        sig = _holdings_signature(db)
+        bench_ckey = f"bench:{days}:{bcode}:{sig}" if sig else ""
+        bench = (_PORTFOLIO_RESULT_CACHE.get(bench_ckey) if bench_ckey else None)
+        if bench is None:
+            bench = build_portfolio_benchmark(holdings, days=days, benchmark_code=bcode) or {}
+            if bench_ckey and bench:
+                _PORTFOLIO_RESULT_CACHE.set(bench_ckey, bench)
+
+        attr_ckey = f"attr:{days}:{bcode}:{sig}" if sig else ""
+        attr_cached = (_PORTFOLIO_RESULT_CACHE.get(attr_ckey) if attr_ckey else None)
+        if attr_cached is not None:
+            attr = attr_cached.get("items") or []
+        else:
+            attr = build_attribution(holdings, days=days, benchmark_code=bcode)
+            if attr_ckey and attr:
+                _PORTFOLIO_RESULT_CACHE.set(attr_ckey, {"items": attr})
+
         top = attr[:3]
         worst = list(reversed(attr[-3:])) if len(attr) > 3 else []
 
         english = resolve_report_language(db) == "en-US"
         lines = (
             [
-                f"{diag['position_count']} holdings; market value {diag['total_market_value']:.0f} CNY; unrealized P&L {diag['total_unrealized_pnl']:.0f} CNY",
+                f"{diag['position_count']} holdings; market value {diag['total_market_value']:.0f} CNY; unrealized P&L {diag['total_unrealized_pnl']:.0f} CNY; health score {diag.get('health_score', '--')}/100",
                 f"Concentration within invested capital: HHI {diag['hhi']}; largest position {diag['max_weight'] * 100:.0f}%",
                 f"Total assets across enabled accounts: {totals['total_assets']:.0f} CNY (cash/available funds {totals['available_funds']:.0f} CNY)",
                 (f"Total-asset exposure: equities are {totals['equity_ratio'] * 100:.1f}% of total assets"
@@ -786,24 +886,65 @@ def _prepare_portfolio_review(model_id, bind):
             ]
             if english
             else [
-                f"持仓 {diag['position_count']} 只,总市值 {diag['total_market_value']:.0f},浮盈 {diag['total_unrealized_pnl']:.0f}",
+                f"持仓 {diag['position_count']} 只,总市值 {diag['total_market_value']:.0f},浮盈 {diag['total_unrealized_pnl']:.0f},健康分 {diag.get('health_score', '--')}/100",
                 f"持仓内部集中度 HHI {diag['hhi']},最大单仓占已投资金额 {diag['max_weight'] * 100:.0f}%",
                 f"启用账户总资产 {totals['total_assets']:.0f} CNY（现金/可用资金 {totals['available_funds']:.0f} CNY）",
                 (f"总资产敞口：权益类仓位占总资产 {totals['equity_ratio'] * 100:.1f}%"
                  if totals['equity_ratio'] is not None else "总资产敞口：总资产非正，比例不可计算"),
             ]
         )
+
+        # 逐只持仓明细（含权重/行业/盈亏%），让 AI 给出具体到标的的调仓建议
+        pw_list = diag.get("position_weights") or []
+        if pw_list:
+            detail_items = []
+            for p in pw_list[:8]:
+                pnl_str = f"{p['pnl_pct']:+.1f}%" if p.get("pnl_pct") is not None else "--"
+                sec = p.get("sector") or ""
+                detail_items.append(
+                    f"{p['name']}({p['symbol']}, {sec}, weight {p['weight'] * 100:.1f}%, P&L {pnl_str})"
+                    if english
+                    else f"{p['name']}({p['symbol']}, {sec}, 占比{p['weight'] * 100:.1f}%, 盈亏{pnl_str})"
+                )
+            lines.append(("Position breakdown: " if english else "逐只持仓明细:") + "; ".join(detail_items))
+
         if bench.get("excess_return") is not None:
             label = bench.get("benchmark_code") or bench.get("benchmark_label", "benchmark" if english else "基准")
+            risk_parts = []
+            if bench.get("portfolio_max_drawdown") is not None:
+                risk_parts.append(
+                    f"portfolio max drawdown {bench['portfolio_max_drawdown']}%"
+                    if english else f"组合最大回撤 {bench['portfolio_max_drawdown']}%"
+                )
+            if bench.get("annualized_volatility") is not None:
+                risk_parts.append(
+                    f"annualized vol {bench['annualized_volatility']}%"
+                    if english else f"年化波动率 {bench['annualized_volatility']}%"
+                )
+            if bench.get("beta") is not None:
+                risk_parts.append(f"Beta {bench['beta']}")
+            risk_tail = ("; " + ", ".join(risk_parts)) if risk_parts else ""
             lines.append(
-                (f"Last 60 days vs {label}: excess return {bench['excess_return']}% "
+                (f"Last {days} days vs {label}: excess return {bench['excess_return']}% "
                  f"(portfolio {bench.get('portfolio_return')}% / benchmark {bench.get('benchmark_return')}%); "
-                 f"relative drawdown {bench.get('relative_drawdown')}%")
+                 f"relative drawdown {bench.get('relative_drawdown')}%{risk_tail}")
                 if english
-                else f"近60日 vs {label}:超额 {bench['excess_return']}%"
+                else f"近{days}日 vs {label}:超额 {bench['excess_return']}%"
                      f"(组合 {bench.get('portfolio_return')}% / 基准 {bench.get('benchmark_return')}%),"
-                     f"相对回撤 {bench.get('relative_drawdown')}%"
+                     f"相对回撤 {bench.get('relative_drawdown')}%{risk_tail}"
             )
+
+        high_corrs = bench.get("high_correlations") or []
+        if high_corrs:
+            corr_desc = ", ".join(
+                f"{c['name_a']}/{c['name_b']}({c['corr']:.2f})" for c in high_corrs
+            )
+            lines.append(
+                f"High co-movement pairs (pseudo-diversification risk): {corr_desc}"
+                if english
+                else f"高相关性同向波动持仓（伪分散风险）: {corr_desc}"
+            )
+
         if diag.get("by_market"):
             prefix = "Market distribution within holdings (CNY): " if english else "持仓内部市场分布（市值 CNY）:"
             lines.append(prefix + ", ".join(f"{k} {v:.0f}" for k, v in diag["by_market"].items()))
@@ -820,6 +961,16 @@ def _prepare_portfolio_review(model_id, bind):
                         localized_alerts.append(f"only {detail.get('count')} holdings")
                     elif detail.get("code") == "market_concentration":
                         localized_alerts.append(f"{detail.get('market')} exposure is {detail.get('weight')}%")
+                    elif detail.get("code") == "sector_concentration":
+                        localized_alerts.append(f"{detail.get('sector')} sector weight is {detail.get('weight')}%")
+                    elif detail.get("code") == "cost_anomaly":
+                        localized_alerts.append(
+                            f"{detail.get('name')} cost price ({detail.get('cost_price')}) deviates sharply from current price ({detail.get('current_price')})"
+                        )
+                    elif detail.get("code") == "diluted_cost_stub":
+                        localized_alerts.append(
+                            f"{detail.get('name')} is a tiny stub position (value {detail.get('market_value')}) with broker-diluted cost ({detail.get('cost_price')}) from prior realized P&L — not an input error"
+                        )
                 lines.append("Risk flags: " + "; ".join(localized_alerts))
             else:
                 lines.append("风险提示:" + "; ".join(diag["alerts"]))
@@ -830,9 +981,9 @@ def _prepare_portfolio_review(model_id, bind):
 
         system_prompt = (
             (
-                "You are a prudent portfolio adviser. Based on the supplied diagnostics, benchmark comparison, and attribution, write a concise health check and 2-3 actionable rebalancing suggestions in English. Distinguish concentration within invested capital from equity exposure relative to total assets. Never describe total-asset exposure using the within-holdings concentration percentage. Cash is the recorded available balance and is not broker-verified. If total assets are not positive, do not invent an exposure ratio. This is read-only analysis: do not place orders or promise returns. Use exactly this structure:\nHealth check: one-sentence summary\nSuggestions:\n- 2-3 concrete actions\nRisk: the largest risk in one sentence"
+                "You are a prudent portfolio adviser. Based on the supplied diagnostics, position breakdown, benchmark comparison, risk metrics, and attribution, write a concise health check and 2-3 actionable rebalancing suggestions in English. Distinguish concentration within invested capital from equity exposure relative to total assets. Never describe total-asset exposure using the within-holdings concentration percentage. Cash is the recorded available balance and is not broker-verified. If total assets are not positive, do not invent an exposure ratio. This is read-only analysis: do not place orders or promise returns. Use exactly this structure:\nHealth check: one-sentence summary\nSuggestions:\n- 2-3 concrete actions\nRisk: the largest risk in one sentence"
                 if english
-                else "你是稳健的组合顾问。基于给定的组合诊断/基准对比/个股归因,给一段简短体检 + 可执行调仓建议,"
+                else "你是稳健的组合顾问。基于给定的组合诊断/逐只持仓明细/基准对比/风险指标/个股归因,给一段简短体检 + 可执行调仓建议,"
                      "务必区分持仓内部集中度（已投资金额中的分布）和相对总资产的实际权益敞口。"
                      "不得用持仓内部的集中度百分比形容总资产敞口。现金按启用账户已录入的可用资金计算，未核验券商余额。"
                      "总资产非正时不得编造敞口比例；输出必须包含‘持仓内部集中度’和‘总资产敞口’两项。"
@@ -840,18 +991,98 @@ def _prepare_portfolio_review(model_id, bind):
             )
         )
         user_content = ("Portfolio overview:\n" if english else "组合概况:\n") + "\n".join(lines)
-        return {"client": get_configured_failover_client(db, model_id), "system_prompt": system_prompt,
-                "user_content": user_content, "result": {"top": top, "worst": worst, "diagnostics": diag, "benchmark": bench, "account_totals": totals}}
+        return {
+            "client": get_configured_failover_client(db, model_id),
+            "system_prompt": system_prompt,
+            "user_content": user_content,
+            "meta": {
+                "days": days,
+                "benchmark_code": bench.get("benchmark_code") or bcode,
+                "benchmark_label": bench.get("benchmark_label") or bcode,
+                "signature": _ai_review_signature(db),
+            },
+            "result": {
+                "top": top,
+                "worst": worst,
+                "diagnostics": diag,
+                "benchmark": bench,
+                "account_totals": totals,
+            },
+        }
+
+
+def _save_latest_ai_review(bind, payload: dict) -> None:
+    """持久化最近一次 AI 体检报告至 AppSettings（容错，不影响主流程）。"""
+    try:
+        with Session(bind) as db:
+            raw = json.dumps(payload, ensure_ascii=False)
+            row = db.query(AppSettings).filter(AppSettings.key == _PORTFOLIO_AI_REVIEW_KEY).first()
+            if row:
+                row.value = raw
+            else:
+                db.add(
+                    AppSettings(
+                        key=_PORTFOLIO_AI_REVIEW_KEY,
+                        value=raw,
+                        description="最近一次组合 AI 体检报告缓存",
+                    )
+                )
+            db.commit()
+    except Exception:
+        logger.debug("保存最近一次 AI 体检报告失败", exc_info=True)
+
+
+@router.get("/portfolio/ai-review/latest")
+def get_latest_portfolio_ai_review(db: Session = Depends(get_db)):
+    """读取最近一次生成的 AI 体检报告，避免刷新页面丢失。"""
+    row = db.query(AppSettings).filter(AppSettings.key == _PORTFOLIO_AI_REVIEW_KEY).first()
+    if not row or not row.value:
+        return {"empty": True}
+    try:
+        data = json.loads(row.value)
+    except Exception:
+        return {"empty": True}
+    if not isinstance(data, dict) or not data.get("content"):
+        return {"empty": True}
+    cur_sig = _ai_review_signature(db)
+    saved_sig = data.get("signature") or ""
+    data["stale"] = bool(cur_sig and saved_sig and cur_sig != saved_sig)
+    return data
 
 
 @router.post("/portfolio/ai-review")
-async def portfolio_ai_review(model_id: int | None = None, db: Session = Depends(get_db)):
-    prepared = await asyncio.to_thread(_prepare_portfolio_review, model_id, db.get_bind())
+async def portfolio_ai_review(
+    model_id: int | None = None,
+    days: int = 60,
+    benchmark: str = "000300",
+    db: Session = Depends(get_db),
+):
+    bind = db.get_bind()
+    prepared = await asyncio.to_thread(
+        _prepare_portfolio_review, model_id, bind, days=days, benchmark=benchmark
+    )
     if prepared.get("empty"):
         return prepared
     try:
-        content = await prepared["client"].chat(prepared["system_prompt"], prepared["user_content"], temperature=0.3)
+        from src.platform.ai.usage_recorder import llm_usage_context
+
+        with llm_usage_context(scene="portfolio_ai_review"):
+            content = await prepared["client"].chat(
+                prepared["system_prompt"], prepared["user_content"], temperature=0.3
+            )
     except Exception as e:
         logger.exception("AI 体检失败")
         raise ai_api_error(e) from e
-    return {"content": content, **prepared["result"]}
+    created_at = datetime.now(timezone.utc).isoformat()
+    meta = prepared.get("meta") or {}
+    saved_record = {
+        "content": content,
+        "created_at": created_at,
+        "days": meta.get("days", days),
+        "benchmark_code": meta.get("benchmark_code", benchmark),
+        "benchmark_label": meta.get("benchmark_label", benchmark),
+        "signature": meta.get("signature", ""),
+        "stale": False,
+    }
+    await asyncio.to_thread(_save_latest_ai_review, bind, saved_record)
+    return {**saved_record, **prepared["result"]}

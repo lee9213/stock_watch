@@ -14,6 +14,11 @@ from src.platform.marketdata.models import StockData
 
 logger = logging.getLogger(__name__)
 
+_SUPPORTED_QUOTE_PROVIDERS = frozenset({"tencent", "eastmoney", "ths"})
+_SUPPORTED_KLINE_PROVIDERS = frozenset({"ths", "baidu", "tencent", "eastmoney"})
+_SUPPORTED_CAPITAL_FLOW_PROVIDERS = frozenset({"sina", "eastmoney"})
+_SIGNAL_PACK_CONCURRENCY = 4
+
 
 @dataclass(frozen=True)
 class PositionSnapshot:
@@ -168,17 +173,12 @@ class SignalPackBuilder:
                         self._quote_cache[(market, sym)] = None
                         self._quote_source_cache[(market, sym)] = "disabled"
                 else:
+                    supported = [
+                        p for p, _ in quote_providers if p in _SUPPORTED_QUOTE_PROVIDERS
+                    ]
                     remaining = set(missing)
-                    for provider, cfg in quote_providers:
-                        if not remaining:
-                            break
+                    if supported:
                         try:
-                            if provider != "tencent":
-                                logger.info(
-                                    f"SignalPack quote 未支持 provider={provider}，跳过"
-                                )
-                                continue
-
                             stocks = await asyncio.to_thread(
                                 md_stock_data, sorted(remaining), market.value
                             )
@@ -188,13 +188,19 @@ class SignalPackBuilder:
                                 if not sd:
                                     continue
                                 self._quote_cache[(market, sym)] = sd
-                                self._quote_source_cache[(market, sym)] = provider
+                                self._quote_source_cache[(market, sym)] = (
+                                    getattr(sd, "source", "") or supported[0]
+                                )
                                 remaining.discard(sym)
                         except Exception as e:
                             logger.warning(
-                                f"SignalPack quotes 采集失败({market.value},{provider}): {e}"
+                                f"SignalPack quotes 采集失败({market.value}): {e}"
                             )
-                            continue
+                    else:
+                        logger.info(
+                            "SignalPack quote 无可用支持 provider（配置=%s），跳过",
+                            [p for p, _ in quote_providers],
+                        )
 
                     for sym in remaining:
                         self._quote_cache[(market, sym)] = None
@@ -210,38 +216,47 @@ class SignalPackBuilder:
                 ):
                     self._quote_source_cache[(market, sym)] = "cache"
 
-        # 2) Technical
+        # 2) Technical（多只股票并发拉取，底层 KlineCollector 自动按 DB 优先级多源故障转移）
         tech_map: dict[str, dict | None] = {}
         if include_technical:
+            supported_kline = [
+                p for p, _ in kline_providers if p in _SUPPORTED_KLINE_PROVIDERS
+            ]
+            to_fetch_tech: list[tuple[str, MarketCode]] = []
             for sym, market, _ in symbols:
                 key = (market, sym)
                 if key not in self._tech_cache:
                     if kline_disabled:
                         self._tech_cache[key] = {"error": "K线数据源已禁用"}
                         self._tech_source_cache[key] = "disabled"
+                    elif not supported_kline:
+                        self._tech_cache[key] = {"error": "无可用K线数据源"}
+                        self._tech_source_cache[key] = "unavailable"
                     else:
-                        last_err = None
-                        for provider, cfg in kline_providers:
-                            try:
-                                if provider == "tencent":
-                                    collector = KlineCollector(market)
-                                else:
-                                    logger.info(
-                                        f"SignalPack kline 未支持 provider={provider}，跳过"
-                                    )
-                                    continue
-                                self._tech_cache[key] = await asyncio.to_thread(collector.get_kline_summary, sym)
-                                self._tech_source_cache[key] = provider
-                                last_err = None
-                                break
-                            except Exception as e:
-                                last_err = e
-                                continue
-                        if key not in self._tech_cache:
-                            self._tech_cache[key] = {
-                                "error": str(last_err) if last_err else "获取K线失败"
-                            }
+                        to_fetch_tech.append((sym, market))
+
+            if to_fetch_tech:
+                sem = asyncio.Semaphore(_SIGNAL_PACK_CONCURRENCY)
+
+                async def _fetch_one_tech(sym: str, market: MarketCode) -> None:
+                    key = (market, sym)
+                    async with sem:
+                        try:
+                            collector = KlineCollector(market)
+                            self._tech_cache[key] = await asyncio.to_thread(
+                                collector.get_kline_summary, sym
+                            )
+                            self._tech_source_cache[key] = supported_kline[0]
+                        except Exception as e:
+                            self._tech_cache[key] = {"error": str(e) or "获取K线失败"}
                             self._tech_source_cache.setdefault(key, "unavailable")
+
+                await asyncio.gather(
+                    *(_fetch_one_tech(sym, market) for sym, market in to_fetch_tech)
+                )
+
+            for sym, market, _ in symbols:
+                key = (market, sym)
                 tech_map[sym] = self._tech_cache[key]
                 if key in self._tech_cache and key not in self._tech_source_cache:
                     self._tech_source_cache[key] = "cache"
@@ -293,46 +308,53 @@ class SignalPackBuilder:
                         self._flow_source_cache[key] = "disabled"
                         flow_map[sym] = self._flow_cache[key]
                 else:
+                    supported_flow = [
+                        p for p, _ in flow_providers if p in _SUPPORTED_CAPITAL_FLOW_PROVIDERS
+                    ]
                     try:
                         from src.platform.marketdata.collectors.capital_flow_collector import (
                             CapitalFlowCollector,
                         )
 
                         collector = CapitalFlowCollector(MarketCode.CN)
+                        to_fetch_flow: list[str] = []
                         for sym in cn_symbols:
                             key = (MarketCode.CN, sym)
-                            if key in self._flow_cache:
-                                flow_map[sym] = self._flow_cache[key]
-                                if key not in self._flow_source_cache:
-                                    self._flow_source_cache[key] = "cache"
-                                continue
-
-                            last_err = None
-                            for provider, cfg in flow_providers:
-                                try:
-                                    if provider != "eastmoney":
-                                        logger.info(
-                                            f"SignalPack capital_flow 未支持 provider={provider}，跳过"
-                                        )
-                                        continue
-                                    self._flow_cache[key] = (
-                                        await asyncio.to_thread(collector.get_capital_flow_summary, sym)
-                                    )
-                                    self._flow_source_cache[key] = provider
-                                    last_err = None
-                                    break
-                                except Exception as e:
-                                    last_err = e
-                                    continue
-
                             if key not in self._flow_cache:
-                                self._flow_cache[key] = {
-                                    "error": str(last_err)
-                                    if last_err
-                                    else "获取资金流向失败"
-                                }
-                                self._flow_source_cache.setdefault(key, "unavailable")
+                                if not supported_flow:
+                                    self._flow_cache[key] = {"error": "无可用资金流向数据源"}
+                                    self._flow_source_cache[key] = "unavailable"
+                                else:
+                                    to_fetch_flow.append(sym)
+
+                        if to_fetch_flow:
+                            sem = asyncio.Semaphore(_SIGNAL_PACK_CONCURRENCY)
+
+                            async def _fetch_one_flow(sym: str) -> None:
+                                key = (MarketCode.CN, sym)
+                                async with sem:
+                                    try:
+                                        self._flow_cache[key] = await asyncio.to_thread(
+                                            collector.get_capital_flow_summary, sym
+                                        )
+                                        self._flow_source_cache[key] = supported_flow[0]
+                                    except Exception as e:
+                                        self._flow_cache[key] = {
+                                            "error": str(e) or "获取资金流向失败"
+                                        }
+                                        self._flow_source_cache.setdefault(
+                                            key, "unavailable"
+                                        )
+
+                            await asyncio.gather(
+                                *(_fetch_one_flow(sym) for sym in to_fetch_flow)
+                            )
+
+                        for sym in cn_symbols:
+                            key = (MarketCode.CN, sym)
                             flow_map[sym] = self._flow_cache[key]
+                            if key not in self._flow_source_cache:
+                                self._flow_source_cache[key] = "cache"
                     except Exception as e:
                         logger.warning(f"SignalPack capital_flow 采集失败: {e}")
 

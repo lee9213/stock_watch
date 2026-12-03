@@ -268,8 +268,11 @@ async def add_position_eval(req: AddPositionEvalRequest, db: Session = Depends(g
     )
 
     try:
+        from src.platform.ai.usage_recorder import llm_usage_context
+
         client = get_configured_failover_client(db, req.model_id)
-        content = await client.chat(system_prompt, user_content, temperature=0.3)
+        with llm_usage_context(scene="position_eval"):
+            content = await client.chat(system_prompt, user_content, temperature=0.3)
     except Exception as exc:
         logger.warning("AI 加仓评估失败: %s", exc)
         raise ai_api_error(exc) from exc
@@ -357,8 +360,15 @@ async def announcement_eval(req: AnnouncementEvalRequest, db: Session = Depends(
     )
     user_content = f"标的 {name}({market}:{req.symbol}) 近期公告:\n{listing}"
     try:
-        content = await get_configured_failover_client(db, req.model_id).chat(
-            system_prompt, user_content, temperature=0.2
+        from src.platform.ai.ai_client import chat_fast
+
+        client = get_configured_failover_client(db, req.model_id)
+        content = await chat_fast(
+            client,
+            system_prompt,
+            user_content,
+            temperature=0.2,
+            scene="announcement_eval",
         )
     except Exception as exc:
         logger.warning("AI 公告解读失败: %s", exc)

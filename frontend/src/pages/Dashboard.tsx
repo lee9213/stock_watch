@@ -28,7 +28,8 @@ import { useTranslation } from 'react-i18next'
 import DiscoveryPanel from '@/components/DiscoveryPanel'
 import Sparkline from '@/components/Sparkline'
 import BenchChart from '@/components/BenchChart'
-import { formatNumber } from '@/i18n/format'
+import { useIntradayAutoRefresh } from '@/hooks/use-intraday-auto-refresh'
+import { formatDate, formatNumber } from '@/i18n/format'
 import { marketSignTextClass } from '@/lib/market-colors'
 
 // 弹窗和图片生成代码只在用户打开时下载，不参与首页首屏加载。
@@ -79,11 +80,58 @@ const MARKET_BAR_CLS: Record<string, string> = {
   CN: 'bg-primary',
 }
 
+// 持仓分布 stacked 条配色（前 4 大持仓 + 其余汇总）
+const HOLDING_BAR_CLS = [
+  'bg-primary',
+  'bg-indigo-500',
+  'bg-sky-500',
+  'bg-violet-500',
+  'bg-muted-foreground/40',
+]
+
+const BENCHMARK_OPTIONS = [
+  { code: '000300', key: 'csi300' },
+  { code: '399006', key: 'chinext' },
+  { code: '000001', key: 'sseComposite' },
+  { code: '000905', key: 'csi500' },
+] as const
+
+const BENCHMARK_DAYS_OPTIONS = [20, 60, 120, 250] as const
+
+const HEALTH_PREF_KEY = 'panwatch_dashboard_health_prefs'
+
+function readHealthPrefs(): { benchCode: string; benchDays: number; distTab: 'holding' | 'sector' | 'asset' } {
+  const fallback = { benchCode: '000300', benchDays: 60, distTab: 'holding' as const }
+  try {
+    const raw = localStorage.getItem(HEALTH_PREF_KEY)
+    if (!raw) return fallback
+    const parsed = JSON.parse(raw)
+    const validCodes = new Set<string>(BENCHMARK_OPTIONS.map((o) => o.code))
+    const validDays = new Set<number>(BENCHMARK_DAYS_OPTIONS)
+    const validTabs = new Set(['holding', 'sector', 'asset'])
+    return {
+      benchCode: validCodes.has(parsed?.benchCode) ? parsed.benchCode : fallback.benchCode,
+      benchDays: validDays.has(Number(parsed?.benchDays)) ? Number(parsed.benchDays) : fallback.benchDays,
+      distTab: validTabs.has(parsed?.distTab) ? parsed.distTab : fallback.distTab,
+    }
+  } catch {
+    return fallback
+  }
+}
+
+function saveHealthPrefs(next: { benchCode: string; benchDays: number; distTab: 'holding' | 'sector' | 'asset' }) {
+  try {
+    localStorage.setItem(HEALTH_PREF_KEY, JSON.stringify(next))
+  } catch { /* ignore storage quota/privacy errors */ }
+}
+
 const INDEX_TRANSLATION_KEYS: Record<string, string> = {
   '000001': 'sseComposite',
   '399001': 'szseComponent',
   '399006': 'chinext',
   '000300': 'csi300',
+  '000905': 'csi500',
+  '000016': 'sse50',
 }
 
 export default function DashboardPage() {
@@ -95,18 +143,27 @@ export default function DashboardPage() {
   const [opportunitiesLoading, setOpportunitiesLoading] = useState(true)
   const loadId = useRef(0)
   const benchLoadId = useRef(0)
+  const attrLoadId = useRef(0)
   const [indices, setIndices] = useState<DashboardMarketIndex[]>([])
   const [monitorSnapshot, setMonitorSnapshot] = useState<DashboardMonitorStock[]>([])
   const [overview, setOverview] = useState<DashboardOverviewResponse | null>(null)
   const [diag, setDiag] = useState<PortfolioDiagnostics | null>(null)
+  const [initPrefs] = useState(readHealthPrefs)
+  const [benchCode, setBenchCode] = useState<string>(initPrefs.benchCode)
+  const [benchDays, setBenchDays] = useState<number>(initPrefs.benchDays)
+  const benchPrefRef = useRef({ code: initPrefs.benchCode, days: initPrefs.benchDays })
   const [bench, setBench] = useState<PortfolioBenchmark | null>(null)
   const [benchState, setBenchState] = useState<'loading' | 'ready' | 'empty' | 'error'>('loading')
+  const [distTab, setDistTab] = useState<'holding' | 'sector' | 'asset'>(initPrefs.distTab)
+  const [scoreDetailOpen, setScoreDetailOpen] = useState(false)
+  const [showAllAttribution, setShowAllAttribution] = useState(false)
   const [oppFallback, setOppFallback] = useState<StrategySignalItem[]>([])
   const [alertHits, setAlertHits] = useState<AlertHitToday[]>([])
   const [todos, setTodos] = useState<PortfolioTodo[]>([])
   const [curated, setCurated] = useState<{ key: string; items: CuratedItem[] }>({ key: '', items: [] })
   const [attribution, setAttribution] = useState<AttributionItem[]>([])
   const [aiReview, setAiReview] = useState<PortfolioAiReview | null>(null)
+  const [aiReviewOpen, setAiReviewOpen] = useState(false)
   const [aiReviewLoading, setAiReviewLoading] = useState(false)
   const [brief, setBrief] = useState<DashboardBrief | null>(null)
   const [briefOpen, setBriefOpen] = useState(false)
@@ -125,21 +182,45 @@ export default function DashboardPage() {
     hasPosition: false,
   })
 
-  // 基准和归因分别回填，某个慢请求不挡住另一个结果。
-  const loadBench = useCallback(() => {
-    const id = ++benchLoadId.current
+  // 基准和归因使用独立序号分别回填，互不取消；仅切基准时跳过重复拉取归因（归因只依赖持仓与周期）。
+  const loadBench = useCallback((code = '000300', days = 60, includeAttribution = true) => {
+    const bid = ++benchLoadId.current
     setBenchState('loading')
-    portfolioApi.benchmark({ days: 60 }).then((value) => {
-      if (id !== benchLoadId.current) return
+    portfolioApi.benchmark({ days, benchmark: code }).then((value) => {
+      if (bid !== benchLoadId.current) return
       setBench(value)
       setBenchState(!value?.empty && (value?.curve?.length ?? 0) >= 2 ? 'ready' : 'empty')
     }).catch(() => {
-      if (id === benchLoadId.current) setBenchState('error')
+      if (bid === benchLoadId.current) setBenchState('error')
     })
-    portfolioApi.attribution(60).then((value) => {
-      if (id === benchLoadId.current) setAttribution(value.items || [])
-    }).catch(() => {})
+    if (includeAttribution) {
+      const aid = ++attrLoadId.current
+      portfolioApi.attribution(days).then((value) => {
+        if (aid === attrLoadId.current) setAttribution(value.items || [])
+      }).catch(() => {})
+    }
   }, [])
+
+  const handleBenchmarkChange = (code: string) => {
+    if (code === benchCode && benchState === 'ready') return
+    setBenchCode(code)
+    benchPrefRef.current = { code, days: benchDays }
+    saveHealthPrefs({ benchCode: code, benchDays, distTab })
+    loadBench(code, benchDays, false)
+  }
+
+  const handleBenchDaysChange = (days: number) => {
+    if (days === benchDays && benchState === 'ready') return
+    setBenchDays(days)
+    benchPrefRef.current = { code: benchCode, days }
+    saveHealthPrefs({ benchCode, benchDays: days, distTab })
+    loadBench(benchCode, days, true)
+  }
+
+  const handleDistTabChange = (tab: 'holding' | 'sector' | 'asset') => {
+    setDistTab(tab)
+    saveHealthPrefs({ benchCode, benchDays, distTab: tab })
+  }
 
   const load = useCallback(async () => {
     const id = ++loadId.current
@@ -152,7 +233,10 @@ export default function DashboardPage() {
       request.then((value) => { if (current()) apply(value) }).catch(() => {})
 
     void publish(dashboardApi.indices(), setIndices)
-    loadBench()
+    loadBench(benchPrefRef.current.code, benchPrefRef.current.days, true)
+    void publish(portfolioApi.latestAiReview(), (value) => {
+      if (!value.empty && value.content) setAiReview(value)
+    })
 
     // DB 简报无需等待行情；先展示返回的报告，再择新回填。
     let latestBrief: DashboardBrief | null = null
@@ -201,8 +285,29 @@ export default function DashboardPage() {
     return () => {
       loadId.current += 1
       benchLoadId.current += 1
+      attrLoadId.current += 1
     }
   }, [load])
+
+  // 盘中静默自动刷新实时行情/盈亏/体检与提醒（不闪屏、不重刷基准 K 线与简报）
+  const refreshIntraday = useCallback(async () => {
+    const curId = loadId.current
+    const alive = () => curId === loadId.current
+    const publish = <T,>(request: Promise<T>, apply: (value: T) => void) =>
+      request.then((value) => { if (alive()) apply(value) }).catch(() => {})
+
+    await Promise.allSettled([
+      publish(dashboardApi.indices(), setIndices),
+      publish(dashboardApi.intradaySnapshot(), (value) => setMonitorSnapshot(value.stocks || [])),
+      publish(portfolioApi.diagnostics(), setDiag),
+      publish(dashboardApi.portfolioSummary(), setPortfolioSummary),
+      publish(homeApi.alertHitsToday(), setAlertHits),
+      publish(dashboardApi.marketStatus(), setMarketStatus),
+    ])
+    if (alive()) setRefreshedAt(new Date())
+  }, [])
+
+  useIntradayAutoRefresh(refreshIntraday, { intervalMs: 45_000 })
 
 
   const openStock = (symbol: string, market: string, name = '', hasPosition = false) =>
@@ -211,9 +316,12 @@ export default function DashboardPage() {
   const runAiReview = async () => {
     setAiReviewLoading(true)
     try {
-      setAiReview(await portfolioApi.aiReview())
+      const res = await portfolioApi.aiReview({ days: benchDays, benchmark: benchCode })
+      setAiReview(res)
+      if (res?.content) setAiReviewOpen(true)
     } catch (e) {
       setAiReview({ content: dashboardT('dashboardRuntime.aiReviewFailed', { message: e instanceof Error ? e.message : '' }) })
+      setAiReviewOpen(true)
     } finally {
       setAiReviewLoading(false)
     }
@@ -232,20 +340,63 @@ export default function DashboardPage() {
     return list.slice(0, 5)
   }, [overview, oppFallback])
 
-  const localizedDiagnosticAlerts = useMemo(() => {
-    if (!diag) return []
-    if (!diag.alert_details?.length) return diag.alerts || []
-    return diag.alert_details.map((alert) => {
-      const market = alert.market
-        ? dashboardT(`dashboard.markets.${alert.market}`, { defaultValue: alert.market })
-        : ''
-      return dashboardT(`dashboard.diagnosticAlerts.${alert.code}`, {
-        ...alert,
-        market,
-        defaultValue: alert.code,
+  const diagnosticAlertItems = useMemo(() => {
+    type AlertItem = {
+      code: string
+      severity: 'error' | 'warn' | 'info'
+      text: string
+      symbol?: string
+      market?: string
+      name?: string
+    }
+    const items: AlertItem[] = []
+    if (diag) {
+      if (diag.alert_details?.length) {
+        for (const alert of diag.alert_details) {
+          const market = alert.market
+            ? dashboardT(`dashboard.markets.${alert.market}`, { defaultValue: alert.market })
+            : ''
+          const text = dashboardT(`dashboard.diagnosticAlerts.${alert.code}`, {
+            ...alert,
+            market,
+            defaultValue: alert.code,
+          })
+          items.push({
+            code: alert.code,
+            severity: alert.severity === 'error' ? 'error' : alert.severity === 'info' ? 'info' : 'warn',
+            text,
+            symbol: alert.symbol,
+            market: alert.market,
+            name: alert.name,
+          })
+        }
+      } else {
+        for (const a of diag.alerts || []) {
+          items.push({ code: 'legacy', severity: 'warn', text: a })
+        }
+      }
+    }
+    for (const pair of bench?.high_correlations || []) {
+      items.push({
+        code: 'high_correlation',
+        severity: 'warn',
+        text: dashboardT('dashboard.diagnosticAlerts.high_correlation', {
+          name_a: pair.name_a,
+          name_b: pair.name_b,
+          corr: pair.corr.toFixed(2),
+        }),
+        symbol: pair.symbol_a,
+        market: 'CN',
+        name: pair.name_a,
       })
-    })
-  }, [diag, t])
+    }
+    return items
+  }, [diag, bench?.high_correlations, t])
+
+  const actionableDiagnosticAlerts = useMemo(
+    () => diagnosticAlertItems.filter((it) => it.severity !== 'info').map((it) => it.text),
+    [diagnosticAlertItems],
+  )
 
   const marketLabel = (market: string): string =>
     dashboardT(`dashboard.markets.${market}`, { defaultValue: market })
@@ -298,15 +449,25 @@ export default function DashboardPage() {
         signal: (s.alert_type ? dashboardT(`dashboard.alerts.${s.alert_type}`, { defaultValue: s.alert_type }) : ''),
       })
     }
-    for (const a of localizedDiagnosticAlerts) out.push({ type: 'risk', name: dashboardT('dashboard.health'), market: '', signal: a })
+    for (const a of actionableDiagnosticAlerts) out.push({ type: 'risk', name: dashboardT('dashboard.health'), market: '', signal: a })
     for (const o of opportunities.slice(0, 3)) {
       out.push({ type: 'opportunity', symbol: o.stock_symbol, name: o.stock_name || o.stock_symbol, market: o.stock_market, signal: o.signal || o.reason || o.action_label || '' })
     }
     return out
-  }, [alertHits, urgent, localizedDiagnosticAlerts, opportunities])
+  }, [alertHits, urgent, actionableDiagnosticAlerts, opportunities])
 
+  // 对涨跌幅按 1% 分桶生成粗粒度指纹，避免盘中 0.01% 微抖动反复触发 AI 策展消耗 Token
   const candKey = useMemo(
-    () => JSON.stringify(candidates),
+    () =>
+      JSON.stringify(
+        candidates.map((c) => ({
+          t: c.type,
+          s: c.symbol || '',
+          n: c.name || '',
+          p: c.change_pct == null ? null : Math.round(c.change_pct),
+          g: c.signal || '',
+        })),
+      ),
     [candidates],
   )
 
@@ -371,6 +532,94 @@ export default function DashboardPage() {
       .sort((a, b) => b.pct - a.pct)
   }, [diag])
 
+  // 纯单市场（A股）下展示前 4 大持仓权重分布 + 其余汇总，替代无意义的 CN 100%
+  const holdingSegs = useMemo(() => {
+    const list = diag?.position_weights || []
+    if (list.length === 0) return []
+    const top = list.slice(0, 4).map((p) => ({
+      key: `${p.market}:${p.symbol}`,
+      symbol: p.symbol,
+      market: p.market,
+      label: p.name || p.symbol,
+      pct: p.weight * 100,
+      clickable: true,
+    }))
+    if (list.length > 4) {
+      const restPct = list.slice(4).reduce((acc, p) => acc + p.weight * 100, 0)
+      if (restPct > 0.05) {
+        top.push({
+          key: '__others__',
+          symbol: '',
+          market: '',
+          label: dashboardT('dashboard.otherHoldings'),
+          pct: restPct,
+          clickable: false,
+        })
+      }
+    }
+    return top
+  }, [diag, t])
+
+  // 行业占比分布（前 4 大行业 + 其余汇总）
+  const sectorSegs = useMemo(() => {
+    const map = diag?.by_sector || {}
+    const total = diag?.total_market_value || 0
+    if (total <= 0) return []
+    const sorted = Object.entries(map)
+      .map(([label, value]) => ({ key: `sec:${label}`, label, pct: (value / total) * 100 }))
+      .filter((s) => s.pct > 0.05)
+      .sort((a, b) => b.pct - a.pct)
+    const top = sorted.slice(0, 4)
+    if (sorted.length > 4) {
+      const restPct = sorted.slice(4).reduce((acc, s) => acc + s.pct, 0)
+      if (restPct > 0.05) {
+        top.push({ key: 'sec:__others__', label: dashboardT('dashboard.otherHoldings'), pct: restPct })
+      }
+    }
+    return top
+  }, [diag, t])
+
+  // 资产类型分布（个股 vs ETF）
+  const assetSegs = useMemo(() => {
+    const map = diag?.by_asset_type || {}
+    const total = diag?.total_market_value || 0
+    if (total <= 0) return []
+    return Object.entries(map)
+      .map(([type, value]) => ({
+        key: `asset:${type}`,
+        label: dashboardT(`dashboard.assetTypes.${type}`, { defaultValue: type }),
+        pct: (value / total) * 100,
+      }))
+      .filter((s) => s.pct > 0.05)
+      .sort((a, b) => b.pct - a.pct)
+  }, [diag, t])
+
+  const activeDistSegs = useMemo(() => {
+    if (distTab === 'sector' && sectorSegs.length > 0) {
+      return sectorSegs.map((s) => ({ ...s, symbol: '', market: '', clickable: false }))
+    }
+    if (distTab === 'asset' && assetSegs.length > 0) {
+      return assetSegs.map((s) => ({ ...s, symbol: '', market: '', clickable: false }))
+    }
+    return holdingSegs
+  }, [distTab, sectorSegs, assetSegs, holdingSegs])
+
+  const topHoldingName = diag?.position_weights?.[0]?.name || diag?.position_weights?.[0]?.symbol || ''
+  const hhiBand = useMemo(() => {
+    const hhi = diag?.hhi ?? 0
+    if (hhi >= 0.4) return { label: dashboardT('dashboard.bands.concentrated'), cls: 'bg-amber-500/10 text-amber-600' }
+    if (hhi >= 0.25) return { label: dashboardT('dashboard.bands.balanced'), cls: 'bg-primary/10 text-primary' }
+    return { label: dashboardT('dashboard.bands.diversified'), cls: 'bg-emerald-500/10 text-emerald-600' }
+  }, [diag?.hhi, t])
+
+  const healthBadgeCls = useMemo(() => {
+    const score = diag?.health_score
+    if (score == null) return ''
+    if (score >= 80) return 'bg-emerald-500/10 text-emerald-600'
+    if (score >= 60) return 'bg-amber-500/10 text-amber-600'
+    return 'bg-amber-500/20 text-amber-700 dark:text-amber-400'
+  }, [diag?.health_score])
+
   // 领涨/拖累双向条的归一基准(取全量 attribution 里最大贡献绝对值,双向对称)
   const attributionMaxAbs = useMemo(() => {
     if (attribution.length === 0) return 0
@@ -419,13 +668,25 @@ export default function DashboardPage() {
             </div>
             <div className="hidden h-9 w-px bg-border/60 sm:block" />
             <div>
-              <div className="text-[11px] text-muted-foreground">{dashboardT('dashboard.unrealized')}</div>
+              <div className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                <span>{dashboardT('dashboard.unrealized')}</span>
+                {(diag?.alert_details || []).some((a) => a.code === 'cost_anomaly') && (
+                  <button
+                    type="button"
+                    onClick={() => navigate('/portfolio')}
+                    title={dashboardT('dashboard.costAnomalyHint')}
+                    className="inline-flex text-amber-500 transition-opacity hover:opacity-80"
+                  >
+                    <AlertTriangle className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
               <div className={`font-mono text-[14px] ${moveColor(diag!.total_unrealized_pnl)}`}>
                 {fmtMoney(diag!.total_unrealized_pnl)} <span className="text-[11px]">{pct(portfolioPnlPct)}</span>
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-muted-foreground">{dashboardT('dashboard.excess60')}</div>
+              <div className="text-[11px] text-muted-foreground">{dashboardT('dashboard.excessDays', { days: benchDays })}</div>
               <div className={`font-mono text-[14px] ${benchReady ? moveColor(bench!.excess_return) : 'text-muted-foreground'}`}>
                 {benchReady ? pct(bench!.excess_return) : '--'}
               </div>
@@ -548,6 +809,16 @@ export default function DashboardPage() {
           <div className="mb-2 flex items-center gap-2">
             <ShieldAlert className="h-4 w-4 text-primary" />
             <h2 className="text-sm font-semibold">{dashboardT('dashboard.health')}</h2>
+            {hasHoldings && diag?.health_score != null && (
+              <button
+                type="button"
+                onClick={() => setScoreDetailOpen((v) => !v)}
+                className={`rounded px-1.5 py-0.5 font-mono text-[10.5px] font-medium transition-opacity hover:opacity-85 ${healthBadgeCls}`}
+                title={dashboardT('dashboard.scoreBreakdownTitle')}
+              >
+                {dashboardT('dashboard.healthScore', { score: diag.health_score })}
+              </button>
+            )}
             {benchReady && (
               <button
                 type="button"
@@ -577,6 +848,80 @@ export default function DashboardPage() {
             </div>
           ) : (
             <div className="space-y-3 text-[12px]">
+              {/* 健康分扣分构成（点击健康分徽章展开/收起） */}
+              {scoreDetailOpen && (
+                <div className="rounded-md border border-border/60 bg-accent/20 px-2.5 py-2 text-[11px]">
+                  <div className="mb-1 flex items-center justify-between text-[10.5px] font-medium text-foreground">
+                    <span>{dashboardT('dashboard.scoreBreakdownTitle')}</span>
+                    <span className="font-mono">{diag!.health_score} / 100</span>
+                  </div>
+                  {(diag?.score_breakdown?.length ?? 0) === 0 ? (
+                    <div className="text-emerald-600">{dashboardT('dashboard.scoreBreakdownPerfect')}</div>
+                  ) : (
+                    <div className="space-y-1">
+                      {diag!.score_breakdown!.map((item, idx) => (
+                        <div key={`${item.code}-${idx}`} className="flex items-center justify-between gap-2 text-muted-foreground">
+                          <span className="truncate">
+                            {dashboardT(`dashboard.scoreBreakdownItems.${item.code}`, {
+                              ...item,
+                              defaultValue: item.code,
+                            })}
+                            {item.exposure_factor != null && item.exposure_factor < 1 && (
+                              <span className="ml-1 text-[10px] opacity-80">
+                                ({dashboardT('dashboard.scoreBreakdownExposureHint')} ×{item.exposure_factor})
+                              </span>
+                            )}
+                          </span>
+                          <span className="shrink-0 font-mono text-amber-600">{item.delta}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* 对比基准 + 时间窗口快捷切换 */}
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <div className="flex flex-wrap items-center gap-1">
+                  {BENCHMARK_OPTIONS.map((opt) => {
+                    const active = benchCode === opt.code
+                    return (
+                      <button
+                        key={opt.code}
+                        type="button"
+                        onClick={() => handleBenchmarkChange(opt.code)}
+                        className={`rounded px-2 py-0.5 text-[10.5px] transition-colors ${
+                          active
+                            ? 'bg-primary/15 font-medium text-primary'
+                            : 'bg-accent/40 text-muted-foreground hover:bg-accent/70 hover:text-foreground'
+                        }`}
+                      >
+                        {dashboardT(`dashboard.indices.${opt.key}`)}
+                      </button>
+                    )
+                  })}
+                </div>
+                <div className="flex items-center gap-0.5 rounded bg-accent/30 p-0.5">
+                  {BENCHMARK_DAYS_OPTIONS.map((d) => {
+                    const active = benchDays === d
+                    return (
+                      <button
+                        key={d}
+                        type="button"
+                        onClick={() => handleBenchDaysChange(d)}
+                        className={`rounded px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                          active
+                            ? 'bg-background font-medium text-foreground shadow-sm'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        {dashboardT('dashboard.daysRange', { days: d })}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
               {/* 图例行:色块 + 我的组合/基准收益 + 超额 chip */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <div className="flex items-center gap-3">
@@ -598,9 +943,28 @@ export default function DashboardPage() {
                 )}
               </div>
 
-              {/* 净值 vs 基准双线图:loading/ready/empty/error 四态,不再永远"计算中" */}
-              {benchState === 'ready' && bench?.curve && bench.curve.length >= 2 ? (
-                <BenchChart curve={bench.curve} />
+              {/* 净值 vs 基准双线图:切换基准/周期时保留上一帧曲线半透明过渡，避免闪烁 */}
+              {(benchState === 'ready' || benchState === 'loading') && bench?.curve && bench.curve.length >= 2 ? (
+                <div className="relative">
+                  <div className={benchState === 'loading' ? 'opacity-45 transition-opacity' : 'transition-opacity'}>
+                    <BenchChart curve={bench.curve} />
+                  </div>
+                  {benchState === 'loading' && (
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                      <span className="rounded-full border border-border/60 bg-background/85 px-2.5 py-0.5 text-[10.5px] text-muted-foreground shadow-sm backdrop-blur-sm">
+                        {dashboardT('dashboard.benchmarkCalculating')}
+                      </span>
+                    </div>
+                  )}
+                  {bench.excluded && bench.excluded.length > 0 && (
+                    <div className="mt-1 text-[10px] text-muted-foreground">
+                      {dashboardT('dashboard.excludedHint', {
+                        count: bench.excluded.length,
+                        symbols: bench.excluded.join(', '),
+                      })}
+                    </div>
+                  )}
+                </div>
               ) : (
                 <div className="flex h-[150px] flex-col items-center justify-center gap-2 rounded-lg bg-accent/10 text-[11px] text-muted-foreground">
                   {benchState === 'loading' && <span>{dashboardT('dashboard.benchmarkCalculating')}</span>}
@@ -610,7 +974,7 @@ export default function DashboardPage() {
                       <span>{dashboardT('dashboard.benchmarkFailed')}</span>
                       <button
                         type="button"
-                        onClick={loadBench}
+                        onClick={() => loadBench(benchCode, benchDays)}
                         className="rounded border border-border/60 px-2.5 py-1 text-[11px] text-primary hover:bg-accent/30"
                       >
                         {dashboardT('dashboard.retry')}
@@ -620,15 +984,104 @@ export default function DashboardPage() {
                 </div>
               )}
 
-              <div className="flex justify-between">
-                <span className="text-muted-foreground">{dashboardT('dashboard.holdings', { count: diag!.position_count })}</span>
-                <span className={`font-mono ${diag!.max_weight >= 0.4 ? 'text-amber-600' : ''}`}>
-                  {(diag!.max_weight * 100).toFixed(0)}%
-                </span>
+              {/* 核心结构与量化风控指标 */}
+              <div className="space-y-1.5 text-[11.5px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground">{dashboardT('dashboard.holdings', { count: diag!.position_count })}</span>
+                  <span className={`truncate font-mono ${diag!.max_weight >= 0.4 ? 'text-amber-600' : ''}`}>
+                    {topHoldingName ? `${topHoldingName} ` : ''}
+                    {(diag!.max_weight * 100).toFixed(0)}%
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span className="flex items-center gap-1.5 text-muted-foreground">
+                    <span>{dashboardT('dashboard.concentration')}</span>
+                    <span className="font-mono text-foreground">{diag!.hhi.toFixed(2)}</span>
+                    <span className={`rounded px-1.5 py-0.5 text-[10px] ${hhiBand.cls}`}>{hhiBand.label}</span>
+                  </span>
+                  {diag?.equity_ratio != null && (
+                    <span className="font-mono text-[10.5px] text-muted-foreground">
+                      {dashboardT('dashboard.equityExposure')} {(diag.equity_ratio * 100).toFixed(0)}%
+                    </span>
+                  )}
+                </div>
+                {benchReady && (
+                  <div className="grid grid-cols-2 gap-1.5 rounded-md bg-accent/20 px-2.5 py-1.5 text-[10.5px] sm:grid-cols-4">
+                    <div>
+                      <div className="text-muted-foreground">{dashboardT('dashboard.portfolioMaxDrawdown')}</div>
+                      <div className="font-mono font-medium text-foreground">
+                        {bench?.portfolio_max_drawdown != null ? `${bench.portfolio_max_drawdown.toFixed(1)}%` : '--'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">{dashboardT('dashboard.annualizedVol')}</div>
+                      <div className="font-mono font-medium text-foreground">
+                        {bench?.annualized_volatility != null ? `${bench.annualized_volatility.toFixed(1)}%` : '--'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">{dashboardT('dashboard.beta')}</div>
+                      <div className="font-mono font-medium text-foreground">
+                        {bench?.beta != null ? bench.beta.toFixed(2) : '--'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-muted-foreground">{dashboardT('dashboard.infoRatio')}</div>
+                      <div className="font-mono font-medium text-foreground">
+                        {bench?.information_ratio != null ? bench.information_ratio.toFixed(2) : '--'}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
-              {/* 市场分布:stacked 单条 */}
-              {marketSegs.length > 0 && (
+              {/* 持仓结构分布（纯 A 股支持 个股 / 行业 / 资产类型 三视图切换） */}
+              {marketSegs.length <= 1 && activeDistSegs.length > 0 ? (
+                <div>
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px]">
+                    <span className="text-muted-foreground">{dashboardT('dashboard.holdingDistribution')}</span>
+                    <div className="flex items-center gap-0.5 rounded bg-accent/30 p-0.5">
+                      {(['holding', 'sector', 'asset'] as const).map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => handleDistTabChange(tab)}
+                          className={`rounded px-1.5 py-0.5 text-[10px] transition-colors ${
+                            distTab === tab
+                              ? 'bg-background font-medium text-foreground shadow-sm'
+                              : 'text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          {dashboardT(`dashboard.distTabs.${tab}`)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex h-2 overflow-hidden rounded-full bg-accent/30">
+                    {activeDistSegs.map((seg, i) => (
+                      <div
+                        key={seg.key}
+                        className={`h-full ${HOLDING_BAR_CLS[i % HOLDING_BAR_CLS.length]}`}
+                        style={{ width: `${seg.pct}%`, marginRight: i < activeDistSegs.length - 1 ? 2 : 0 }}
+                        title={`${seg.label} ${seg.pct.toFixed(1)}%`}
+                      />
+                    ))}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-muted-foreground">
+                    {activeDistSegs.map((seg, i) => (
+                      <span
+                        key={seg.key}
+                        onClick={() => seg.clickable && openStock(seg.symbol, seg.market, seg.label, true)}
+                        className={`inline-flex items-center gap-1 ${seg.clickable ? 'cursor-pointer hover:text-foreground' : ''}`}
+                      >
+                        <span className={`h-1.5 w-1.5 rounded-full ${HOLDING_BAR_CLS[i % HOLDING_BAR_CLS.length]}`} />
+                        <span className="max-w-[84px] truncate">{seg.label}</span>
+                        <span className="font-mono">{seg.pct.toFixed(0)}%</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              ) : marketSegs.length > 0 && (
                 <div>
                   <div className="flex h-2 overflow-hidden rounded-full bg-accent/30">
                     {marketSegs.map((seg, i) => (
@@ -645,60 +1098,177 @@ export default function DashboardPage() {
                 </div>
               )}
 
-              {/* 领涨/拖累:双向条 */}
-              {attribution.length > 1 &&
-                [
-                  { label: dashboardT('dashboard.leader'), item: attribution[0] },
-                  { label: dashboardT('dashboard.laggard'), item: attribution[attribution.length - 1] },
-                ].map(({ label, item }) => {
-                  const w = Math.min(50, (Math.abs(item.contribution_pct) / attributionMaxAbs) * 50)
-                  const positive = item.contribution_pct >= 0
-                  return (
-                    <div key={label} className="flex items-center gap-2">
-                      <span className="w-8 shrink-0 text-[10px] text-muted-foreground">{label}</span>
-                      <div className="relative h-1.5 flex-1 rounded-full bg-accent/30">
-                        <div className="absolute inset-y-0 left-1/2 w-px bg-border" />
-                        <div
-                          className={`absolute inset-y-0 rounded-full ${positive ? 'bg-market-up' : 'bg-market-down'}`}
-                          style={
-                            positive
-                              ? { left: '50%', width: `${w}%` }
-                              : { right: '50%', width: `${w}%` }
-                          }
-                        />
+              {/* 领涨/拖累 & 全部持仓贡献明细（支持点击直达个股，单只持仓亦正常展示） */}
+              {attribution.length > 0 && (
+                <div className="space-y-1.5">
+                  {(attribution.length === 1
+                    ? [{
+                        key: `${attribution[0].market}:${attribution[0].symbol}`,
+                        label: attribution[0].contribution_pct >= 0 ? dashboardT('dashboard.leader') : dashboardT('dashboard.laggard'),
+                        item: attribution[0],
+                      }]
+                    : showAllAttribution
+                      ? attribution.map((item, idx) => ({
+                          key: `${item.market}:${item.symbol}`,
+                          label: idx === 0
+                            ? dashboardT('dashboard.leader')
+                            : idx === attribution.length - 1
+                              ? dashboardT('dashboard.laggard')
+                              : `#${idx + 1}`,
+                          item,
+                        }))
+                      : [
+                          { key: `leader:${attribution[0].symbol}`, label: dashboardT('dashboard.leader'), item: attribution[0] },
+                          {
+                            key: `laggard:${attribution[attribution.length - 1].symbol}`,
+                            label: dashboardT('dashboard.laggard'),
+                            item: attribution[attribution.length - 1],
+                          },
+                        ]
+                  ).map(({ key, label, item }) => {
+                    const w = Math.min(50, (Math.abs(item.contribution_pct) / attributionMaxAbs) * 50)
+                    const positive = item.contribution_pct >= 0
+                    return (
+                      <div
+                        key={key}
+                        onClick={() => openStock(item.symbol, item.market || 'CN', item.name, true)}
+                        className="flex cursor-pointer items-center gap-2 rounded px-0.5 py-0.5 transition-colors hover:bg-accent/30"
+                      >
+                        <span className="w-8 shrink-0 text-[10px] text-muted-foreground">{label}</span>
+                        <div className="relative h-1.5 flex-1 rounded-full bg-accent/30">
+                          <div className="absolute inset-y-0 left-1/2 w-px bg-border" />
+                          <div
+                            className={`absolute inset-y-0 rounded-full ${positive ? 'bg-market-up' : 'bg-market-down'}`}
+                            style={
+                              positive
+                                ? { left: '50%', width: `${w}%` }
+                                : { right: '50%', width: `${w}%` }
+                            }
+                          />
+                        </div>
+                        <span className="w-28 shrink-0 truncate text-right text-[11px]">
+                          {item.name} <span className={`font-mono ${moveColor(item.contribution_pct)}`}>{pct(item.contribution_pct)}</span>
+                        </span>
                       </div>
-                      <span className="w-28 shrink-0 truncate text-right text-[11px]">
-                        {item.name} <span className={`font-mono ${moveColor(item.contribution_pct)}`}>{pct(item.contribution_pct)}</span>
-                      </span>
+                    )
+                  })}
+                  {attribution.length > 2 && (
+                    <div className="text-right">
+                      <button
+                        type="button"
+                        onClick={() => setShowAllAttribution((v) => !v)}
+                        className="text-[10.5px] text-muted-foreground hover:text-primary"
+                      >
+                        {showAllAttribution
+                          ? dashboardT('dashboard.collapseAttribution')
+                          : dashboardT('dashboard.expandAllAttribution', { count: attribution.length })}
+                      </button>
                     </div>
-                  )
-                })}
+                  )}
+                </div>
+              )}
 
-              {localizedDiagnosticAlerts.length > 0 ? (
+              {/* 分级告警（高危/数据异常 vs 一般提示，支持直达修正或打开个股） */}
+              {diagnosticAlertItems.length > 0 ? (
                 <div className="space-y-1 pt-1">
-                  {localizedDiagnosticAlerts.map((a, i) => (
-                    <div key={i} className="flex items-start gap-1 text-[11px] text-amber-600">
-                      <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-                      <span>{a}</span>
-                    </div>
-                  ))}
+                  {diagnosticAlertItems.map((item, i) => {
+                    const isError = item.severity === 'error'
+                    const clickableStock = Boolean(item.symbol) && item.code !== 'cost_anomaly'
+                    return (
+                      <div
+                        key={`${item.code}-${i}`}
+                        onClick={() => clickableStock && item.symbol && openStock(item.symbol, item.market || 'CN', item.name || item.symbol, true)}
+                        className={`flex items-start justify-between gap-2 rounded px-2 py-1 text-[11px] ${
+                          isError
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                            : 'text-amber-600'
+                        } ${clickableStock ? 'cursor-pointer hover:bg-accent/40' : ''}`}
+                      >
+                        <span className="flex items-start gap-1">
+                          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                          <span>{item.text}</span>
+                        </span>
+                        {item.code === 'cost_anomaly' && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              navigate('/portfolio')
+                            }}
+                            className="shrink-0 rounded border border-amber-500/40 px-1.5 py-0.5 text-[10px] font-medium hover:bg-amber-500/20"
+                          >
+                            {dashboardT('dashboard.fixPosition')}
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
               ) : (
                 <div className="pt-1 text-[11px] text-emerald-500">{dashboardT('dashboard.noRisk')}</div>
               )}
-              <button
-                type="button"
-                onClick={runAiReview}
-                disabled={aiReviewLoading}
-                className="mt-1 w-full rounded border border-border/60 py-1 text-[11px] text-primary hover:bg-accent/30 disabled:opacity-60"
-              >
-                {aiReviewLoading ? dashboardT('dashboard.aiChecking') : dashboardT('dashboard.aiReport')}
-              </button>
-              {aiReview?.content && (
-                <div className="prose prose-sm dark:prose-invert mt-1 max-w-none break-words text-[12px] [&_p]:my-1 [&_ul]:my-1">
-                  <ReactMarkdown>{aiReview.content}</ReactMarkdown>
-                </div>
-              )}
+
+              {/* AI 体检报告（支持自动恢复上次报告 + 跟随当前周期与基准重新生成） */}
+              <div className="space-y-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={runAiReview}
+                  disabled={aiReviewLoading}
+                  className="w-full rounded border border-border/60 py-1 text-[11px] text-primary hover:bg-accent/30 disabled:opacity-60"
+                >
+                  {aiReviewLoading
+                    ? dashboardT('dashboard.aiChecking')
+                    : aiReview?.content
+                      ? dashboardT('dashboard.aiRegenerate')
+                      : dashboardT('dashboard.aiReport')}
+                </button>
+                {aiReview?.content && (
+                  <div className="rounded-md border border-border/50 bg-accent/15 px-2.5 py-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[10.5px] text-muted-foreground">
+                      <span className="flex flex-wrap items-center gap-1.5">
+                        {aiReview.created_at && (
+                          <span className="font-mono">
+                            {formatDate(aiReview.created_at, {
+                              month: '2-digit',
+                              day: '2-digit',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              hour12: false,
+                            })}
+                          </span>
+                        )}
+                        {aiReview.days && (
+                          <span>
+                            {dashboardT('dashboard.aiGeneratedMeta', {
+                              days: aiReview.days,
+                              benchmark: aiReview.benchmark_code
+                                ? indexLabel(aiReview.benchmark_code, aiReview.benchmark_label || aiReview.benchmark_code)
+                                : (aiReview.benchmark_label || dashboardT('dashboard.defaultBenchmark')),
+                            })}
+                          </span>
+                        )}
+                        {aiReview.stale && (
+                          <span className="rounded bg-amber-500/15 px-1 text-[10px] text-amber-600">
+                            {dashboardT('dashboard.aiStale')}
+                          </span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setAiReviewOpen((v) => !v)}
+                        className="text-primary hover:underline"
+                      >
+                        {aiReviewOpen ? dashboardT('dashboard.collapse') : dashboardT('dashboard.expand')}
+                      </button>
+                    </div>
+                    {aiReviewOpen && (
+                      <div className="prose prose-sm dark:prose-invert mt-1.5 max-w-none break-words text-[12px] [&_p]:my-1 [&_ul]:my-1">
+                        <ReactMarkdown>{aiReview.content}</ReactMarkdown>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>
@@ -812,6 +1382,7 @@ export default function DashboardPage() {
             diag={diag}
             excessReturn={benchReady ? bench!.excess_return : null}
             benchmarkLabel={benchmarkLabel}
+            highCorrelations={bench?.high_correlations}
           />
         )}
 

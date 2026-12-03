@@ -141,7 +141,7 @@ export default function BenchmarkShareCard({ open, onClose, bench }: BenchmarkSh
         </div>
       </div>
 
-      {/* 关键指标四宫格 */}
+      {/* 关键指标 */}
       <div style={{ marginTop: 16, display: 'flex', gap: 12 }}>
         <StatBox label={tr('portfolioReturn')} value={pct(bench.portfolio_return, 1)} color={signColor(palette, bench.portfolio_return)} />
         <StatBox label={`${benchLabel}`} value={pct(bench.benchmark_return, 1)} color={signColor(palette, bench.benchmark_return)} />
@@ -150,6 +150,16 @@ export default function BenchmarkShareCard({ open, onClose, bench }: BenchmarkSh
         <StatBox label={tr('informationRatio')} value={num(bench.information_ratio, 2)} />
         <StatBox label={tr('relativeDrawdown')} value={pct(bench.relative_drawdown, 1)} color={signColor(palette, bench.relative_drawdown)} />
       </div>
+      {(bench.portfolio_max_drawdown != null || bench.annualized_volatility != null || bench.beta != null) && (
+        <div style={{ marginTop: 12, display: 'flex', gap: 12 }}>
+          <StatBox label={tr('maxDrawdown')} value={pct(bench.portfolio_max_drawdown, 1)} color={signColor(palette, bench.portfolio_max_drawdown)} />
+          <StatBox
+            label={tr('annualizedVol')}
+            value={bench.annualized_volatility != null ? `${bench.annualized_volatility.toFixed(1)}%` : '--'}
+          />
+          <StatBox label={tr('beta')} value={num(bench.beta, 2)} />
+        </div>
+      )}
 
       {/* 净值 vs 基准 sparkline */}
       {curve.length >= 2 && (

@@ -74,8 +74,15 @@ ANALYZE_TIMEOUT_SEC = max(
     float(os.environ.get("NEWS_ANALYZE_TIMEOUT_SEC", "120") or 120),
     ANALYZE_ATTEMPT_TIMEOUT_SEC * 4,
 )
-# 新闻结构化抽取输出上限：压制 hy3/hunyuan 等思考模型把 completion 拉到 5k+ 顶满超时。
+# 单条新闻结构化抽取输出基线；批量时按条数放大，避免 5 条顶满截断触发对半拆分。
 NEWS_ANALYSIS_MAX_TOKENS = _env_int_clamped("NEWS_ANALYSIS_MAX_TOKENS", 1200, 256, 4096)
+NEWS_ANALYSIS_TOKENS_PER_ITEM = _env_int_clamped("NEWS_ANALYSIS_TOKENS_PER_ITEM", 700, 256, 2000)
+
+
+def news_analysis_max_tokens_for_batch(item_count: int) -> int:
+    """按本批条数估算 completion 上限，钳制在 [MAX_TOKENS, 4096]。"""
+    n = max(1, int(item_count or 1))
+    return min(4096, max(NEWS_ANALYSIS_MAX_TOKENS, NEWS_ANALYSIS_TOKENS_PER_ITEM * n))
 # 批量结果整体不可解析时，条数超过这个值就先对半拆再试，而不是逐条重打：
 # 一次批量失败逐条重打等于把 1 次失败放大成 N 次，还会把每条的重试额度一起烧掉。
 PARSE_FALLBACK_MAX_ITEMS = 2
@@ -526,36 +533,28 @@ def _merge_known(result: dict, known: list, *, text: str = "") -> dict:
     return result
 
 
-def _build_analysis_extra_kwargs(model_name: str) -> dict:
-    """为结构化新闻分析构造低延迟/低思考推理参数（仅对已知支持模型生效）。
+def _build_analysis_extra_kwargs(
+    model_name: str = "",
+    *,
+    item_count: int = 1,
+) -> dict:
+    """为结构化新闻分析构造低延迟参数。
 
-    可通过环境变量 ``NEWS_ANALYSIS_REASONING_EFFORT`` 调整（默认 ``low``；
-    设为 ``off``/``none``/空字符串时不传 ``reasoning_effort``）。
+    注意：``FailoverAIClient.model`` 永远是主候选名；为避免切到 hy*/hunyuan/minimax
+    时仍带着思考链，这里对新闻结构化抽取统一带上 ``thinking.disabled`` + json_object，
+    不支持的参数由 Failover ``ERR_PARAM`` 摘参重试。
     """
-    m = (model_name or "").strip().lower()
-    if not m:
-        return {"max_tokens": NEWS_ANALYSIS_MAX_TOKENS, "response_format": {"type": "json_object"}}
     effort = (os.getenv("NEWS_ANALYSIS_REASONING_EFFORT", "low") or "").strip().lower()
     extra: dict = {
-        "max_tokens": NEWS_ANALYSIS_MAX_TOKENS,
+        "max_tokens": news_analysis_max_tokens_for_batch(item_count),
         "response_format": {"type": "json_object"},
+        # 关闭显式思考链：主路径与 failover 备选共用，可降 60%~80% 输出 Token。
+        "extra_body": {"thinking": {"type": "disabled"}},
     }
-    if m.startswith("glm-5.3"):
-        if effort and effort not in ("off", "none", "0", "false"):
-            extra["reasoning_effort"] = effort
-        return extra
-    if "deepseek" in m or m.startswith(("hy3", "hy-", "hunyuan", "minimax")) or "hunyuan" in m:
-        if effort and effort not in ("off", "none", "0", "false"):
-            # DeepSeek / 混元 / hy3 等思考模型在批量新闻结构化抽取中关闭显式思考链，
-            # 可降低 60%~80% 输出 Token 与延迟；不支持的网关由 Failover ERR_PARAM 摘参回退。
-            extra["extra_body"] = {"thinking": {"type": "disabled"}}
-        return extra
+    m = (model_name or "").strip().lower()
     if effort and effort not in ("off", "none", "0", "false"):
-        # 主流支持 reasoning_effort 的低思考模型族：降思考预算可省 40%-70% 时延
-        if (
-            m.startswith(("glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5"))
-            or "gemini-2.5" in m
-            or "qwen3" in m
+        if m.startswith(("glm-5.3", "glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5")) or (
+            "gemini-2.5" in m or "qwen3" in m
         ):
             extra["reasoning_effort"] = effort
     return extra
@@ -573,7 +572,9 @@ def _prepare_analysis_failover(client) -> None:
         client.attempt_timeout = float(ANALYZE_ATTEMPT_TIMEOUT_SEC)
 
 
-async def _complete_analysis(client, prompt: str) -> str:
+async def _complete_analysis(
+    client, prompt: str, *, item_count: int = 1
+) -> str:
     from src.platform.ai.usage_recorder import llm_usage_context
 
     messages = [
@@ -582,11 +583,14 @@ async def _complete_analysis(client, prompt: str) -> str:
     ]
     _prepare_analysis_failover(client)
     model_name = str(getattr(client, "model", "") or "")
-    extra = _build_analysis_extra_kwargs(model_name)
+    max_tokens = news_analysis_max_tokens_for_batch(item_count)
+    extra = _build_analysis_extra_kwargs(model_name, item_count=item_count)
     with llm_usage_context(scene="news_analysis"):
         if hasattr(client, "chat_multi"):
             if not extra:
-                return await client.chat_multi(messages, temperature=0.2)
+                return await client.chat_multi(
+                    messages, temperature=0.2, max_tokens=max_tokens
+                )
             try:
                 return await client.chat_multi(messages, temperature=0.2, **extra)
             except Exception as e:
@@ -615,19 +619,25 @@ async def _complete_analysis(client, prompt: str) -> str:
                         e,
                     )
                     return await client.chat_multi(
-                        messages, temperature=0.2, max_tokens=NEWS_ANALYSIS_MAX_TOKENS
+                        messages, temperature=0.2, max_tokens=max_tokens
                     )
                 raise
         return await client.chat(ANALYSIS_SYSTEM, prompt, temperature=0.2)
 
 
 async def _complete_with_timeout(
-    client, prompt: str, *, timeout: float | None = None
+    client,
+    prompt: str,
+    *,
+    timeout: float | None = None,
+    item_count: int = 1,
 ) -> str:
     """整链安全上限；单候选超时由 FailoverAIClient.attempt_timeout 负责，保证备选能接力。"""
     _prepare_analysis_failover(client)
     limit = ANALYZE_TIMEOUT_SEC if timeout is None else float(timeout)
-    return await asyncio.wait_for(_complete_analysis(client, prompt), timeout=limit)
+    return await asyncio.wait_for(
+        _complete_analysis(client, prompt, item_count=item_count), timeout=limit
+    )
 
 
 @dataclass
@@ -694,7 +704,7 @@ async def analyze_one(client, row) -> dict | None:
         known_stocks=known,
         news_content=f"digest: {getattr(row, 'raw_text', None) or row.digest or ''}",
     )
-    raw = await _complete_with_timeout(client, prompt)
+    raw = await _complete_with_timeout(client, prompt, item_count=1)
     result = normalize_analysis(_extract_json(raw), row.digest or "")
     if not result:
         return None
@@ -892,7 +902,9 @@ async def _recover_missing(client, missing: list[NewsSnapshot]) -> list[int]:
     if len(missing) < 2:
         return await _retry_per_item(client, missing)
     try:
-        raw = await _complete_with_timeout(client, build_batch_prompt(missing))
+        raw = await _complete_with_timeout(
+            client, build_batch_prompt(missing), item_count=len(missing)
+        )
         batch_results = _parse_batch_results(raw, missing)
         _reset_breaker()
     except Exception as exc:
@@ -933,15 +945,14 @@ async def _bisect_chunk(
     逐条重打要 N 次调用；二分每次只重发一半，不含问题条的那半一次就成功，
     含问题条的那半继续拆，拆到单条时由 ``_analyze_snapshot`` 识别内容拒答
     并直接丢弃（见 P3），因此必然收敛。
+    左右半串行执行，避免瞬时并发翻倍撞 429 再触发分析熔断。
     """
     if len(chunk) <= 1:
         return [chunk[0].id] if await _analyze_snapshot(client, chunk[0]) else []
     middle = len(chunk) // 2
     logger.info("批量被拒，二分重发（%s 条 → %s + %s）", len(chunk), middle, len(chunk) - middle)
-    left, right = await asyncio.gather(
-        _analyze_chunk(client, chunk[:middle], depth=depth + 1),
-        _analyze_chunk(client, chunk[middle:], depth=depth + 1),
-    )
+    left = await _analyze_chunk(client, chunk[:middle], depth=depth + 1)
+    right = await _analyze_chunk(client, chunk[middle:], depth=depth + 1)
     return [*left, *right]
 
 
@@ -953,7 +964,9 @@ async def _analyze_chunk(
 
     batch_results: dict[int, dict] = {}
     try:
-        raw = await _complete_with_timeout(client, build_batch_prompt(chunk))
+        raw = await _complete_with_timeout(
+            client, build_batch_prompt(chunk), item_count=len(chunk)
+        )
         batch_results = _parse_batch_results(raw, chunk)
         _reset_breaker()
     except Exception as exc:

@@ -265,7 +265,8 @@ class AIClient:
                     )
             return content
         except Exception as e:
-            logger.error(f"AI 多轮对话调用失败: {e}")
+            # 降为 WARNING：上层 Failover 会再记切换日志；保持 ERROR 会把可恢复降级刷成故障风暴。
+            logger.warning(f"AI 多轮对话调用失败: {e}")
             raise
 
     async def chat_with_tools(

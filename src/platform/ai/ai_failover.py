@@ -75,6 +75,9 @@ _LONG_COOLDOWN_MARKERS = (
     '"code": "401008"',
     "'code': '401006'",
     '"code": "401006"',
+    # MaaS 网关内部拒单：短冷却会每分钟白撞同一模型，改为长冷却让备选真正接管。
+    "'code': '400001'",
+    '"code": "400001"',
     "'code': '1211'",
     '"code": "1211"',
     "service id does not exist",
@@ -582,6 +585,11 @@ def get_configured_failover_client(
     model = None
     if model_id:
         model = db.query(AIModel).filter(AIModel.id == model_id).first()
+        if model is None:
+            logger.warning(
+                "请求的 AI 模型 id=%s 不存在，回退默认模型",
+                model_id,
+            )
     if not model:
         model = db.query(AIModel).filter(AIModel.is_default == True).first()  # noqa: E712
     if not model:

@@ -186,6 +186,7 @@ def _resolve_news_analysis_model_id(db) -> int | None:
 
     优先级：数据库 ``AppSettings('news_analysis_model_id')`` 非空值（设置页即时生效）
     > 环境变量 ``NEWS_ANALYSIS_MODEL_ID`` > None（跟随全局默认模型）。
+    若配置的 id 在 ``ai_models`` 中已不存在，告警并返回 None，避免静默撞已删除模型。
     """
     raw = ""
     try:
@@ -205,9 +206,22 @@ def _resolve_news_analysis_model_id(db) -> int | None:
         return None
     try:
         mid = int(raw)
-        return mid if mid > 0 else None
     except ValueError:
         return None
+    if mid <= 0:
+        return None
+    try:
+        from src.platform.persistence.models import AIModel
+
+        if db.query(AIModel.id).filter(AIModel.id == mid).first() is None:
+            logger.warning(
+                "news_analysis_model_id=%s 对应模型已不存在，回退全局默认模型",
+                mid,
+            )
+            return None
+    except Exception:
+        logger.debug("校验 news_analysis_model_id 失败，仍尝试使用 id=%s", mid, exc_info=True)
+    return mid
 
 
 def _load_analysis_client():
@@ -236,6 +250,12 @@ def invalidate_analysis_client_cache() -> None:
     global _analysis_client_reload_nonce
     _analysis_client_reload_nonce += 1
     reset_analysis_breaker()
+    try:
+        from src.platform.ai.ai_failover import clear_ai_failover_state
+
+        clear_ai_failover_state()
+    except Exception:
+        logger.debug("清空 AI failover 冷却失败(已忽略)", exc_info=True)
 
 
 def should_run_fast_ingest(phase: str, now: datetime | None = None) -> bool:
@@ -745,6 +765,16 @@ class NewsFlowScheduler:
             )
             elapsed = max(0.0, time.monotonic() - t0)
             self._metric_fast_path_sec.append(elapsed)
+            # 全量刷新占锁时勿丢票：挂回 pending，短延迟后合并补跑（复用 Trailing Debounce）。
+            if (fast_res or {}).get("skipped") == "refresh_busy":
+                self._pending_fast_symbols.update(uniq)
+                self._schedule_fast_path_flush(1.5)
+                logger.info(
+                    "[事件驱动] 快车道遇全量刷新忙，%s 只标的已挂起待补跑（耗时 %.2fs）",
+                    len(uniq),
+                    elapsed,
+                )
+                return
             actionable = list((fast_res or {}).get("actionable_symbols") or [])
             if actionable:
                 now_scan = time.monotonic()

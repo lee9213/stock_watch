@@ -643,7 +643,9 @@ class AssistantService:
             if model
             else None
         )
-        return build_failover_client(model, provider, db=self._repository.session)
+        return build_failover_client(
+            model, provider, db=self._repository.session, attempt_timeout=60.0
+        )
 
     def build_context_compression_client(self):
         """Resolve the optional summary model through the shared failover path."""

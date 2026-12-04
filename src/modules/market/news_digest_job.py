@@ -271,7 +271,8 @@ async def _ask_digest(prompt: str) -> tuple[dict | None, str | None]:
     try:
         from src.platform.ai.ai_failover import get_configured_failover_client
 
-        client = get_configured_failover_client(db)
+        # 与新闻分析对齐：单候选墙钟超时，避免主模型挂起拖满 120s 才切备选。
+        client = get_configured_failover_client(db, attempt_timeout=45.0)
         model_name = getattr(client, "model", None)
         if not model_name:
             logger.warning("新闻速览跳过：未配置模型")

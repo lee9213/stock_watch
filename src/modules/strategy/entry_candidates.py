@@ -2258,14 +2258,44 @@ def _fetch_quotes_and_klines(
                 elif summary:
                     kline_summary_map[k] = summary
         else:
-            from concurrent.futures import ThreadPoolExecutor
+            # as_completed + shutdown(wait=False)：预算耗尽后不再等待已提交的 in-flight，
+            # 避免「只跳过未开工、整轮仍拖尾 45s+最慢几只」卡死 refresh_state。
+            from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kline") as pool:
-                for k, summary, timed_out in pool.map(_fetch_one, fetch_candidates):
-                    if timed_out:
-                        skipped_budget += 1
-                    elif summary:
-                        kline_summary_map[k] = summary
+            pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kline")
+            try:
+                futures = {
+                    pool.submit(_fetch_one, key): key for key in fetch_candidates
+                }
+                pending = set(futures)
+                while pending:
+                    rem = (
+                        None
+                        if deadline is None
+                        else max(0.0, deadline - time.monotonic())
+                    )
+                    if rem is not None and rem <= 0:
+                        skipped_budget += len(pending)
+                        break
+                    done, pending = wait(
+                        pending,
+                        timeout=rem,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if not done:
+                        skipped_budget += len(pending)
+                        break
+                    for fut in done:
+                        try:
+                            k, summary, timed_out = fut.result()
+                        except Exception:
+                            continue
+                        if timed_out:
+                            skipped_budget += 1
+                        elif summary:
+                            kline_summary_map[k] = summary
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
         if skipped_budget > 0:
             logger.info(
                 "[候选池] K线批量拉取达到墙钟预算 %.0fs，跳过剩余 %s/%s 只并交由历史K线兜底",

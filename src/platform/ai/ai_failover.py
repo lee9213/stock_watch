@@ -56,6 +56,14 @@ _AI_FAIL_UNTIL: dict[str, float] = {}
 _AI_FAIL_COOLDOWN_S = 60.0
 # 欠费/余额不足/鉴权失效/模型 404/服务模型不匹配等不可短期自愈故障使用长冷却，避免每 60s 白撞主模型
 _AI_QUOTA_OR_AUTH_COOLDOWN_S = 900.0
+# MaaS 单模型网关拒单（400001）：中长冷却当前模型即可；不可同服务连坐，否则会误伤同池可用模型（如 hy-role）。
+_AI_GATEWAY_REJECT_COOLDOWN_S = 300.0
+_GATEWAY_REJECT_MARKERS = (
+    "'code': '400001'",
+    '"code": "400001"',
+    "rejected by an internal maas component",
+    "internal maas component",
+)
 _LONG_COOLDOWN_MARKERS = (
     "余额不足",
     "无可用资源包",
@@ -75,9 +83,6 @@ _LONG_COOLDOWN_MARKERS = (
     '"code": "401008"',
     "'code': '401006'",
     '"code": "401006"',
-    # MaaS 网关内部拒单：短冷却会每分钟白撞同一模型，改为长冷却让备选真正接管。
-    "'code': '400001'",
-    '"code": "400001"',
     "'code': '1211'",
     '"code": "1211"',
     "service id does not exist",
@@ -89,10 +94,7 @@ _LONG_COOLDOWN_MARKERS = (
 # 服务商/配置/网关内部异常类 HTTP 400：并非用户 prompt 内容问题，应切换备选模型而非判为 FATAL 中止降级
 _PROVIDER_OR_CONFIG_400_MARKERS = (
     *_LONG_COOLDOWN_MARKERS,
-    "'code': '400001'",
-    '"code": "400001"',
-    "rejected by an internal maas component",
-    "internal maas component",
+    *_GATEWAY_REJECT_MARKERS,
 )
 
 
@@ -103,6 +105,14 @@ def clear_ai_failover_state() -> None:
 
 def _is_cooling(label: str) -> bool:
     return time.monotonic() < _AI_FAIL_UNTIL.get(label, 0.0)
+
+
+def _is_gateway_reject_error(exc: Exception | None) -> bool:
+    """单模型 MaaS 网关拒单（如 400001）：应冷却该模型，但不要同服务连坐。"""
+    if exc is None:
+        return False
+    msg = str(exc).lower()
+    return any(m in msg for m in _GATEWAY_REJECT_MARKERS)
 
 
 def _is_long_cooldown_error(exc: Exception | None) -> bool:
@@ -118,6 +128,13 @@ def _is_long_cooldown_error(exc: Exception | None) -> bool:
     return any(m in msg for m in _LONG_COOLDOWN_MARKERS)
 
 
+def _is_peer_cooldown_error(exc: Exception | None) -> bool:
+    """仅账户/鉴权/配额类故障才同服务整组冷却；400001 等模型级拒单不连坐。"""
+    if exc is None or _is_gateway_reject_error(exc):
+        return False
+    return _is_long_cooldown_error(exc)
+
+
 def _looks_like_provider_or_config_400(exc: Exception) -> bool:
     """判断 HTTP 400 是否属于服务商配置/账户配额/内部网关拒单（可切换备选模型）。"""
     msg = str(exc).lower()
@@ -130,12 +147,24 @@ def _mark_fail(
     *,
     peer_labels: list[str] | None = None,
 ) -> float:
-    """标记失败冷却。配额/鉴权类长冷却时，同服务的 peer_labels 一并冷却，避免同池连撞。"""
-    cooldown = _AI_QUOTA_OR_AUTH_COOLDOWN_S if _is_long_cooldown_error(exc) else _AI_FAIL_COOLDOWN_S
+    """标记失败冷却。
+
+    - 402/欠费/鉴权：长冷却，并可连坐同服务候选；
+    - 400001 等网关拒单：中长冷却**仅当前模型**，避免误伤同池可用模型；
+    - 其它可降级错误：短冷却。
+    """
+    if _is_gateway_reject_error(exc):
+        cooldown = _AI_GATEWAY_REJECT_COOLDOWN_S
+        labels = [label]
+    elif _is_long_cooldown_error(exc):
+        cooldown = _AI_QUOTA_OR_AUTH_COOLDOWN_S
+        labels = [label]
+        if peer_labels and _is_peer_cooldown_error(exc):
+            labels = list(dict.fromkeys([label, *peer_labels]))
+    else:
+        cooldown = _AI_FAIL_COOLDOWN_S
+        labels = [label]
     until = time.monotonic() + cooldown
-    labels = [label]
-    if peer_labels and _is_long_cooldown_error(exc):
-        labels = list(dict.fromkeys([label, *peer_labels]))
     for lbl in labels:
         _AI_FAIL_UNTIL[lbl] = until
     return cooldown

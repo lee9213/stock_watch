@@ -39,6 +39,21 @@ _locks: dict[str, threading.Lock] = {}
 _write_locks: dict[str, threading.Lock] = {}
 _states: dict[str, dict] = {}
 _loaded: set[str] = set()
+# 全量刷新 finish 后回调（如快车道 pending 补跑）；回调不得抛到主流程。
+_finish_hooks: list = []
+
+
+def register_finish_hook(callback) -> None:
+    """注册 ``finish`` 钩子：``callback(name=..., state=...)``。重复注册会被忽略。"""
+    if callback is not None and callback not in _finish_hooks:
+        _finish_hooks.append(callback)
+
+
+def unregister_finish_hook(callback) -> None:
+    try:
+        _finish_hooks.remove(callback)
+    except ValueError:
+        pass
 
 
 def _empty_state() -> dict:
@@ -191,6 +206,11 @@ def finish(
         )
         current = dict(state)
     _persist(name, current)
+    for hook in list(_finish_hooks):
+        try:
+            hook(name=name, state=current)
+        except Exception:
+            logger.debug("refresh_state finish hook 异常(已忽略)", exc_info=True)
     return current
 
 

@@ -332,12 +332,16 @@ class NewsFlowScheduler:
             },
         )
         self._ingesting = False
+        # 高频快采与全量采集分锁：全量占锁时快通道仍可旁路入库，避免 cls/eastmoney 被挤掉。
+        self._ingesting_fast = False
         self._digesting = False
         self._manual_ingest_until = 0.0
         # 手动「立即采集」后的免攒批窗口：用户主动点的时候不该让他等 30 分钟。
         self._force_immediate_until = 0.0
         # 上轮采集完成时刻（monotonic），用于按市场阶段节流（见 _ingest_job）。
         self._last_ingest_at = 0.0
+        # refresh_busy 指数退避（秒）：5 → 15 → 30，finish 钩子触发时重置。
+        self._fast_busy_backoff_sec = 5.0
         self._analyze_queue: asyncio.Queue[int] = asyncio.Queue(
             maxsize=ANALYZE_QUEUE_MAXSIZE
         )
@@ -765,16 +769,20 @@ class NewsFlowScheduler:
             )
             elapsed = max(0.0, time.monotonic() - t0)
             self._metric_fast_path_sec.append(elapsed)
-            # 全量刷新占锁时勿丢票：挂回 pending，短延迟后合并补跑（复用 Trailing Debounce）。
+            # 全量刷新占锁时勿丢票：挂回 pending，指数退避或等 finish 钩子补跑。
             if (fast_res or {}).get("skipped") == "refresh_busy":
                 self._pending_fast_symbols.update(uniq)
-                self._schedule_fast_path_flush(1.5)
+                delay = float(self._fast_busy_backoff_sec or 5.0)
+                self._fast_busy_backoff_sec = min(30.0, max(5.0, delay) * 2.0)
+                self._schedule_fast_path_flush(delay, replace=True)
                 logger.info(
-                    "[事件驱动] 快车道遇全量刷新忙，%s 只标的已挂起待补跑（耗时 %.2fs）",
+                    "[事件驱动] 快车道遇全量刷新忙，%s 只标的已挂起 %.1fs 后补跑（耗时 %.2fs）",
                     len(uniq),
+                    delay,
                     elapsed,
                 )
                 return
+            self._fast_busy_backoff_sec = 5.0
             actionable = list((fast_res or {}).get("actionable_symbols") or [])
             if actionable:
                 now_scan = time.monotonic()
@@ -794,7 +802,7 @@ class NewsFlowScheduler:
                         actionable,
                         elapsed,
                     )
-                    await ENGINE.scan_once()
+                    await ENGINE.request_scan_soon()
                 else:
                     self._pending_entry_scan = True
                     self._schedule_entry_scan_flush(rem_scan)
@@ -817,7 +825,7 @@ class NewsFlowScheduler:
                 from src.modules.paper_trading.paper_trading_engine import ENGINE
 
                 logger.info("[事件驱动] 冷却期后补扫快车道新产出的可执行信号")
-                await ENGINE.scan_once()
+                await ENGINE.request_scan_soon()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -827,10 +835,12 @@ class NewsFlowScheduler:
             _flush(), name="news_flow_entry_scan_flush"
         )
 
-    def _schedule_fast_path_flush(self, delay_sec: float) -> None:
+    def _schedule_fast_path_flush(self, delay_sec: float, *, replace: bool = False) -> None:
         """冷却期结束后把期间积攒的待刷新标的合并补跑一次快车道，确保零漏票。"""
         if self._fast_flush_task is not None and not self._fast_flush_task.done():
-            return
+            if not replace:
+                return
+            self._fast_flush_task.cancel()
 
         async def _flush() -> None:
             try:
@@ -853,6 +863,26 @@ class NewsFlowScheduler:
             _flush(), name="news_flow_fast_path_flush"
         )
 
+    def _on_opportunity_refresh_finish(self, *, name: str, state: dict) -> None:
+        """全量机会刷新结束后立刻冲一次 pending 快车道，避免固定退避空转。
+
+        ``finish`` 常在工作线程调用，因此用 ``call_soon_threadsafe`` 回到事件循环。
+        """
+        if name != "refresh" or not self._pending_fast_symbols:
+            return
+        self._fast_busy_backoff_sec = 5.0
+        loop = getattr(self, "_asyncio_loop", None)
+        if loop is None or not loop.is_running():
+            return
+
+        def _kick() -> None:
+            self._schedule_fast_path_flush(0.2, replace=True)
+
+        try:
+            loop.call_soon_threadsafe(_kick)
+        except Exception:
+            logger.debug("调度快车道 finish 补跑失败", exc_info=True)
+
     def _schedule_exit_scan_flush(self, delay_sec: float) -> None:
         """利空风控冷却期结束后若期间仍有持仓命中利空，自动补扫一次模拟盘。"""
         if self._exit_flush_task is not None and not self._exit_flush_task.done():
@@ -869,7 +899,7 @@ class NewsFlowScheduler:
                 from src.modules.paper_trading.paper_trading_engine import ENGINE
 
                 logger.info("[事件驱动] 冷却期后补扫持仓重大利空风控")
-                await ENGINE.scan_once()
+                await ENGINE.request_scan_soon()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -934,7 +964,7 @@ class NewsFlowScheduler:
                 from src.modules.paper_trading.paper_trading_engine import ENGINE
 
                 logger.info("[事件驱动] 持仓命中直接重大利空，立即触发模拟盘风控扫描")
-                await ENGINE.scan_once()
+                await ENGINE.request_scan_soon()
             except Exception:
                 logger.debug("事件驱动触发模拟盘风控扫描失败", exc_info=True)
 
@@ -1110,6 +1140,7 @@ class NewsFlowScheduler:
         self._force_immediate_until = (
             time.monotonic() + FORCE_IMMEDIATE_AFTER_MANUAL_SEC
         )
+        # 全量互斥；快采可并行，手动走全量路径。
         result = await self._run_ingest(trigger_source="manual")
         if result is None:
             return {"status": "busy"}
@@ -1127,10 +1158,19 @@ class NewsFlowScheduler:
         job_id: str = "news_flow_ingest",
         update_throttle_clock: bool = True,
     ) -> dict | None:
-        """采集一轮并把新 id 入分析队列；已有采集在跑时返回 None。"""
-        if self._ingesting:
-            return None
-        self._ingesting = True
+        """采集一轮并把新 id 入分析队列；同类采集已在跑时返回 None。
+
+        高频快采（``only_sources``）与全量采集分锁，全量占锁时快通道仍可旁路写入。
+        """
+        is_fast = bool(only_sources)
+        if is_fast:
+            if self._ingesting_fast:
+                return None
+            self._ingesting_fast = True
+        else:
+            if self._ingesting:
+                return None
+            self._ingesting = True
         created_ids: list[int] = []
         counts: dict[str, int] = {}
         failed = False
@@ -1184,7 +1224,10 @@ class NewsFlowScheduler:
             failed = True
             logger.exception("事件驱动采集失败 job_id=%s", job_id)
         finally:
-            self._ingesting = False
+            if is_fast:
+                self._ingesting_fast = False
+            else:
+                self._ingesting = False
         if not failed and update_throttle_clock:
             # 只有成功的全量轮次才推进节流时钟：失败时下一 tick 应立刻重试，
             # 高频主源轮次不应干扰全量采集节流。
@@ -1350,8 +1393,15 @@ class NewsFlowScheduler:
         self.scheduler.start()
         from src.platform.scheduling.job_manager import apply_configs_to_scheduler
         from src.platform.scheduling.scheduler_registry import register
+        from src.modules.strategy import refresh_state
+
         register("news_flow", self.scheduler)
         apply_configs_to_scheduler("news_flow", self.scheduler, timezone=self.scheduler.timezone)
+        try:
+            self._asyncio_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._asyncio_loop = None
+        refresh_state.register_finish_hook(self._on_opportunity_refresh_finish)
         global _active_scheduler
         _active_scheduler = self
         logger.info(
@@ -1373,6 +1423,12 @@ class NewsFlowScheduler:
         global _active_scheduler
         if _active_scheduler is self:
             _active_scheduler = None
+        try:
+            from src.modules.strategy import refresh_state
+
+            refresh_state.unregister_finish_hook(self._on_opportunity_refresh_finish)
+        except Exception:
+            pass
         for task in self._push_tasks:
             if task is not None and not task.done():
                 task.cancel()

@@ -5,7 +5,13 @@ from openai import BadRequestError
 
 from pan_investment_research import ModelReply
 
-from src.platform.ai.ai_failover import _mark_fail, _mark_ok, classify_ai_error, ERR_FATAL
+from src.platform.ai.ai_failover import (
+    _is_cooling,
+    _mark_fail,
+    _mark_ok,
+    classify_ai_error,
+    ERR_FATAL,
+)
 from src.platform.ai.usage_recorder import llm_usage_context
 
 _EXTRAS_REJECT_MARKERS = (
@@ -19,9 +25,30 @@ _EXTRAS_REJECT_MARKERS = (
 )
 
 
+def _normalize_candidate(item) -> tuple:
+    """兼容 Failover 2 元组 (client, label) 与 3 元组 (client, label, service_key)。"""
+    if item is None:
+        raise ValueError("empty research model candidate")
+    if len(item) == 2:
+        client, label = item
+        return client, label, str(label)
+    if len(item) >= 3:
+        client, label, service_key = item[0], item[1], item[2]
+        return client, label, str(service_key or label)
+    raise ValueError(f"unexpected research model candidate shape: {type(item)!r}")
+
+
 class ResearchModelGateway:
     def __init__(self, client):
         self.client = client
+
+    def _peer_labels(self, service_key: str, candidates: list) -> list[str]:
+        peers: list[str] = []
+        for item in candidates:
+            _, label, key = _normalize_candidate(item)
+            if key == service_key:
+                peers.append(label)
+        return peers
 
     @staticmethod
     def _extras(model, tools):
@@ -34,7 +61,7 @@ class ResearchModelGateway:
         lower = (model or "").lower()
         if "glm-5.3" in lower:
             extras["reasoning_effort"] = "low"
-        elif "deepseek" in lower:
+        elif "deepseek" in lower or lower.startswith(("hy3", "hy-", "hunyuan", "minimax")) or "hunyuan" in lower:
             extras["extra_body"] = {"thinking": {"type": "disabled"}}
         return extras
 
@@ -55,10 +82,17 @@ class ResearchModelGateway:
         return ModelReply(content, str(getattr(reply, "model", None) or label), calls, usage, reply.choices[0].finish_reason or "")
 
     async def complete(self, *, role, messages, tools, schema, max_output_tokens, timeout, before_attempt):
-        candidates = self.client._iter_candidates() if hasattr(self.client, "_iter_candidates") else [(self.client, self.client.model)]
+        raw_candidates = (
+            self.client._iter_candidates()
+            if hasattr(self.client, "_iter_candidates")
+            else [(self.client, getattr(self.client, "model", "default"))]
+        )
+        candidates = [_normalize_candidate(item) for item in raw_candidates]
         last_error = None
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        # 全部冷却时允许对主候选做一次恢复探测（与 FailoverAIClient._run 对齐）。
+        force_probe = bool(candidates) and all(_is_cooling(lbl) for _, lbl, _ in candidates)
 
         async def call(client, kwargs):
             remaining = deadline - loop.time()
@@ -66,7 +100,10 @@ class ResearchModelGateway:
                 raise TimeoutError("research model deadline")
             return await client.client.with_options(max_retries=0, timeout=remaining).chat.completions.create(**kwargs)
 
-        for client, label in candidates:
+        for client, label, service_key in candidates:
+            if _is_cooling(label) and not force_probe:
+                continue
+            force_probe = False
             await before_attempt()
             kwargs = {"model": client.model, "messages": messages, "max_tokens": max_output_tokens}
             if tools:
@@ -82,7 +119,11 @@ class ResearchModelGateway:
                 if not can_strip_extras:
                     if classify_ai_error(exc) == ERR_FATAL:
                         raise
-                    _mark_fail(label, exc)
+                    _mark_fail(
+                        label,
+                        exc,
+                        peer_labels=self._peer_labels(service_key, candidates),
+                    )
                     last_error = exc
                     continue
                 # JSON mode / thinking extras rejected by this endpoint: retry the same candidate without extras.
@@ -92,7 +133,11 @@ class ResearchModelGateway:
                 except Exception as retry_exc:
                     if classify_ai_error(retry_exc) == ERR_FATAL:
                         raise
-                    _mark_fail(label, retry_exc)
+                    _mark_fail(
+                        label,
+                        retry_exc,
+                        peer_labels=self._peer_labels(service_key, candidates),
+                    )
                     last_error = retry_exc
                     continue
                 return self._reply(reply, label, client=client, messages=messages, role=role)

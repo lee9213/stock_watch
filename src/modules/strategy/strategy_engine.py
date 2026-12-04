@@ -2116,10 +2116,12 @@ def refresh_strategy_signals_for_symbols(
             "actionable_symbols": [],
         }
 
-    with refresh_state.fast_write_guard(name="refresh", timeout_sec=15.0) as acquired:
+    # 忙时快速失败（0.5s）：由调度层挂 pending，等 refresh finish 钩子补跑，
+    # 避免每次空等满 15s 形成忙等环。注释「全量已覆盖」不可靠——刷新可能已过装载点。
+    with refresh_state.fast_write_guard(name="refresh", timeout_sec=0.5) as acquired:
         if not acquired:
             logger.info(
-                "[策略层] 全量机会刷新进行中，跳过本轮事件快车道 symbols=%s（全量刷新完成后已覆盖）",
+                "[策略层] 全量机会刷新进行中，跳过本轮事件快车道 symbols=%s（交由 pending 补跑）",
                 norm_symbols,
             )
             return {

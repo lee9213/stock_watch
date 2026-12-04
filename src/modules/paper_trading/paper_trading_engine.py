@@ -12,7 +12,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func
+from sqlalchemy import String, cast, func, or_
 from sqlalchemy.orm import Session
 
 from src.platform.marketdata.marketdata_client import md_quote_rows
@@ -855,6 +855,10 @@ def quote_sell_block_reason(
 class PaperTradingEngine:
     """模拟盘扫描引擎。"""
 
+    def __init__(self) -> None:
+        self._scan_running = False
+        self._scan_requested = False
+
     def _get_or_create_account(self, db: Session) -> PaperTradingAccount:
         account = db.query(PaperTradingAccount).first()
         if not account:
@@ -1497,6 +1501,8 @@ class PaperTradingEngine:
         if not symbol:
             return None
         with db.no_autoflush:
+            # 粗筛：digest / relations_stocks 文本含代码，避免全局 Top-N 漏掉本持仓利空。
+            symbol_like = f"%{symbol}%"
             rows = (
                 db.query(MarketNews)
                 .filter(
@@ -1504,9 +1510,13 @@ class PaperTradingEngine:
                     MarketNews.news_time >= window_start_naive,
                     MarketNews.relation_level >= int(NEWS_BEARISH_EXIT_RELATION),
                     MarketNews.bullish_level <= int(NEWS_BEARISH_EXIT_BULLISH),
+                    or_(
+                        MarketNews.digest.like(symbol_like),
+                        cast(MarketNews.relations_stocks, String).like(symbol_like),
+                    ),
                 )
                 .order_by(MarketNews.news_time.desc())
-                .limit(50)
+                .limit(80)
                 .all()
             )
         for n in rows:
@@ -1601,11 +1611,25 @@ class PaperTradingEngine:
             db.close()
 
     async def scan_once(self) -> dict:
-        """异步扫描入口。"""
-        result = await asyncio.to_thread(self._scan_sync)
-        # 发送通知（异步，失败不影响交易）
-        await self._send_notifications(result)
-        return result
+        """异步扫描入口；并发唤醒合并为一次完整扫描（尾调用吸收 pending）。"""
+        if self._scan_running:
+            self._scan_requested = True
+            return {"status": "coalesced", "opened": 0, "closed": 0}
+        self._scan_running = True
+        last: dict = {"status": "ok", "opened": 0, "closed": 0}
+        try:
+            while True:
+                self._scan_requested = False
+                last = await asyncio.to_thread(self._scan_sync)
+                await self._send_notifications(last)
+                if not self._scan_requested:
+                    return last
+        finally:
+            self._scan_running = False
+
+    async def request_scan_soon(self) -> dict:
+        """事件驱动合并唤醒：忙则挂起一次尾扫，闲则立即扫。"""
+        return await self.scan_once()
 
     @_account_mutation
     def close_position_manual(self, position_id: int) -> dict:

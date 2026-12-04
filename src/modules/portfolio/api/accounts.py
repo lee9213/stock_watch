@@ -992,7 +992,7 @@ def _prepare_portfolio_review(
         )
         user_content = ("Portfolio overview:\n" if english else "组合概况:\n") + "\n".join(lines)
         return {
-            "client": get_configured_failover_client(db, model_id),
+            "client": get_configured_failover_client(db, model_id, attempt_timeout=60.0),
             "system_prompt": system_prompt,
             "user_content": user_content,
             "meta": {

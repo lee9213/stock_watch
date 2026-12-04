@@ -270,7 +270,7 @@ async def add_position_eval(req: AddPositionEvalRequest, db: Session = Depends(g
     try:
         from src.platform.ai.usage_recorder import llm_usage_context
 
-        client = get_configured_failover_client(db, req.model_id)
+        client = get_configured_failover_client(db, req.model_id, attempt_timeout=60.0)
         with llm_usage_context(scene="position_eval"):
             content = await client.chat(system_prompt, user_content, temperature=0.3)
     except Exception as exc:
@@ -362,7 +362,7 @@ async def announcement_eval(req: AnnouncementEvalRequest, db: Session = Depends(
     try:
         from src.platform.ai.ai_client import chat_fast
 
-        client = get_configured_failover_client(db, req.model_id)
+        client = get_configured_failover_client(db, req.model_id, attempt_timeout=60.0)
         content = await chat_fast(
             client,
             system_prompt,

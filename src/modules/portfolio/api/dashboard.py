@@ -456,7 +456,7 @@ async def curate_today(req: CurateRequest, db: Session = Depends(get_db)):
     try:
         from src.platform.ai.ai_client import chat_fast
 
-        client = get_configured_failover_client(db, req.model_id)
+        client = get_configured_failover_client(db, req.model_id, attempt_timeout=60.0)
         content = await chat_fast(
             client,
             system_prompt,

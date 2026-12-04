@@ -963,6 +963,36 @@ def count_pending_analysis(
     return int(query.scalar() or 0)
 
 
+def reset_exhausted_analyze_failures(
+    db: Session,
+    *,
+    newer_than: datetime | None = None,
+) -> int:
+    """重置「失败次数用尽但仍未分析」的快讯，使其重新进入补扫。
+
+    用于服务商级 400（如 MaaS 400001）被误判为内容拒答、扣满 MAX_ANALYZE_FAILS 后的恢复。
+    仅重置 ``analyzed=0`` 且 ``analyze_fail_count >= MAX_ANALYZE_FAILS`` 的行；可选按入库时间窗口限制。
+    """
+    query = db.query(MarketNews).filter(
+        MarketNews.analyzed == 0,
+        MarketNews.analyze_fail_count >= MAX_ANALYZE_FAILS,
+    )
+    if newer_than is not None:
+        cutoff = (
+            newer_than.astimezone(timezone.utc).replace(tzinfo=None)
+            if newer_than.tzinfo is not None
+            else newer_than
+        )
+        query = query.filter(MarketNews.created_at >= cutoff)
+    rows = query.all()
+    if not rows:
+        return 0
+    for row in rows:
+        row.analyze_fail_count = 0
+    db.commit()
+    return len(rows)
+
+
 def list_unanalyzed(
     db: Session,
     limit: int = 8,

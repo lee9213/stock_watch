@@ -215,10 +215,15 @@ def _load_analysis_client():
     try:
         from src.platform.ai.ai_failover import get_configured_failover_client
 
+        from src.modules.market.news_analysis import ANALYZE_ATTEMPT_TIMEOUT_SEC
+
         model_id = _resolve_news_analysis_model_id(db)
+        attempt_timeout = float(ANALYZE_ATTEMPT_TIMEOUT_SEC)
         if model_id is not None:
-            return get_configured_failover_client(db, model_id=model_id)
-        return get_configured_failover_client(db)
+            return get_configured_failover_client(
+                db, model_id=model_id, attempt_timeout=attempt_timeout
+            )
+        return get_configured_failover_client(db, attempt_timeout=attempt_timeout)
     finally:
         db.close()
 
@@ -1241,6 +1246,27 @@ class NewsFlowScheduler:
 
     def start(self) -> None:
         self._ensure_workers()
+        # 恢复被服务商级 400 误扣满失败次数的快讯，使其重新进入补扫窗口。
+        try:
+            from src.modules.market.news_store import reset_exhausted_analyze_failures
+
+            db = SessionLocal()
+            try:
+                newer_than = (
+                    datetime.now(timezone.utc) - timedelta(hours=int(CATCHUP_MAX_AGE_HOURS))
+                    if CATCHUP_MAX_AGE_HOURS > 0
+                    else None
+                )
+                recovered = reset_exhausted_analyze_failures(db, newer_than=newer_than)
+                if recovered:
+                    logger.info(
+                        "已重置 %s 条失败次数用尽的待分析快讯，重新纳入补扫",
+                        recovered,
+                    )
+            finally:
+                db.close()
+        except Exception:
+            logger.debug("启动时重置失败次数用尽快讯异常", exc_info=True)
         # 盘中全源：09:00-14:57 每 3 分钟；盘后：15:00-次日 08:00 每 15 分钟。
         self.scheduler.add_job(
             self._ingest_job,

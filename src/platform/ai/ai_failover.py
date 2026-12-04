@@ -21,6 +21,7 @@ total_tokens_used` 等属性,兼容 TradingAgents 等需要底层配置的调用
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Callable
@@ -41,6 +42,9 @@ from src.platform.observability.log_context import get_log_context
 
 logger = logging.getLogger(__name__)
 
+# Failover 候选:(client, label, service_key)；service_key 用于同服务配额耗尽时整组冷却
+Candidate = tuple[AIClient, str, str]
+
 # ── 错误类别 ───────────────────────────────────────────────────────────
 ERR_PARAM = "param"    # 参数不兼容:摘参重试同模型
 ERR_SWITCH = "switch"  # 可降级:换下一候选 + 记冷却
@@ -50,7 +54,7 @@ ERR_FATAL = "fatal"    # 不可降级:直接抛(prompt/内容类)
 # key = 模型标签(如 "智谱/glm-4-flash");value = 冷却截止的 monotonic 时间戳。
 _AI_FAIL_UNTIL: dict[str, float] = {}
 _AI_FAIL_COOLDOWN_S = 60.0
-# 欠费/余额不足/鉴权失效/模型 404 等不可短期自愈故障使用长冷却，避免每 60s 白撞主模型
+# 欠费/余额不足/鉴权失效/模型 404/服务模型不匹配等不可短期自愈故障使用长冷却，避免每 60s 白撞主模型
 _AI_QUOTA_OR_AUTH_COOLDOWN_S = 900.0
 _LONG_COOLDOWN_MARKERS = (
     "余额不足",
@@ -59,6 +63,7 @@ _LONG_COOLDOWN_MARKERS = (
     "额度已耗尽",
     "free trial quota",
     "insufficient_quota",
+    "insufficient balance",
     "quota exceeded",
     "billing",
     "account overdue",
@@ -68,6 +73,23 @@ _LONG_COOLDOWN_MARKERS = (
     "code=1113",
     "'code': '401008'",
     '"code": "401008"',
+    "'code': '401006'",
+    '"code": "401006"',
+    "'code': '1211'",
+    '"code": "1211"',
+    "service id does not exist",
+    "model does not match",
+    "model_not_found",
+    "model does not exist",
+    "模型不存在",
+)
+# 服务商/配置/网关内部异常类 HTTP 400：并非用户 prompt 内容问题，应切换备选模型而非判为 FATAL 中止降级
+_PROVIDER_OR_CONFIG_400_MARKERS = (
+    *_LONG_COOLDOWN_MARKERS,
+    "'code': '400001'",
+    '"code": "400001"',
+    "rejected by an internal maas component",
+    "internal maas component",
 )
 
 
@@ -81,7 +103,7 @@ def _is_cooling(label: str) -> bool:
 
 
 def _is_long_cooldown_error(exc: Exception | None) -> bool:
-    """判断是否为欠费/配额耗尽/鉴权失效/端点不存在等不可短期自愈的故障。"""
+    """判断是否为欠费/配额耗尽/鉴权失效/端点不存在/模型配置不匹配等不可短期自愈的故障。"""
     if exc is None:
         return False
     if isinstance(exc, (AuthenticationError, PermissionDeniedError, NotFoundError)):
@@ -93,9 +115,26 @@ def _is_long_cooldown_error(exc: Exception | None) -> bool:
     return any(m in msg for m in _LONG_COOLDOWN_MARKERS)
 
 
-def _mark_fail(label: str, exc: Exception | None = None) -> float:
+def _looks_like_provider_or_config_400(exc: Exception) -> bool:
+    """判断 HTTP 400 是否属于服务商配置/账户配额/内部网关拒单（可切换备选模型）。"""
+    msg = str(exc).lower()
+    return any(m in msg for m in _PROVIDER_OR_CONFIG_400_MARKERS)
+
+
+def _mark_fail(
+    label: str,
+    exc: Exception | None = None,
+    *,
+    peer_labels: list[str] | None = None,
+) -> float:
+    """标记失败冷却。配额/鉴权类长冷却时，同服务的 peer_labels 一并冷却，避免同池连撞。"""
     cooldown = _AI_QUOTA_OR_AUTH_COOLDOWN_S if _is_long_cooldown_error(exc) else _AI_FAIL_COOLDOWN_S
-    _AI_FAIL_UNTIL[label] = time.monotonic() + cooldown
+    until = time.monotonic() + cooldown
+    labels = [label]
+    if peer_labels and _is_long_cooldown_error(exc):
+        labels = list(dict.fromkeys([label, *peer_labels]))
+    for lbl in labels:
+        _AI_FAIL_UNTIL[lbl] = until
     return cooldown
 
 
@@ -121,6 +160,9 @@ def _looks_like_param_error(exc: Exception) -> bool:
 
 def classify_ai_error(exc: Exception) -> str:
     """把 AI 调用异常分流到三类:ERR_PARAM / ERR_SWITCH / ERR_FATAL。"""
+    # 单候选墙钟超时（asyncio.wait_for）与 SDK 超时同等视为可降级
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return ERR_SWITCH
     # 网络 / 超时 / 5xx / 限流 / 鉴权失效 / 权限 / 厂商模型 404 → 换下一候选模型
     if isinstance(
         exc,
@@ -135,8 +177,10 @@ def classify_ai_error(exc: Exception) -> str:
         ),
     ):
         return ERR_SWITCH
-    # 400 / 422:区分"参数不兼容"(摘参重试)与"内容/prompt 问题"(直接抛)
+    # 400 / 422:先识别服务商配置/欠费/内部网关拒单(可切下一候选),再区分参数不兼容(摘参重试)与内容问题(直接抛)
     if isinstance(exc, BadRequestError):
+        if _looks_like_provider_or_config_400(exc):
+            return ERR_SWITCH
         return ERR_PARAM if _looks_like_param_error(exc) else ERR_FATAL
     # 其余带 HTTP 状态码的异常:402(欠费/配额耗尽)/408(超时)/429/5xx 视为可降级,其余 4xx 视为致命
     status = getattr(exc, "status_code", None)
@@ -152,22 +196,39 @@ class FailoverAIClient:
     """按候选链顺序尝试的 AI 客户端包装。
 
     Args:
-        candidates: [(AIClient, 模型标签), ...],第 0 个为主模型。
+        candidates: [(AIClient, 模型标签)] 或 [(AIClient, 模型标签, service_key)]；
+            第 0 个为主模型。service_key 缺省时回退为 base_url。
         on_switch: 可选回调 (from_label, exc);发生降级切换时调用,
             供 chat SSE 端点把 failover 事件推给前端(可选)。
+        attempt_timeout: 单个候选的墙钟超时秒数；超时视为可降级错误并立即切下一候选。
+            外层再包整链 wait_for 会在主模型挂起时饿死备选，新闻分析等场景应设此值。
     """
 
     def __init__(
         self,
-        candidates: list[tuple[AIClient, str]],
+        candidates: list[tuple[AIClient, str]] | list[Candidate],
         on_switch: Callable[[str, Exception], None] | None = None,
+        *,
+        attempt_timeout: float | None = None,
     ):
         if not candidates:
             raise ValueError("FailoverAIClient 需要至少一个候选模型")
-        self.candidates = candidates
+        normalized: list[Candidate] = []
+        for item in candidates:
+            if len(item) == 2:
+                client, label = item  # type: ignore[misc]
+                service_key = f"{getattr(client, 'base_url', '')}|{getattr(client, 'api_key', '')[:8]}"
+                normalized.append((client, label, service_key))
+            else:
+                client, label, service_key = item  # type: ignore[misc]
+                normalized.append((client, label, str(service_key or label)))
+        self.candidates = normalized
         self.on_switch = on_switch
+        self.attempt_timeout = (
+            float(attempt_timeout) if attempt_timeout is not None and float(attempt_timeout) > 0 else None
+        )
         # 实际使用的模型标签,默认主模型;成功调用后更新为真正跑通的那个。
-        self.used_model_label = candidates[0][1]
+        self.used_model_label = normalized[0][1]
 
     # ── 透传属性(兼容把它当普通 AIClient 用的调用方)────────────────
     @property
@@ -192,12 +253,12 @@ class FailoverAIClient:
 
     @property
     def total_tokens_used(self) -> int:
-        return sum(c.total_tokens_used for c, _ in self.candidates)
+        return sum(c.total_tokens_used for c, _, _ in self.candidates)
 
     @property
     def last_usage(self):
         """Expose the latest provider usage from the model that last ran."""
-        for client, label in self.candidates:
+        for client, label, _ in self.candidates:
             if label == self.used_model_label:
                 return getattr(client, "last_usage", None)
         return None
@@ -206,12 +267,15 @@ class FailoverAIClient:
         return await self._primary.list_models()
 
     # ── 候选选取:优先非冷却;全部冷却则取主候选做恢复探测 ──────────
-    def _iter_candidates(self) -> list[tuple[AIClient, str]]:
-        live = [(c, lbl) for c, lbl in self.candidates if not _is_cooling(lbl)]
+    def _iter_candidates(self) -> list[Candidate]:
+        live = [item for item in self.candidates if not _is_cooling(item[1])]
         if live:
             return live
         # 全部在冷却窗口内:降级返回主候选(忽略冷却)做恢复探测,而非直接失败。
         return self.candidates[:1]
+
+    def _peer_labels(self, service_key: str) -> list[str]:
+        return [lbl for _, lbl, key in self.candidates if key == service_key]
 
     def _log_switch(self, label: str, exc: Exception) -> None:
         trace_id = get_log_context().get("trace_id") or "-"
@@ -227,27 +291,48 @@ class FailoverAIClient:
             except Exception:  # noqa: BLE001 — 回调不得影响主流程
                 logger.debug("on_switch 回调异常(已忽略)", exc_info=True)
 
+    async def _call_with_attempt_timeout(self, awaitable):
+        if self.attempt_timeout is None:
+            return await awaitable
+        return await asyncio.wait_for(awaitable, timeout=self.attempt_timeout)
+
     async def _run(self, method_name: str, *args, temperature, **kwargs):
         """非流式方法的通用 failover 执行器。"""
         last_exc: Exception | None = None
-        for client, label in self._iter_candidates():
+        ordered = self._iter_candidates()
+        # 全部冷却时允许对主候选做一次恢复探测；同服务 peer 在本轮被连带冷却后须跳过。
+        force_probe = bool(ordered) and all(_is_cooling(lbl) for _, lbl, _ in self.candidates)
+        for client, label, service_key in ordered:
+            if _is_cooling(label) and not force_probe:
+                continue
+            force_probe = False
             method = getattr(client, method_name)
             try:
-                result = await method(*args, temperature=temperature, **kwargs)
+                result = await self._call_with_attempt_timeout(
+                    method(*args, temperature=temperature, **kwargs)
+                )
                 _mark_ok(label)
                 self.used_model_label = label
                 return result
             except Exception as exc:  # noqa: BLE001
                 kind = classify_ai_error(exc)
                 if kind == ERR_PARAM:
-                    # 摘掉 temperature 重试同一模型一次
+                    # 摘掉可选推理/格式扩展参数与 temperature/max_tokens 重试同一模型一次
                     try:
                         retry_kwargs = dict(kwargs)
                         retry_kwargs["temperature"] = None
-                        # Some OpenAI-compatible services reject max_tokens;
-                        # a summary can still fall back to local normalization.
-                        retry_kwargs.pop("max_tokens", None)
-                        result = await method(*args, **retry_kwargs)
+                        # Some OpenAI-compatible services reject max_tokens or
+                        # vendor-specific reasoning/format extras.
+                        for opt_key in (
+                            "max_tokens",
+                            "reasoning_effort",
+                            "response_format",
+                            "extra_body",
+                        ):
+                            retry_kwargs.pop(opt_key, None)
+                        result = await self._call_with_attempt_timeout(
+                            method(*args, **retry_kwargs)
+                        )
                         _mark_ok(label)
                         self.used_model_label = label
                         return result
@@ -256,8 +341,8 @@ class FailoverAIClient:
                         kind = classify_ai_error(exc2)
                 if kind == ERR_FATAL:
                     raise
-                # ERR_SWITCH:记冷却 + 打日志 + 试下一候选
-                _mark_fail(label, exc)
+                # ERR_SWITCH:记冷却 + 打日志 + 试下一候选；配额类同步冷却同服务候选
+                _mark_fail(label, exc, peer_labels=self._peer_labels(service_key))
                 last_exc = exc
                 self._log_switch(label, exc)
                 continue
@@ -308,7 +393,12 @@ class FailoverAIClient:
         只能安全覆盖"首个 token 之前"的失败;首包后异常直接透出。
         """
         last_exc: Exception | None = None
-        for client, label in self._iter_candidates():
+        ordered = self._iter_candidates()
+        force_probe = bool(ordered) and all(_is_cooling(lbl) for _, lbl, _ in self.candidates)
+        for client, label, service_key in ordered:
+            if _is_cooling(label) and not force_probe:
+                continue
+            force_probe = False
             started = False
             try:
                 stream_kwargs = {"tools": tools, "temperature": temperature}
@@ -342,7 +432,7 @@ class FailoverAIClient:
                         kind = classify_ai_error(exc2)
                 if kind == ERR_FATAL:
                     raise
-                _mark_fail(label, exc)
+                _mark_fail(label, exc, peer_labels=self._peer_labels(service_key))
                 last_exc = exc
                 self._log_switch(label, exc)
                 continue
@@ -366,6 +456,12 @@ def _make_client(
     )
 
 
+def _service_key(service_id: object | None, base_url: str, api_key: str) -> str:
+    if service_id is not None:
+        return f"svc:{service_id}"
+    return f"url:{(base_url or '').rstrip('/')}|{(api_key or '')[:8]}"
+
+
 def build_failover_client(
     primary_model,
     primary_service,
@@ -374,6 +470,7 @@ def build_failover_client(
     db=None,
     settings=None,
     max_fallbacks: int = 3,
+    attempt_timeout: float | None = None,
 ) -> FailoverAIClient:
     """根据主模型 + 库里其余模型构建候选链。
 
@@ -384,13 +481,14 @@ def build_failover_client(
         db: 可选的 Session;传入则复用,否则内部开一个只读会话查备选模型。
         settings: 可选的 Settings(环境变量兜底用)。
         max_fallbacks: 主模型之外最多挂几个备选。
+        attempt_timeout: 单个候选墙钟超时（秒）；新闻分析等场景应传入。
 
     与四级路由自洽:主候选沿用上层已解析结果,备选按 `is_default` 优先、其余按 id
     顺序补齐,天然复用现有 AIService/AIModel 配置体系,无需新增全局配置。
     """
     from src.platform.runtime.config import Settings
 
-    candidates: list[tuple[AIClient, str]] = []
+    candidates: list[Candidate] = []
     primary_model_id = None
 
     if primary_model and primary_service:
@@ -404,6 +502,11 @@ def build_failover_client(
                     platform=str(getattr(primary_service, "name", "") or ""),
                 ),
                 f"{primary_service.name}/{primary_model.model}",
+                _service_key(
+                    getattr(primary_service, "id", None),
+                    str(getattr(primary_service, "base_url", "") or ""),
+                    str(getattr(primary_service, "api_key", "") or ""),
+                ),
             )
         )
         primary_model_id = getattr(primary_model, "id", None)
@@ -413,6 +516,7 @@ def build_failover_client(
             (
                 _make_client(s.ai_base_url, s.ai_api_key, s.ai_model, proxy, platform="env"),
                 f"env/{s.ai_model}",
+                _service_key(None, s.ai_base_url, s.ai_api_key),
             )
         )
 
@@ -449,6 +553,7 @@ def build_failover_client(
                         platform=str(svc.name or ""),
                     ),
                     f"{svc.name}/{m.model}",
+                    _service_key(svc.id, str(svc.base_url or ""), str(svc.api_key or "")),
                 )
             )
     except Exception:  # noqa: BLE001 — 备选查询失败不影响主候选可用
@@ -457,10 +562,15 @@ def build_failover_client(
         if own_session:
             db.close()
 
-    return FailoverAIClient(candidates)
+    return FailoverAIClient(candidates, attempt_timeout=attempt_timeout)
 
 
-def get_configured_failover_client(db, model_id: int | None = None) -> FailoverAIClient:
+def get_configured_failover_client(
+    db,
+    model_id: int | None = None,
+    *,
+    attempt_timeout: float | None = None,
+) -> FailoverAIClient:
     """Select the requested/default persisted model and build its failover chain.
 
     HTTP routers in several business modules need an AI client.  Model selection is
@@ -477,4 +587,4 @@ def get_configured_failover_client(db, model_id: int | None = None) -> FailoverA
     if not model:
         model = db.query(AIModel).first()
     service = db.query(AIService).filter(AIService.id == model.service_id).first() if model else None
-    return build_failover_client(model, service, db=db)
+    return build_failover_client(model, service, db=db, attempt_timeout=attempt_timeout)

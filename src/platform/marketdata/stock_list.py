@@ -387,6 +387,9 @@ def refresh_stock_list() -> list[dict]:
     """Fetch CN stocks and listed ETFs/LOFs; retain failed catalogs without retaining delistings."""
     stocks = []
     failed = set()
+    # 启动时东财偶发断连很常见；若本地已有可用缓存，降为 DEBUG，避免每次启动刷 WARNING。
+    cached_preview = _load_cache(allow_stale=True) or []
+    has_local_cache = len(cached_preview) > 0
     catalogs = (
         ("CN", _fetch_from_eastmoney),
         ("BJ", _fetch_bj_from_eastmoney),
@@ -398,18 +401,19 @@ def refresh_stock_list() -> list[dict]:
             if not items:
                 raise ValueError("empty catalog")
         except Exception as exc:
-            logger.warning("%s catalog fetch failed: %s", catalog, exc)
+            log_fn = logger.debug if has_local_cache else logger.warning
+            log_fn("%s catalog fetch failed: %s", catalog, exc)
             items = []
             if catalog == "CN":
                 try:
                     items = _akshare_fallback().result(timeout=15)
                 except Exception as fallback_exc:
-                    logger.warning("A-share fallback failed: %s", fallback_exc)
+                    log_fn("A-share fallback failed: %s", fallback_exc)
             elif catalog == "ETF":
                 try:
                     items = _fetch_etf_from_sina()
                 except Exception as fallback_exc:
-                    logger.warning("ETF fallback failed: %s", fallback_exc)
+                    log_fn("ETF fallback failed: %s", fallback_exc)
             if not items:
                 failed.add(catalog)
         stocks.extend(items)

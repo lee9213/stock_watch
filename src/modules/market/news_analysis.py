@@ -65,7 +65,17 @@ MODEL_MISSING_LOG_INTERVAL_SEC = 300
 
 # 单次分析调用自己的超时。AsyncOpenAI 默认 timeout=600s 且 max_retries=2，
 # 模型侧挂起时一个 worker 能被钉住半小时，200 条队列只涨不跌；必须自己设上限。
-ANALYZE_TIMEOUT_SEC = 90
+# 整链安全上限：须大于「单候选超时 × 候选数」，否则主模型挂起时会饿死 Failover 备选。
+ANALYZE_ATTEMPT_TIMEOUT_SEC = float(
+    os.environ.get("NEWS_ANALYZE_ATTEMPT_TIMEOUT_SEC", "35") or 35
+)
+ANALYZE_TIMEOUT_SEC = max(
+    90.0,
+    float(os.environ.get("NEWS_ANALYZE_TIMEOUT_SEC", "120") or 120),
+    ANALYZE_ATTEMPT_TIMEOUT_SEC * 4,
+)
+# 新闻结构化抽取输出上限：压制 hy3/hunyuan 等思考模型把 completion 拉到 5k+ 顶满超时。
+NEWS_ANALYSIS_MAX_TOKENS = _env_int_clamped("NEWS_ANALYSIS_MAX_TOKENS", 1200, 256, 4096)
 # 批量结果整体不可解析时，条数超过这个值就先对半拆再试，而不是逐条重打：
 # 一次批量失败逐条重打等于把 1 次失败放大成 N 次，还会把每条的重试额度一起烧掉。
 PARSE_FALLBACK_MAX_ITEMS = 2
@@ -98,6 +108,22 @@ _ACCOUNT_OR_QUOTA_ERROR_MARKERS = (
     '"code": "1113"',
     "'code': '401008'",
     '"code": "401008"',
+    "'code': '401006'",
+    '"code": "401006"',
+    "'code': '1211'",
+    '"code": "1211"',
+    "service id does not exist",
+    "model does not match",
+    "model_not_found",
+    "model does not exist",
+    "模型不存在",
+)
+# 服务商/网关级 HTTP 400（并非某条新闻内容触发）：绝不二分重发、绝不扣新闻重试额度
+_PROVIDER_OR_GATEWAY_400_MARKERS = (
+    "'code': '400001'",
+    '"code": "400001"',
+    "rejected by an internal maas component",
+    "internal maas component",
 )
 
 ANALYSIS_SYSTEM = (
@@ -277,15 +303,23 @@ def _trip_breaker(exc: Exception | None = None) -> float:
 def _is_item_specific_error(exc: Exception) -> bool:
     """批量调用失败是否可能由「某一条内容」引起。
 
-    只有 400/422 这类参数或内容问题才值得逐条重试定位——换一条能过。
-    超时、连接失败、5xx、鉴权失效都是整批性故障，逐条重试只会把同一个失败
-    放大成 N 倍（还会把每条的重试额度一起耗掉）。
+    只有内容审核/长度/输入格式类 400/422 才值得逐条二分定位——换一条能过。
+    超时、连接失败、5xx、鉴权失效，以及服务商配置/配额/网关内部拒单类 400
+    （如 400001/401006/1113）都是整批性故障，逐条重试只会把 1 次失败放大成 N 倍，
+    还会把每条新闻的 MAX_ANALYZE_FAILS 重试额度白白烧光。
     """
     try:
         from openai import BadRequestError
     except Exception:  # pragma: no cover — openai 一定装得上
         return False
-    return isinstance(exc, BadRequestError)
+    if not isinstance(exc, BadRequestError):
+        return False
+    if _is_account_or_quota_error(exc):
+        return False
+    msg = str(exc).lower()
+    if any(marker in msg for marker in _PROVIDER_OR_GATEWAY_400_MARKERS):
+        return False
+    return True
 
 
 # 模型服务商内容安全策略的拒答文案特征。命中即「这条内容本身过不了」：
@@ -500,19 +534,20 @@ def _build_analysis_extra_kwargs(model_name: str) -> dict:
     """
     m = (model_name or "").strip().lower()
     if not m:
-        return {}
+        return {"max_tokens": NEWS_ANALYSIS_MAX_TOKENS, "response_format": {"type": "json_object"}}
     effort = (os.getenv("NEWS_ANALYSIS_REASONING_EFFORT", "low") or "").strip().lower()
-    extra: dict = {}
+    extra: dict = {
+        "max_tokens": NEWS_ANALYSIS_MAX_TOKENS,
+        "response_format": {"type": "json_object"},
+    }
     if m.startswith("glm-5.3"):
         if effort and effort not in ("off", "none", "0", "false"):
             extra["reasoning_effort"] = effort
-        extra["response_format"] = {"type": "json_object"}
         return extra
-    if "deepseek" in m:
-        extra["response_format"] = {"type": "json_object"}
+    if "deepseek" in m or m.startswith(("hy3", "hy-", "hunyuan", "minimax")) or "hunyuan" in m:
         if effort and effort not in ("off", "none", "0", "false"):
-            # DeepSeek 推理/混合思考模型（如 DeepSeek-V4.1-Flash）在批量新闻结构化抽取中
-            # 关闭显式思考链可降低 60%~80% 输出 Token 与延迟，且不支持网关会自动回退。
+            # DeepSeek / 混元 / hy3 等思考模型在批量新闻结构化抽取中关闭显式思考链，
+            # 可降低 60%~80% 输出 Token 与延迟；不支持的网关由 Failover ERR_PARAM 摘参回退。
             extra["extra_body"] = {"thinking": {"type": "disabled"}}
         return extra
     if effort and effort not in ("off", "none", "0", "false"):
@@ -526,6 +561,18 @@ def _build_analysis_extra_kwargs(model_name: str) -> dict:
     return extra
 
 
+def _prepare_analysis_failover(client) -> None:
+    """新闻分析专用：给 Failover 链设置单候选墙钟超时，避免外层整链超时饿死备选。"""
+    try:
+        from src.platform.ai.ai_failover import FailoverAIClient
+    except Exception:
+        return
+    if isinstance(client, FailoverAIClient) and (
+        client.attempt_timeout is None or client.attempt_timeout <= 0
+    ):
+        client.attempt_timeout = float(ANALYZE_ATTEMPT_TIMEOUT_SEC)
+
+
 async def _complete_analysis(client, prompt: str) -> str:
     from src.platform.ai.usage_recorder import llm_usage_context
 
@@ -533,6 +580,7 @@ async def _complete_analysis(client, prompt: str) -> str:
         {"role": "system", "content": ANALYSIS_SYSTEM},
         {"role": "user", "content": prompt},
     ]
+    _prepare_analysis_failover(client)
     model_name = str(getattr(client, "model", "") or "")
     extra = _build_analysis_extra_kwargs(model_name)
     with llm_usage_context(scene="news_analysis"):
@@ -552,6 +600,7 @@ async def _complete_analysis(client, prompt: str) -> str:
                         "response_format",
                         "thinking",
                         "extra_body",
+                        "max_tokens",
                         "unrecognized",
                         "unknown parameter",
                         "unsupported",
@@ -565,7 +614,9 @@ async def _complete_analysis(client, prompt: str) -> str:
                         model_name,
                         e,
                     )
-                    return await client.chat_multi(messages, temperature=0.2)
+                    return await client.chat_multi(
+                        messages, temperature=0.2, max_tokens=NEWS_ANALYSIS_MAX_TOKENS
+                    )
                 raise
         return await client.chat(ANALYSIS_SYSTEM, prompt, temperature=0.2)
 
@@ -573,7 +624,8 @@ async def _complete_analysis(client, prompt: str) -> str:
 async def _complete_with_timeout(
     client, prompt: str, *, timeout: float | None = None
 ) -> str:
-    """包一层自己的超时，别让 worker 被 provider 的 600s 默认超时钉死。"""
+    """整链安全上限；单候选超时由 FailoverAIClient.attempt_timeout 负责，保证备选能接力。"""
+    _prepare_analysis_failover(client)
     limit = ANALYZE_TIMEOUT_SEC if timeout is None else float(timeout)
     return await asyncio.wait_for(_complete_analysis(client, prompt), timeout=limit)
 
@@ -997,7 +1049,9 @@ def _build_client():
     try:
         from src.platform.ai.ai_failover import get_configured_failover_client
 
-        return get_configured_failover_client(db)
+        return get_configured_failover_client(
+            db, attempt_timeout=float(ANALYZE_ATTEMPT_TIMEOUT_SEC)
+        )
     finally:
         db.close()
 

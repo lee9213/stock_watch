@@ -13,7 +13,7 @@ import threading
 import time
 
 from marketdata.cache import TTLCache
-from marketdata.http import record_error
+from marketdata.http import capture_errors, record_error
 from marketdata.ports import ConfigProvider, MetricsSink
 from marketdata.symbol import Market, Symbol
 from marketdata.types import Request, Response
@@ -144,7 +144,8 @@ class Engine:
             t0 = time.monotonic()
             try:
                 call_config = {**(src.config or {}), "days": req.limit, **dict(req.extra)}
-                data = vendor.fetch(syms, call_config)
+                with capture_errors() as vendor_errs:
+                    data = vendor.fetch(syms, call_config)
             except Exception as e:
                 latency = int((time.monotonic() - t0) * 1000)
                 self.metrics.record(vendor=src.vendor, datatype=self.datatype, market=market,
@@ -175,10 +176,11 @@ class Engine:
                         break
                     short_consensus_count = len(data)
             else:
+                err_detail = vendor_errs[-1][:240] if vendor_errs else "empty"
                 self.metrics.record(vendor=src.vendor, datatype=self.datatype, market=market,
-                                    ok=False, count=0, latency_ms=latency, error="empty")
-                self._record_vendor_failure(src.vendor, "empty", hard_error=False)
-                last_err = "empty"
+                                    ok=False, count=0, latency_ms=latency, error=err_detail)
+                self._record_vendor_failure(src.vendor, err_detail, hard_error=bool(vendor_errs))
+                last_err = err_detail
 
         if best is not None:
             ttl = cache_ttl_sec if cache_ttl_sec is not None else self.default_ttl

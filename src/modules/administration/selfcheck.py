@@ -138,13 +138,15 @@ async def probe_datasource(source) -> dict:
 async def probe_ai_model(model, service) -> dict:
     """复用 AIClient.chat 发一个极短 ping。"""
     from src.platform.ai.ai_client import AIClient
+    from src.platform.ai.usage_recorder import llm_usage_context
 
     name = model.name or model.model
     t0 = time.monotonic()
     try:
         client = AIClient(base_url=service.base_url, api_key=service.api_key, model=model.model)
-        await client.chat(system_prompt="You are a helpful assistant.",
-                          user_content="Say 'OK'.", temperature=0)
+        with llm_usage_context(scene="selfcheck"):
+            await client.chat(system_prompt="You are a helpful assistant.",
+                              user_content="Say 'OK'.", temperature=0)
         latency = int((time.monotonic() - t0) * 1000)
         return _item("ai", f"ai:{model.id}", name, _status_for(True, latency), latency)
     except Exception as e:

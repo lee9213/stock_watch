@@ -73,9 +73,28 @@ async def commit(run_id, agent, prepared, research, result, snapshots, targets, 
         newer = db.query(ResearchRun).filter(ResearchRun.agent_name == agent.name,
             ResearchRun.scope_hash == run.scope_hash, ResearchRun.as_of > run.as_of,
             ResearchRun.status == "completed", ResearchRun.engine == "langgraph").first()
-        payload = {"title": result.title, "content": result.content, "raw_data": result.raw_data}
+        delivery_status = (
+            "stale"
+            if newer
+            else "skipped"
+            if research.completion == "skipped"
+            else "committed"
+        )
+        if delivery_status == "skipped":
+            # 盘中门禁跳过记录不会推送也不会写分析历史，裁剪庞大的 research_report 渲染树，
+            # 保留重入 start() 所需的 title / 首行摘要 / 全部状态控制字段，降低 90% SQLite 占用。
+            compact_raw = {
+                k: v for k, v in (result.raw_data or {}).items() if k != "research_report"
+            }
+            first_line = next(
+                (ln.strip() for ln in (result.content or "").splitlines() if ln.strip()),
+                "",
+            )[:200]
+            payload = {"title": result.title, "content": first_line, "raw_data": compact_raw}
+        else:
+            payload = {"title": result.title, "content": result.content, "raw_data": result.raw_data}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        db.add(ResearchDelivery(run_id=run_id, payload_hash=digest, payload=payload, status="stale" if newer else "skipped" if research.completion == "skipped" else "committed"))
+        db.add(ResearchDelivery(run_id=run_id, payload_hash=digest, payload=payload, status=delivery_status))
         db.flush()  # Unique run_id claims ALL business writes in the same transaction.
         if newer:
             return "stale"

@@ -82,8 +82,9 @@ ACTIVE_SCORE_MARKET_SCAN = _num("PW_ACTIVE_SCORE_MARKET_SCAN", 62.0)
 ACTIVE_SCORE_WATCHLIST = _num("PW_ACTIVE_SCORE_WATCHLIST", 55.0)
 # 行情过期：补位行情超过该分钟数视为不可用于开仓
 STALE_QUOTE_MINUTES = _num("PW_STALE_QUOTE_MINUTES", 120.0)
-# 日 K 并发拉取线程数
+# 日 K 并发拉取线程数与单轮批量墙钟预算（秒，<=0 不限时；超预算剩余标的回退 DB 历史 K 线）
 KLINE_FETCH_WORKERS = _int("PW_KLINE_FETCH_WORKERS", 6)
+KLINE_BATCH_BUDGET_SEC = _num("PW_KLINE_BATCH_BUDGET_SEC", 45.0)
 
 # ---------------------------------------------------------------- 策略层合成
 # 可执行信号百分位映射区间。映射用中点口径 (idx+0.5)/n，两端都是开区间：

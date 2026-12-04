@@ -118,13 +118,19 @@ _ERROR_SINK: contextvars.ContextVar[list | None] = contextvars.ContextVar("md_er
 
 @contextmanager
 def capture_errors():
-    """进入后,market_get / record_error 的失败原因会被收集到 yield 出的 list。"""
+    """进入后,market_get / record_error 的失败原因会被收集到 yield 出的 list。
+
+    支持嵌套：内层退出时自动把捕获到的错误透传给外层上下文，避免吞掉 UI 测试面板错误明细。
+    """
+    parent = _ERROR_SINK.get()
     errs: list[str] = []
     token = _ERROR_SINK.set(errs)
     try:
         yield errs
     finally:
         _ERROR_SINK.reset(token)
+        if parent is not None and errs:
+            parent.extend(errs)
 
 
 def record_error(msg: str) -> None:

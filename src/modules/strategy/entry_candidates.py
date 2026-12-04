@@ -5,6 +5,7 @@ from src.modules.strategy.plan_outcome import evaluate_plan_path, outcome_day_st
 
 import asyncio
 import logging
+import time
 from datetime import date, datetime, timedelta
 
 from sqlalchemy import String, and_, case, cast, func, or_
@@ -20,6 +21,7 @@ from src.modules.strategy.scoring_config import (
     INTRADAY_CONFIRM_TAGS,
     INTRADAY_CONFIRM_VOLUME_RATIO,
     INTRADAY_PHASES,
+    KLINE_BATCH_BUDGET_SEC,
     KLINE_FETCH_WORKERS,
     MIN_PLAN_QUALITY_FOR_ACTIVE,
     MIN_TURNOVER_FOR_BUY,
@@ -2228,32 +2230,49 @@ def _fetch_quotes_and_klines(
         if safe_cap > 0:
             fetch_candidates = fetch_candidates[:safe_cap]
 
-        def _fetch_one(key: str) -> tuple[str, dict]:
+        budget_sec = float(KLINE_BATCH_BUDGET_SEC or 0.0)
+        deadline = (time.monotonic() + budget_sec) if budget_sec > 0 else None
+        skipped_budget = 0
+
+        def _fetch_one(key: str) -> tuple[str, dict, bool]:
+            if deadline is not None and time.monotonic() >= deadline:
+                return key, {}, True
             market, symbol = key.split(":", 1)
             try:
                 collector = KlineCollector(_to_market(market))
                 if force_refresh_kline:
                     try:
-                        return key, collector.get_kline_summary(symbol, force_refresh=True)
+                        return key, collector.get_kline_summary(symbol, force_refresh=True), False
                     except TypeError:
-                        return key, collector.get_kline_summary(symbol)
-                return key, collector.get_kline_summary(symbol)
+                        return key, collector.get_kline_summary(symbol), False
+                return key, collector.get_kline_summary(symbol), False
             except Exception:
-                return key, {}
+                return key, {}, False
 
         workers = max(1, min(int(KLINE_FETCH_WORKERS), len(fetch_candidates)))
         if workers <= 1:
             for key in fetch_candidates:
-                k, summary = _fetch_one(key)
-                if summary:
+                k, summary, timed_out = _fetch_one(key)
+                if timed_out:
+                    skipped_budget += 1
+                elif summary:
                     kline_summary_map[k] = summary
         else:
             from concurrent.futures import ThreadPoolExecutor
 
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kline") as pool:
-                for k, summary in pool.map(_fetch_one, fetch_candidates):
-                    if summary:
+                for k, summary, timed_out in pool.map(_fetch_one, fetch_candidates):
+                    if timed_out:
+                        skipped_budget += 1
+                    elif summary:
                         kline_summary_map[k] = summary
+        if skipped_budget > 0:
+            logger.info(
+                "[候选池] K线批量拉取达到墙钟预算 %.0fs，跳过剩余 %s/%s 只并交由历史K线兜底",
+                budget_sec,
+                skipped_budget,
+                len(fetch_candidates),
+            )
 
     missing_kline_keys = {k for k in key_set if not kline_summary_map.get(k)}
     if missing_kline_keys:

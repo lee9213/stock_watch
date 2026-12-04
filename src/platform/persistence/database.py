@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 from datetime import datetime
@@ -10,7 +11,7 @@ from contextlib import closing
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 from src.platform.runtime.paths import get_data_dir
 
 from src.platform.persistence.migrations import (
@@ -40,6 +41,24 @@ def _json_serializer(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+# Windows 上多线程同时打开 WAL 库存在 -shm 只读竞争，保留 NullPool；
+# macOS / Linux 上可安全复用连接池与 16MB 页缓存（可通过 PANWATCH_SQLITE_NULL_POOL=1 强制退回 NullPool）。
+_USE_NULL_POOL = (
+    sys.platform == "win32"
+    or os.environ.get("PANWATCH_SQLITE_NULL_POOL", "").strip().lower() in {"1", "true", "yes"}
+)
+_POOL_KWARGS = (
+    {"poolclass": NullPool}
+    if _USE_NULL_POOL
+    else {
+        "poolclass": QueuePool,
+        "pool_size": max(4, int(os.environ.get("PANWATCH_SQLITE_POOL_SIZE", "8") or 8)),
+        "max_overflow": max(4, int(os.environ.get("PANWATCH_SQLITE_MAX_OVERFLOW", "16") or 16)),
+        "pool_timeout": 15,
+        "pool_recycle": 1800,
+    }
+)
+
 engine = create_engine(
     f"sqlite:///{DB_PATH}",
     echo=False,
@@ -47,8 +66,8 @@ engine = create_engine(
         "timeout": SQLITE_BUSY_TIMEOUT_MS / 1_000,
         "check_same_thread": False,
     },
-    poolclass=NullPool,
     json_serializer=_json_serializer,
+    **_POOL_KWARGS,
 )
 
 

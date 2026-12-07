@@ -18,7 +18,7 @@ _MAX_TEXT_LEN = 6000
 # 高频快讯分析场景占全库 Token 日志 80%+，适当压短落库文本预览可省 70%+ SQLite 体积，
 # 且不影响 prompt/completion/total token 数值统计。
 _SCENE_MAX_TEXT_LEN: dict[str, int] = {
-    "news_analysis": 1200,
+    "news_analysis": 500,
 }
 
 _usage_scene: ContextVar[str | None] = ContextVar("llm_usage_scene", default=None)

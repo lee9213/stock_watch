@@ -1,5 +1,6 @@
 """Request-scoped model metadata and attempt accounting over the existing candidate route."""
 import asyncio
+import os
 
 from openai import BadRequestError
 
@@ -13,6 +14,11 @@ from src.platform.ai.ai_failover import (
     ERR_FATAL,
 )
 from src.platform.ai.usage_recorder import llm_usage_context
+
+# 投研单候选墙钟上限（秒）：避免主模型挂起吃光整轮 deadline 饿死备选候选。
+RESEARCH_ATTEMPT_TIMEOUT_SEC = max(
+    15.0, float(os.getenv("RESEARCH_ATTEMPT_TIMEOUT_SEC", "75") or 75)
+)
 
 _EXTRAS_REJECT_MARKERS = (
     "response_format",
@@ -58,10 +64,20 @@ class ResearchModelGateway:
         extras = {}
         if not tools:
             extras["response_format"] = {"type": "json_object"}
-        lower = (model or "").lower()
-        if "glm-5.3" in lower:
+        lower = (model or "").strip().lower()
+        # glm-5*（含 glm-5.4）仅支持 reasoning_effort（禁止 thinking.disabled）；
+        # 设为 low 可避免收盘复盘单角色打满 16k 输出 tokens。
+        if (
+            lower.startswith(("glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5"))
+            or "gemini-2.5" in lower
+            or "qwen3" in lower
+        ):
             extras["reasoning_effort"] = "low"
-        elif "deepseek" in lower or lower.startswith(("hy3", "hy-", "hunyuan", "minimax")) or "hunyuan" in lower:
+        elif (
+            "deepseek" in lower
+            or lower.startswith(("hy3", "hy-", "hunyuan", "minimax"))
+            or "hunyuan" in lower
+        ):
             extras["extra_body"] = {"thinking": {"type": "disabled"}}
         return extras
 
@@ -98,7 +114,13 @@ class ResearchModelGateway:
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise TimeoutError("research model deadline")
-            return await client.client.with_options(max_retries=0, timeout=remaining).chat.completions.create(**kwargs)
+            attempt_cap = min(remaining, RESEARCH_ATTEMPT_TIMEOUT_SEC)
+            return await asyncio.wait_for(
+                client.client.with_options(
+                    max_retries=0, timeout=attempt_cap
+                ).chat.completions.create(**kwargs),
+                timeout=attempt_cap + 2.0,
+            )
 
         for client, label, service_key in candidates:
             if _is_cooling(label) and not force_probe:

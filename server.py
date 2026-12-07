@@ -1351,7 +1351,10 @@ def _build_ai_client(model: AIModel | None, service: AIService | None, proxy: st
     主候选沿用四级路由选定的 model+service;备选由 build_failover_client 从库里
     其余模型按优先级补齐。返回的 FailoverAIClient 与 AIClient 接口兼容,可原地替换。
     """
-    return build_failover_client(model, service, proxy)
+    attempt_timeout = max(
+        15.0, float(os.getenv("AGENT_AI_ATTEMPT_TIMEOUT_SEC", "75") or 75)
+    )
+    return build_failover_client(model, service, proxy, attempt_timeout=attempt_timeout)
 
 
 def build_context(agent_name: str, stock_agent_id: int | None = None) -> AgentContext:

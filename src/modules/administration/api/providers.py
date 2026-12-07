@@ -7,8 +7,44 @@ from sqlalchemy.orm import Session
 
 from src.platform.ai.ai_client import AIClient, normalize_openai_base_url
 from src.platform.persistence.database import get_db
-from src.platform.persistence.models import AIModel, AIService
+from src.platform.persistence.models import AIModel, AIService, AppSettings
 from src.web.errors import ai_api_error, api_error
+
+# 删除模型时须级联清理的 AppSettings 模型引用键，避免残留悬空 ID 反复告警。
+_MODEL_REF_SETTING_KEYS = (
+    "news_analysis_model_id",
+    "assistant_compression_model_id",
+)
+
+
+def _clear_deleted_model_references(db: Session, deleted_ids: set[int]) -> None:
+    if not deleted_ids:
+        return
+    str_ids = {str(mid) for mid in deleted_ids}
+    rows = (
+        db.query(AppSettings)
+        .filter(AppSettings.key.in_(_MODEL_REF_SETTING_KEYS))
+        .all()
+    )
+    cleared_news = False
+    for row in rows:
+        if str(row.value or "").strip() in str_ids:
+            row.value = ""
+            if row.key == "news_analysis_model_id":
+                cleared_news = True
+    if cleared_news:
+        try:
+            from src.modules.market.news_flow_scheduler import invalidate_analysis_client_cache
+
+            invalidate_analysis_client_cache()
+        except Exception:
+            pass
+    try:
+        from src.platform.ai.ai_failover import clear_ai_failover_state
+
+        clear_ai_failover_state()
+    except Exception:
+        pass
 
 router = APIRouter()
 
@@ -119,7 +155,12 @@ def delete_service(service_id: int, db: Session = Depends(get_db)):
     service = db.query(AIService).filter(AIService.id == service_id).first()
     if not service:
         raise api_error(404, "ai_service_not_found", "AI 服务商不存在")
+    child_ids = {
+        int(mid)
+        for (mid,) in db.query(AIModel.id).filter(AIModel.service_id == service_id).all()
+    }
     db.delete(service)
+    _clear_deleted_model_references(db, child_ids)
     db.commit()
     return {"ok": True}
 
@@ -203,6 +244,7 @@ def delete_model(model_id: int, db: Session = Depends(get_db)):
     if not model:
         raise api_error(404, "ai_model_not_found", "AI 模型不存在")
     db.delete(model)
+    _clear_deleted_model_references(db, {int(model_id)})
     db.commit()
     return {"ok": True}
 

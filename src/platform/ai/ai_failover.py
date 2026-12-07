@@ -329,7 +329,13 @@ class FailoverAIClient:
         return await asyncio.wait_for(awaitable, timeout=self.attempt_timeout)
 
     async def _run(self, method_name: str, *args, temperature, **kwargs):
-        """非流式方法的通用 failover 执行器。"""
+        """非流式方法的通用 failover 执行器。
+
+        可选内部键 ``_extra_kwargs_builder``：签名为 ``(model_name: str) -> dict``，
+        按当前正在尝试的候选模型名动态组装 vendor 推理/格式扩展参数，避免把主模型的
+        专有参数（如 ``thinking: disabled``）错误透传给不支持该参数的备选（如 glm-5.4）。
+        """
+        extra_builder = kwargs.pop("_extra_kwargs_builder", None)
         last_exc: Exception | None = None
         ordered = self._iter_candidates()
         # 全部冷却时允许对主候选做一次恢复探测；同服务 peer 在本轮被连带冷却后须跳过。
@@ -339,9 +345,17 @@ class FailoverAIClient:
                 continue
             force_probe = False
             method = getattr(client, method_name)
+            call_kwargs = dict(kwargs)
+            if callable(extra_builder):
+                try:
+                    built = extra_builder(str(getattr(client, "model", "") or ""))
+                    if isinstance(built, dict):
+                        call_kwargs.update(built)
+                except Exception:
+                    logger.debug("构建候选模型扩展参数失败 label=%s", label, exc_info=True)
             try:
                 result = await self._call_with_attempt_timeout(
-                    method(*args, temperature=temperature, **kwargs)
+                    method(*args, temperature=temperature, **call_kwargs)
                 )
                 _mark_ok(label)
                 self.used_model_label = label
@@ -349,18 +363,20 @@ class FailoverAIClient:
             except Exception as exc:  # noqa: BLE001
                 kind = classify_ai_error(exc)
                 if kind == ERR_PARAM:
-                    # 摘掉可选推理/格式扩展参数与 temperature/max_tokens 重试同一模型一次
+                    # 摘掉可选推理/格式扩展参数与 temperature 重试同一模型一次；
+                    # 仅当报错明确涉及 max_tokens 时才一并摘除 max_tokens，避免摘完后思考暴走超时。
                     try:
-                        retry_kwargs = dict(kwargs)
+                        retry_kwargs = dict(call_kwargs)
                         retry_kwargs["temperature"] = None
-                        # Some OpenAI-compatible services reject max_tokens or
-                        # vendor-specific reasoning/format extras.
-                        for opt_key in (
-                            "max_tokens",
+                        err_low = str(exc).lower()
+                        drop_keys = [
                             "reasoning_effort",
                             "response_format",
                             "extra_body",
-                        ):
+                        ]
+                        if "max_tokens" in err_low or "max_completion_tokens" in err_low:
+                            drop_keys.append("max_tokens")
+                        for opt_key in drop_keys:
                             retry_kwargs.pop(opt_key, None)
                         result = await self._call_with_attempt_timeout(
                             method(*args, **retry_kwargs)

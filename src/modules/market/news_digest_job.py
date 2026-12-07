@@ -234,19 +234,33 @@ def _dedupe(items: list[dict]) -> list[dict]:
     return unique
 
 
+def _build_digest_extra_kwargs(model_name: str) -> dict:
+    """按候选模型族动态构造低延迟/结构化 JSON 扩展参数，避免思考模型在速览中空烧思维链。"""
+    from src.modules.market.news_analysis import _build_analysis_extra_kwargs
+
+    extra = _build_analysis_extra_kwargs(model_name, item_count=1)
+    extra["max_tokens"] = 2000
+    extra["response_format"] = {"type": "json_object"}
+    return extra
+
+
 async def _complete_digest(client, prompt: str) -> str:
+    from src.platform.ai.ai_failover import FailoverAIClient
     from src.platform.ai.usage_recorder import llm_usage_context
 
     messages = [
         {"role": "system", "content": DIGEST_SYSTEM},
         {"role": "user", "content": prompt},
     ]
-    extra: dict = {}
-    if str(getattr(client, "model", "") or "").startswith("glm-5.3"):
-        extra["reasoning_effort"] = "low"
-        extra["response_format"] = {"type": "json_object"}
     with llm_usage_context(scene="news_digest"):
         if hasattr(client, "chat_multi"):
+            if isinstance(client, FailoverAIClient):
+                return await client.chat_multi(
+                    messages,
+                    temperature=0.2,
+                    _extra_kwargs_builder=_build_digest_extra_kwargs,
+                )
+            extra = _build_digest_extra_kwargs(str(getattr(client, "model", "") or ""))
             return await client.chat_multi(messages, temperature=0.2, **extra)
         return await client.chat(DIGEST_SYSTEM, prompt, temperature=0.2)
 

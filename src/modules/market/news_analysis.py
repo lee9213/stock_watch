@@ -538,25 +538,34 @@ def _build_analysis_extra_kwargs(
     *,
     item_count: int = 1,
 ) -> dict:
-    """为结构化新闻分析构造低延迟参数。
+    """按具体候选模型名构造低延迟参数。
 
-    注意：``FailoverAIClient.model`` 永远是主候选名；为避免切到 hy*/hunyuan/minimax
-    时仍带着思考链，这里对新闻结构化抽取统一带上 ``thinking.disabled`` + json_object，
-    不支持的参数由 Failover ``ERR_PARAM`` 摘参重试。
+    - ``glm-4.5/4.6/5*`` / ``o1/o3/o4/gpt-5`` / ``gemini-2.5`` / ``qwen3``：
+      仅传 ``reasoning_effort=low``，**不传** ``thinking.disabled``（glm-5.4 等
+      模型禁止关闭 thinking，会直接报 400005）。
+    - ``deepseek`` / ``hy3/hy-/hunyuan`` / ``minimax``：传 ``thinking.disabled``。
+    - 统一带 ``max_tokens`` 与 ``response_format=json_object``；Failover 路径由
+      ``_extra_kwargs_builder`` 按当前尝试的候选模型实时调用本函数。
     """
     effort = (os.getenv("NEWS_ANALYSIS_REASONING_EFFORT", "low") or "").strip().lower()
+    use_low_thinking = bool(effort and effort not in ("off", "none", "0", "false"))
     extra: dict = {
         "max_tokens": news_analysis_max_tokens_for_batch(item_count),
         "response_format": {"type": "json_object"},
-        # 关闭显式思考链：主路径与 failover 备选共用，可降 60%~80% 输出 Token。
-        "extra_body": {"thinking": {"type": "disabled"}},
     }
     m = (model_name or "").strip().lower()
-    if effort and effort not in ("off", "none", "0", "false"):
-        if m.startswith(("glm-5.3", "glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5")) or (
-            "gemini-2.5" in m or "qwen3" in m
-        ):
-            extra["reasoning_effort"] = effort
+    if not use_low_thinking or not m:
+        return extra
+    if (
+        m.startswith(("glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5"))
+        or "gemini-2.5" in m
+        or "qwen3" in m
+    ):
+        extra["reasoning_effort"] = effort
+        return extra
+    if "deepseek" in m or m.startswith(("hy3", "hy-", "hunyuan", "minimax")) or "hunyuan" in m:
+        extra["extra_body"] = {"thinking": {"type": "disabled"}}
+        return extra
     return extra
 
 
@@ -575,6 +584,7 @@ def _prepare_analysis_failover(client) -> None:
 async def _complete_analysis(
     client, prompt: str, *, item_count: int = 1
 ) -> str:
+    from src.platform.ai.ai_failover import FailoverAIClient
     from src.platform.ai.usage_recorder import llm_usage_context
 
     messages = [
@@ -584,9 +594,17 @@ async def _complete_analysis(
     _prepare_analysis_failover(client)
     model_name = str(getattr(client, "model", "") or "")
     max_tokens = news_analysis_max_tokens_for_batch(item_count)
-    extra = _build_analysis_extra_kwargs(model_name, item_count=item_count)
     with llm_usage_context(scene="news_analysis"):
         if hasattr(client, "chat_multi"):
+            if isinstance(client, FailoverAIClient):
+                return await client.chat_multi(
+                    messages,
+                    temperature=0.2,
+                    _extra_kwargs_builder=lambda m: _build_analysis_extra_kwargs(
+                        m, item_count=item_count
+                    ),
+                )
+            extra = _build_analysis_extra_kwargs(model_name, item_count=item_count)
             if not extra:
                 return await client.chat_multi(
                     messages, temperature=0.2, max_tokens=max_tokens
@@ -736,6 +754,53 @@ def mark_analyze_failure(row: MarketNews) -> int:
     return int(row.analyze_fail_count)
 
 
+def _save_batch_results(pairs: list[tuple[NewsSnapshot, dict]]) -> list[int]:
+    """在单次事务内批量写回多条新闻分析结果，减少 SQLite 写锁竞争与逐条 DEBUG 刷屏。"""
+    if not pairs:
+        return []
+    db = SessionLocal()
+    done: list[int] = []
+    discarded_ids: list[int] = []
+    try:
+        ids = [int(snapshot.id) for snapshot, _ in pairs]
+        rows = {
+            int(row.id): row
+            for row in db.query(MarketNews).filter(MarketNews.id.in_(ids)).all()
+        }
+        for snapshot, result in pairs:
+            row = rows.get(int(snapshot.id))
+            if row is None:
+                continue
+            ok = _apply_analysis_result(row, result)
+            if not ok:
+                fails = mark_analyze_failure(row)
+                logger.warning(
+                    "新闻分析结果无法解析，保持未分析 id=%s fails=%s",
+                    snapshot.id,
+                    fails,
+                )
+                continue
+            if is_weak_signal(row.bullish_level):
+                discard_news_row(db, row)
+                discarded_ids.append(int(snapshot.id))
+                done.append(snapshot.id)
+                continue
+            done.append(snapshot.id)
+        db.commit()
+        if discarded_ids:
+            logger.debug(
+                "批量丢弃弱信号新闻 %s 条: ids=%s",
+                len(discarded_ids),
+                discarded_ids[:10],
+            )
+        return done
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def _save_result(snapshot: NewsSnapshot, result: dict | None) -> bool:
     """在新会话里写回结果；失败只加计数，等下轮补扫。"""
     db = SessionLocal()
@@ -845,6 +910,28 @@ async def _analyze_snapshot(client, snapshot: NewsSnapshot) -> bool:
     return _save_result(snapshot, result)
 
 
+def _extract_json_array(raw: str) -> list | None:
+    """兜底解析模型直接返回的顶层 JSON 数组（如 ``[{index: 1, ...}, ...]``）。"""
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.MULTILINE).strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"\[.*\]", text, flags=re.S)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(0))
+        return parsed if isinstance(parsed, list) else None
+    except json.JSONDecodeError:
+        return None
+
+
 def _parse_batch_results(raw: str, chunk: list[NewsSnapshot]) -> dict[int, dict]:
     """解析批量结果，按 index 映射回新闻 id；解析不出的条目交给逐条回退。"""
     data = _extract_json(raw)
@@ -854,6 +941,8 @@ def _parse_batch_results(raw: str, chunk: list[NewsSnapshot]) -> dict[int, dict]
             if isinstance(data.get(key), list):
                 rows = data[key]
                 break
+    if not isinstance(rows, list):
+        rows = _extract_json_array(raw)
     if not isinstance(rows, list):
         return {}
 
@@ -926,12 +1015,14 @@ async def _recover_missing(client, missing: list[NewsSnapshot]) -> list[int]:
         )
         return await _retry_per_item(client, missing)
 
-    done: list[int] = []
-    for snapshot in missing:
-        result = batch_results.get(snapshot.id)
-        if result is not None and _save_result(snapshot, result):
-            done.append(snapshot.id)
-    still_missing = [snapshot for snapshot in missing if snapshot.id not in set(done)]
+    matched = [
+        (snapshot, batch_results[snapshot.id])
+        for snapshot in missing
+        if snapshot.id in batch_results
+    ]
+    done: list[int] = _save_batch_results(matched)
+    done_set = set(done)
+    still_missing = [snapshot for snapshot in missing if snapshot.id not in done_set]
     if still_missing:
         done.extend(await _retry_per_item(client, still_missing))
     return done
@@ -1011,15 +1102,15 @@ async def _analyze_chunk(
             *await _analyze_chunk(client, chunk[middle:], depth=depth + 1),
         ]
 
-    done: list[int] = []
+    matched: list[tuple[NewsSnapshot, dict]] = []
     missing: list[NewsSnapshot] = []
     for snapshot in chunk:
         result = batch_results.get(snapshot.id)
         if result is not None:
-            if _save_result(snapshot, result):
-                done.append(snapshot.id)
+            matched.append((snapshot, result))
         else:
             missing.append(snapshot)
+    done: list[int] = _save_batch_results(matched)
     if missing:
         done.extend(await _recover_missing(client, missing))
     return done

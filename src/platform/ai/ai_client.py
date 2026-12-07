@@ -50,22 +50,19 @@ def build_low_thinking_kwargs(model_name: str, *, json_mode: bool = False) -> di
     if not m:
         return {}
     extra: dict = {}
-    if m.startswith("glm-5.3"):
-        extra["reasoning_effort"] = "low"
-        if json_mode:
-            extra["response_format"] = {"type": "json_object"}
-        return extra
-    if "deepseek" in m:
-        extra["extra_body"] = {"thinking": {"type": "disabled"}}
-        if json_mode:
-            extra["response_format"] = {"type": "json_object"}
-        return extra
     if (
         m.startswith(("glm-4.5", "glm-4.6", "glm-5", "o1", "o3", "o4", "gpt-5"))
         or "gemini-2.5" in m
         or "qwen3" in m
     ):
         extra["reasoning_effort"] = "low"
+    elif (
+        "deepseek" in m
+        or m.startswith(("hy3", "hy-"))
+        or "hunyuan" in m
+        or "minimax" in m
+    ):
+        extra["extra_body"] = {"thinking": {"type": "disabled"}}
     if json_mode:
         extra["response_format"] = {"type": "json_object"}
     return extra
@@ -81,28 +78,40 @@ async def chat_fast(
     scene: str | None = None,
 ) -> str:
     """轻量文本/结构化交互调用：自动附加低思考参数并在网关不兼容时安全回退。"""
+    from src.platform.ai.ai_failover import FailoverAIClient
     from src.platform.ai.usage_recorder import llm_usage_context
 
     model_name = str(getattr(client, "model", "") or "")
-    extra = build_low_thinking_kwargs(model_name, json_mode=json_mode)
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content},
     ]
     with llm_usage_context(scene=scene):
-        if extra and hasattr(client, "chat_multi"):
-            try:
-                return await client.chat_multi(messages, temperature=temperature, **extra)
-            except Exception as exc:
-                msg = str(exc).lower()
-                if any(k in msg for k in _UNSUPPORTED_EXTRA_MARKERS):
-                    logger.info(
-                        "轻量调用模型不支持低思考扩展参数，回退标准调用 model=%s scene=%s",
-                        model_name,
-                        scene or "-",
-                    )
-                    return await client.chat(system_prompt, user_content, temperature=temperature)
-                raise
+        if hasattr(client, "chat_multi"):
+            if isinstance(client, FailoverAIClient):
+                return await client.chat_multi(
+                    messages,
+                    temperature=temperature,
+                    _extra_kwargs_builder=lambda m: build_low_thinking_kwargs(
+                        m, json_mode=json_mode
+                    ),
+                )
+            extra = build_low_thinking_kwargs(model_name, json_mode=json_mode)
+            if extra:
+                try:
+                    return await client.chat_multi(messages, temperature=temperature, **extra)
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if any(k in msg for k in _UNSUPPORTED_EXTRA_MARKERS):
+                        logger.info(
+                            "轻量调用模型不支持低思考扩展参数，回退标准调用 model=%s scene=%s",
+                            model_name,
+                            scene or "-",
+                        )
+                        return await client.chat(
+                            system_prompt, user_content, temperature=temperature
+                        )
+                    raise
         return await client.chat(system_prompt, user_content, temperature=temperature)
 
 

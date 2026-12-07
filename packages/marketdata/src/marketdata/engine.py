@@ -140,7 +140,10 @@ class Engine:
         last_err = ""
         best: Response | None = None
         short_consensus_count: int | None = None
-        for src, vendor in eligible:
+        for idx, (src, vendor) in enumerate(eligible):
+            # 并发防雪崩：若其他并发线程刚把当前源打进熔断，且后续仍有其他候选源，立刻跳过不再继续撞击。
+            if idx < len(eligible) - 1 and self._vendor_breaker_remaining(src.vendor) > 0:
+                continue
             t0 = time.monotonic()
             try:
                 call_config = {**(src.config or {}), "days": req.limit, **dict(req.extra)}
@@ -169,10 +172,11 @@ class Engine:
                 # 非空但不足:记为候选,继续试更优
                 if best is None or len(data) > len(best.data):
                     best = resp
-                # K线次新股早停：连续 2 个健康源均返回相同极短条数（<=30），
-                # 说明该标的本身上市时间极短，无需继续穿透打爆后排兜底源（如 eastmoney）。
-                if self.datatype == "kline" and min_count > 1 and len(data) <= 30:
-                    if short_consensus_count is not None and len(data) == short_consensus_count:
+                # K线次新股早停：连续 2 个健康源均返回不足 min_count 且条数几乎一致（差值 <= 1，
+                # 兼容盘中部分源含当日 bar / 部分源不含当日 bar），说明该标的真实上市历史就是这么短，
+                # 立即早停不再继续穿透打爆后排兜底源（如 eastmoney）。
+                if self.datatype == "kline" and min_count > 1:
+                    if short_consensus_count is not None and abs(len(data) - short_consensus_count) <= 1:
                         break
                     short_consensus_count = len(data)
             else:

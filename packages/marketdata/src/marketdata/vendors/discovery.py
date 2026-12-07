@@ -87,16 +87,17 @@ def _normalize_diff(data: dict | None) -> list[dict]:
     return diff
 
 
-# 节点级短熔断与最近健康源记忆：失败按 300s -> 900s -> 1800s 指数退避，成功即重置，
+# 节点级短熔断与最近健康源记忆：失败按 600s -> 1800s -> 3600s 指数退避，成功即重置，
 # 避免东财失效节点每 5 分钟齐刷刷硬撞刷屏。
 _DISCOVERY_STATE_LOCK = threading.Lock()
 _DISCOVERY_FAIL_COUNT: dict[str, int] = {}
 _DISCOVERY_BACKOFF_STEPS: dict[str, int] = {}
 _DISCOVERY_OPEN_UNTIL: dict[str, float] = {}
+_DISCOVERY_LAST_FAIL_AT: dict[str, float] = {}
 _DISCOVERY_LAST_GOOD: dict[str, float] = {}
 _DISCOVERY_FAIL_THRESHOLD = 1
-_DISCOVERY_COOLDOWN_SEC = 300.0
-_DISCOVERY_COOLDOWN_SCHEDULE = (300.0, 900.0, 1800.0)
+_DISCOVERY_COOLDOWN_SEC = 600.0
+_DISCOVERY_COOLDOWN_SCHEDULE = (600.0, 1800.0, 3600.0)
 
 
 def _order_sources_by_health(
@@ -120,19 +121,36 @@ def _order_sources_by_health(
     return [item[2] for item in active], skipped
 
 
-def _mark_source_success(name: str) -> None:
+def _mark_source_success(name: str, started_at: float | None = None) -> None:
     now = time.monotonic()
     with _DISCOVERY_STATE_LOCK:
+        # 并发防竞态：若本请求在节点最近一次失败之前就已发出（在途旧请求），
+        # 且节点当前仍处于冷却期，不清除刚触发的冷却也不写回最近健康源。
+        if (
+            started_at is not None
+            and _DISCOVERY_OPEN_UNTIL.get(name, 0.0) > now
+            and started_at < _DISCOVERY_LAST_FAIL_AT.get(name, 0.0)
+        ):
+            return
         _DISCOVERY_FAIL_COUNT.pop(name, None)
         _DISCOVERY_BACKOFF_STEPS.pop(name, None)
         _DISCOVERY_OPEN_UNTIL.pop(name, None)
+        _DISCOVERY_LAST_FAIL_AT.pop(name, None)
         _DISCOVERY_LAST_GOOD[name] = now
 
 
 def _mark_source_failure(name: str) -> float:
-    """累加失败次数；若本次刚进入冷却期返回实际冷却秒数，否则返回 0。"""
+    """累加失败次数；若本次刚进入冷却期返回实际冷却秒数，否则返回 0。
+
+    并发防竞态：若节点已处于冷却期（典型如成交榜/涨幅榜同毫秒双败），直接幂等返回 0，
+    不重复累加退避步长也不二次升级冷却。
+    """
     now = time.monotonic()
     with _DISCOVERY_STATE_LOCK:
+        _DISCOVERY_LAST_GOOD.pop(name, None)
+        _DISCOVERY_LAST_FAIL_AT[name] = now
+        if _DISCOVERY_OPEN_UNTIL.get(name, 0.0) > now:
+            return 0.0
         cnt = _DISCOVERY_FAIL_COUNT.get(name, 0) + 1
         _DISCOVERY_FAIL_COUNT[name] = cnt
         if cnt >= _DISCOVERY_FAIL_THRESHOLD:
@@ -147,13 +165,24 @@ def _mark_source_failure(name: str) -> float:
     return 0.0
 
 
+def _is_source_cooling(name: str) -> bool:
+    with _DISCOVERY_STATE_LOCK:
+        return _DISCOVERY_OPEN_UNTIL.get(name, 0.0) > time.monotonic()
+
+
 def _first_nonempty(sources: list[tuple[str, Callable[[], list]]]) -> list:
     """按健康顺序试源;冷却源直接跳过,空结果或异常切下一源,首个非空即返回。"""
     ordered, skipped = _order_sources_by_health(sources)
     last_err = ""
     tried: list[str] = []
     for name, fetch in ordered:
+        # 并发防竞态：成交榜/涨幅榜并发拉取时若兄弟协程刚将该节点冷却，立刻跳过不再双撞。
+        if _is_source_cooling(name):
+            if name not in skipped:
+                skipped.append(name)
+            continue
         tried.append(name)
+        started_at = time.monotonic()
         try:
             items = fetch()
         except Exception as exc:
@@ -168,7 +197,7 @@ def _first_nonempty(sources: list[tuple[str, Callable[[], list]]]) -> list:
             record_error(f"发现榜单 {name}: {type(exc).__name__}: {exc}")
             continue
         if items:
-            _mark_source_success(name)
+            _mark_source_success(name, started_at)
             logger.info("发现榜单命中源=%s count=%s", name, len(items))
             return items
         last_err = "empty"

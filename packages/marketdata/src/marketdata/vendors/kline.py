@@ -18,7 +18,16 @@ from marketdata.vendors.base import KlineVendor
 
 logger = logging.getLogger(__name__)
 
+_TENCENT_PROXY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 _TENCENT_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+_TENCENT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/122.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://gu.qq.com/",
+}
 _EASTMONEY_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 _STOOQ_URL = "https://stooq.com/q/d/l/"
 _YAHOO_CHART_URL = "https://query2.finance.yahoo.com/v8/finance/chart/{sym}"
@@ -113,23 +122,17 @@ def _days(config: dict, default: int = 60) -> int:
 _TENCENT_MAX_COUNT = 800
 
 
-def fetch_tencent_kline_raw(tsym: str, days: int) -> list[Bar]:
-    """按**原始腾讯符号**取日K(不经 Symbol 转换)。
-
-    供指数等显式符号场景复用(sh000001/hkHSI/usDJI…;指数与个股的符号规则不同,
-    必须显式传入)。个股路径请走 TencentKlineVendor。
-    """
-    days = min(max(int(days or 1), 1), _TENCENT_MAX_COUNT)
-    text = market_get(
-        _TENCENT_URL, host_key="web.ifzq.gtimg.cn", min_interval_s=0.15,
-        params={"param": f"{tsym},day,,,{days},qfq", "_var": "kline_dayqfq"},
-        timeout=10, retries=2, parse="text", log_label="腾讯K线", symbol=tsym,
-    )
-    if not text or "=" not in text:
+def _parse_tencent_kline_payload(text: str, tsym: str) -> list[Bar]:
+    """解析腾讯日K响应（兼容 proxy.finance.qq.com 纯 JSON 与 web.ifzq.gtimg.cn JSONP）。"""
+    if not text:
         return []
-    js = text.split("=", 1)[1].strip().rstrip(";")
+    raw_text = text.strip()
+    if not raw_text.startswith("{"):
+        if "=" not in raw_text:
+            return []
+        raw_text = raw_text.split("=", 1)[1].strip().rstrip(";")
     try:
-        data = json.loads(js)
+        data = json.loads(raw_text)
     except Exception:
         return []
     raw = data.get("data", {}) if isinstance(data, dict) else {}
@@ -137,7 +140,7 @@ def fetch_tencent_kline_raw(tsym: str, days: int) -> list[Bar]:
     if isinstance(raw, dict):
         sd = raw.get(tsym, {})
         if isinstance(sd, dict):
-            day = sd.get("day") or sd.get("qfqday") or []
+            day = sd.get("qfqday") or sd.get("day") or []
     elif isinstance(raw, list):
         day = raw
     out: list[Bar] = []
@@ -150,6 +153,45 @@ def fetch_tencent_kline_raw(tsym: str, days: int) -> list[Bar]:
             except Exception:
                 continue
     return out
+
+
+def fetch_tencent_kline_raw(tsym: str, days: int) -> list[Bar]:
+    """按**原始腾讯符号**取日K(不经 Symbol 转换)。
+
+    主用新网关 ``proxy.finance.qq.com/.../newfqkline/get``（绕开老域名
+    ``web.ifzq.gtimg.cn`` 频繁触发腾讯云 WAF 501 限流）；失败时再回退老域名。
+    供指数等显式符号场景复用(sh000001/hkHSI/usDJI…;指数与个股的符号规则不同,
+    必须显式传入)。个股路径请走 TencentKlineVendor。
+    """
+    days = min(max(int(days or 1), 1), _TENCENT_MAX_COUNT)
+    text = market_get(
+        _TENCENT_PROXY_URL,
+        host_key="proxy.finance.qq.com",
+        min_interval_s=0.12,
+        headers=_TENCENT_HEADERS,
+        params={"param": f"{tsym},day,,,{days},qfq"},
+        timeout=10,
+        retries=1,
+        parse="text",
+        log_label="腾讯K线",
+        symbol=tsym,
+    )
+    bars = _parse_tencent_kline_payload(text or "", tsym)
+    if bars:
+        return bars
+    fallback_text = market_get(
+        _TENCENT_URL,
+        host_key="web.ifzq.gtimg.cn",
+        min_interval_s=0.15,
+        headers=_TENCENT_HEADERS,
+        params={"param": f"{tsym},day,,,{days},qfq", "_var": "kline_dayqfq"},
+        timeout=10,
+        retries=1,
+        parse="text",
+        log_label="腾讯K线(备用)",
+        symbol=tsym,
+    )
+    return _parse_tencent_kline_payload(fallback_text or "", tsym)
 
 
 # 腾讯美股日K必须带交易所后缀(usTSLA.OQ=纳斯达克 / usBABA.N=纽交所);裸 us{CODE}
@@ -296,7 +338,10 @@ def _ths_norm_date(raw: str) -> str:
 
 
 def _ths_parse_data_rows(data_blob: object) -> list[Bar]:
-    """同花顺日K行:`日期,开,高,低,收,量,额,...`(与腾讯/东财的 开收高低 顺序不同)。"""
+    """同花顺日K行:`日期,开,高,低,收,量(股),额,...`(与腾讯/东财的 开收高低 顺序不同)。
+
+    成交量原始单位为「股」，除以 100 统一换算为「手」以与腾讯/东财 K 线口径对齐。
+    """
     if not isinstance(data_blob, str) or not data_blob.strip():
         return []
     out: list[Bar] = []
@@ -312,7 +357,7 @@ def _ths_parse_data_rows(data_blob: object) -> list[Bar]:
                     high=float(parts[2]),
                     low=float(parts[3]),
                     close=float(parts[4]),
-                    volume=float(parts[5]) if parts[5] else 0.0,
+                    volume=round(float(parts[5]) / 100.0, 2) if parts[5] else 0.0,
                 )
             )
         except (TypeError, ValueError):

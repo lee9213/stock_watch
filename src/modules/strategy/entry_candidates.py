@@ -1533,28 +1533,22 @@ def _load_market_scan_inputs(limit_per_market: int = 60, *, markets: list[str] |
 
     for market in (OPPORTUNITY_MARKETS if markets is None else markets):
         fetch_limit = min(100, safe_limit + 30)
-        try:
-            turnover = _run_async(
-                collector.fetch_hot_stocks(
-                    market=market,
-                    mode="turnover",
-                    limit=fetch_limit,
-                )
+
+        async def _fetch_both_ranks() -> tuple[list, list]:
+            t_res, g_res = await asyncio.gather(
+                collector.fetch_hot_stocks(market=market, mode="turnover", limit=fetch_limit),
+                collector.fetch_hot_stocks(market=market, mode="gainers", limit=fetch_limit),
+                return_exceptions=True,
             )
-        except Exception as e:
-            logger.warning(f"市场扫描成交榜失败({market}): {e}")
-            turnover = []
-        try:
-            gainers = _run_async(
-                collector.fetch_hot_stocks(
-                    market=market,
-                    mode="gainers",
-                    limit=fetch_limit,
-                )
-            )
-        except Exception as e:
-            logger.warning(f"市场扫描涨幅榜失败({market}): {e}")
-            gainers = []
+            if isinstance(t_res, Exception):
+                logger.warning(f"市场扫描成交榜失败({market}): {t_res}")
+                t_res = []
+            if isinstance(g_res, Exception):
+                logger.warning(f"市场扫描涨幅榜失败({market}): {g_res}")
+                g_res = []
+            return list(t_res or []), list(g_res or [])
+
+        turnover, gainers = _run_async(_fetch_both_ranks())
 
         # 成交榜 / 涨幅榜按配额各占一半：此前把两榜拼在一起遍历，成交榜一条就能
         # 把 safe_limit 占满并 break，涨幅榜形同废榜（fetch_limit 恒 > limit）。

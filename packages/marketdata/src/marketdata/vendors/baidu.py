@@ -90,8 +90,11 @@ def _to_float(value: str | None) -> float | None:
         return None
 
 
-def _parse_bars(payload: object) -> list[Bar]:
-    """把 Result.newMarketData.marketData 的 CSV 串解析为 Bar 列表(按日期升序)。"""
+def _parse_bars(payload: object, *, market: Market | None = None) -> list[Bar]:
+    """把 Result.newMarketData.marketData 的 CSV 串解析为 Bar 列表(按日期升序)。
+
+    A 股原始成交量单位为「股」，除以 100 统一换算为「手」以与腾讯/东财/同花顺口径对齐。
+    """
     if not isinstance(payload, dict):
         return []
     result = payload.get("Result")
@@ -101,6 +104,7 @@ def _parse_bars(payload: object) -> list[Bar]:
     if not isinstance(market_data, str) or not market_data.strip():
         return []
 
+    vol_div = 100.0 if market == Market.CN else 1.0
     bars: list[Bar] = []
     for row in market_data.split(";"):
         cols = row.split(",")
@@ -113,6 +117,7 @@ def _parse_bars(payload: object) -> list[Bar]:
         low_p = _to_float(cols[_COL_LOW])
         if not date_s or None in (open_p, close_p, high_p, low_p):
             continue
+        raw_vol = _to_float(cols[_COL_VOLUME]) or 0.0
         bars.append(
             Bar(
                 date=date_s,
@@ -120,7 +125,7 @@ def _parse_bars(payload: object) -> list[Bar]:
                 close=float(close_p),
                 high=float(high_p),
                 low=float(low_p),
-                volume=_to_float(cols[_COL_VOLUME]) or 0.0,
+                volume=round(raw_vol / vol_div, 2) if vol_div != 1.0 else raw_vol,
             )
         )
     bars.sort(key=lambda b: b.date)
@@ -164,7 +169,7 @@ def fetch_baidu_bars(symbol: Symbol) -> list[Bar]:
             record_error(f"baidu: 风控拦截 {code}")
             _mark_baidu_risk_hit()
             return []
-    bars = _parse_bars(payload)
+    bars = _parse_bars(payload, market=symbol.market)
     if bars:
         _mark_baidu_ok()
     return bars

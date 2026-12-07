@@ -521,11 +521,23 @@ def _update_settings(body: UpdateSettingsBody, db: Session):
         acc.excluded_markets = [m for m in body.excluded_markets if m in valid]
 
     if body.initial_capital is not None and body.initial_capital > 0:
-        delta = body.initial_capital - (acc.initial_capital or 0.0)
-        acc.initial_capital = body.initial_capital
-        acc.current_capital = (acc.current_capital or 0.0) + delta
-        if acc.peak_capital is None or acc.current_capital > acc.peak_capital:
-            acc.peak_capital = acc.current_capital
+        old_initial = float(acc.initial_capital or 0.0)
+        old_cash = float(acc.current_capital or 0.0)
+        delta = float(body.initial_capital) - old_initial
+        new_cash = old_cash + delta
+        if new_cash < -1e-6:
+            min_allowed = round(max(0.0, old_initial - old_cash), 2)
+            raise api_error(
+                400,
+                "paper_trading_capital_below_used",
+                f"当前持仓已占用资金，总资金不能低于 {min_allowed:,.2f}（否则可用现金将变为负数；如需继续下调请先平仓）",
+            )
+        acc.initial_capital = float(body.initial_capital)
+        acc.current_capital = max(0.0, new_cash)
+        # 调资后按当前本金与历史成交/在途持仓统一重算峰值与最大回撤，避免减资后历史回撤永久虚高。
+        _, peak, max_dd = _build_equity_curve(db, acc, None)
+        acc.peak_capital = round(float(peak), 2)
+        acc.max_drawdown_pct = round(float(max_dd), 2)
 
     db.commit()
     db.refresh(acc)

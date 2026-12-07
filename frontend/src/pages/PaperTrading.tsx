@@ -575,6 +575,7 @@ export default function PaperTradingPage() {
               <thead>
                 <tr className="border-b border-border text-muted-foreground text-xs">
                   <th className="text-left py-2 pr-3">{tr('stock')}</th>
+                  <th className="text-right py-2 px-2">{tr('quantity')}</th>
                   <th className="text-right py-2 px-2">{tr('entryPrice')}</th>
                   <th className="text-right py-2 px-2">{tr('currentPrice')}</th>
                   <th className="text-right py-2 px-2">{tr('unrealizedPnl')}</th>
@@ -592,6 +593,14 @@ export default function PaperTradingPage() {
                     <td className="py-2 pr-3">
                       <div className="font-medium">{p.stock_name || p.stock_symbol}</div>
                       <div className="text-xs text-muted-foreground">{p.stock_symbol} · {p.stock_market}</div>
+                    </td>
+                    <td className="text-right py-2 px-2 tabular-nums">
+                      {p.quantity.toLocaleString()}
+                      {p.sellable_quantity !== p.quantity && (
+                        <div className="text-xs text-muted-foreground">
+                          {tr('sellableQuantity', { count: p.sellable_quantity })}
+                        </div>
+                      )}
                     </td>
                     <td className="text-right py-2 px-2">{p.entry_price.toFixed(2)}</td>
                     <td className="text-right py-2 px-2">{p.current_price?.toFixed(2) ?? '-'}</td>
@@ -648,6 +657,7 @@ export default function PaperTradingPage() {
                   <thead>
                     <tr className="border-b border-border text-muted-foreground text-xs">
                       <th className="text-left py-2 pr-3">{tr('stock')}</th>
+                      <th className="text-right py-2 px-2">{tr('quantity')}</th>
                       <th className="text-right py-2 px-2">{tr('entryPrice')}</th>
                       <th className="text-right py-2 px-2">{tr('exitPrice')}</th>
                       <th className="text-right py-2 px-2">{tr('pnl')}</th>
@@ -666,6 +676,7 @@ export default function PaperTradingPage() {
                           <div className="font-medium">{t.stock_name || t.stock_symbol}</div>
                           <div className="text-xs text-muted-foreground">{t.stock_symbol} · {t.stock_market}</div>
                         </td>
+                        <td className="text-right py-2 px-2 tabular-nums">{t.quantity.toLocaleString()}</td>
                         <td className="text-right py-2 px-2">{t.entry_price.toFixed(2)}</td>
                         <td className="text-right py-2 px-2">{t.exit_price.toFixed(2)}</td>
                         <td className="text-right py-2 px-2"><PnlText value={t.pnl} /></td>

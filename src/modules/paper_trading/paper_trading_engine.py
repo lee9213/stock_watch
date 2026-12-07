@@ -858,6 +858,9 @@ class PaperTradingEngine:
     def __init__(self) -> None:
         self._scan_running = False
         self._scan_requested = False
+        self._last_breaker_log_key: tuple[str, str] | None = None
+        self._last_entry_filter_sig: tuple[int, int] | None = None
+        self._last_entry_skip_reasons: dict[tuple[str, str], str] = {}
 
     def _get_or_create_account(self, db: Session) -> PaperTradingAccount:
         account = db.query(PaperTradingAccount).first()
@@ -913,8 +916,15 @@ class PaperTradingEngine:
         # 账户级日内熔断：当日已实现亏损超限或连续止损达上限时暂停新开仓（平仓风控不受影响）
         tripped, trip_reason = check_daily_entry_circuit_breaker(db, account, target_markets)
         if tripped:
-            logger.warning("[模拟盘] 触发日内熔断，本轮暂停新开仓: reason=%s", trip_reason)
+            today_key = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+            log_key = (today_key, str(trip_reason or ""))
+            if self._last_breaker_log_key != log_key:
+                self._last_breaker_log_key = log_key
+                logger.warning("[模拟盘] 触发日内熔断，本轮暂停新开仓: reason=%s", trip_reason)
+            else:
+                logger.debug("[模拟盘] 仍处于日内熔断中，本轮暂停新开仓: reason=%s", trip_reason)
             return 0, set(), []
+        self._last_breaker_log_key = None
         allowed_dates: set[str] = set()
         for m in target_markets:
             allowed_dates.update(allowed_signal_snapshot_dates(m))
@@ -1043,13 +1053,24 @@ class PaperTradingEngine:
             candidates.append(sig)
 
         if skipped_gate:
-            logger.info(
-                "[模拟盘] 入场门禁过滤: skipped=%s kept=%s min_rank=%.1f require_news=%s",
-                skipped_gate,
-                len(candidates),
-                float(MIN_RANK_SCORE_FOR_ENTRY),
-                bool(REQUIRE_NEWS_CATALYST),
-            )
+            filter_sig = (skipped_gate, len(candidates))
+            if self._last_entry_filter_sig != filter_sig:
+                self._last_entry_filter_sig = filter_sig
+                logger.info(
+                    "[模拟盘] 入场门禁过滤: skipped=%s kept=%s min_rank=%.1f require_news=%s",
+                    skipped_gate,
+                    len(candidates),
+                    float(MIN_RANK_SCORE_FOR_ENTRY),
+                    bool(REQUIRE_NEWS_CATALYST),
+                )
+            else:
+                logger.debug(
+                    "[模拟盘] 入场门禁过滤（无变化）: skipped=%s kept=%s",
+                    skipped_gate,
+                    len(candidates),
+                )
+        else:
+            self._last_entry_filter_sig = None
 
         if not candidates:
             return 0, new_keys, entry_events
@@ -1079,7 +1100,14 @@ class PaperTradingEngine:
                 current_price, sig.entry_low, sig.entry_high
             )
             if not band_ok:
-                logger.info(
+                skip_lvl = (
+                    logging.INFO
+                    if self._last_entry_skip_reasons.get(key) != band_reason
+                    else logging.DEBUG
+                )
+                self._last_entry_skip_reasons[key] = band_reason
+                logger.log(
+                    skip_lvl,
                     "[模拟盘] 跳过入场 %s:%s reason=%s price=%.4f band=%.4f-%.4f",
                     sig.stock_market,
                     sig.stock_symbol,
@@ -1093,7 +1121,14 @@ class PaperTradingEngine:
                 quote, sig.stock_symbol, sig.stock_market
             )
             if not tape_ok:
-                logger.info(
+                skip_lvl = (
+                    logging.INFO
+                    if self._last_entry_skip_reasons.get(key) != tape_reason
+                    else logging.DEBUG
+                )
+                self._last_entry_skip_reasons[key] = tape_reason
+                logger.log(
+                    skip_lvl,
                     "[模拟盘] 跳过入场 %s:%s reason=%s change_pct=%s turnover=%s",
                     sig.stock_market,
                     sig.stock_symbol,
@@ -1102,6 +1137,7 @@ class PaperTradingEngine:
                     quote.get("turnover"),
                 )
                 continue
+            self._last_entry_skip_reasons.pop(key, None)
 
             # 用当前市价入场
             entry_price = current_price
@@ -1270,6 +1306,86 @@ class PaperTradingEngine:
         )
         return trade
 
+    def _prefetch_exit_context(
+        self,
+        db: Session,
+        positions: list[PaperTradingPosition],
+        now: datetime,
+    ) -> tuple[dict[tuple[str, str], tuple[str, list[str]]], dict[int, int], list[MarketNews]]:
+        """一次性批量预取平仓检查所需的信号反转、持仓天数上限与 CN 重大利空新闻，消除 N+1 查库。"""
+        latest_signals: dict[tuple[str, str], tuple[str, list[str]]] = {}
+        holding_days_map: dict[int, int] = {}
+        bearish_rows: list[MarketNews] = []
+
+        signal_positions = [p for p in positions if p.signal_run_id]
+        run_ids = sorted({int(p.signal_run_id) for p in signal_positions if p.signal_run_id})
+        cn_symbols = sorted(
+            {
+                (p.stock_symbol or "").strip().upper()
+                for p in positions
+                if (p.stock_market or "CN").strip().upper() == "CN"
+                and (p.stock_symbol or "").strip()
+            }
+        )
+
+        with db.no_autoflush:
+            if run_ids:
+                for rid, hdays in (
+                    db.query(StrategySignalRun.id, StrategySignalRun.holding_days)
+                    .filter(StrategySignalRun.id.in_(run_ids))
+                    .all()
+                ):
+                    if hdays and int(hdays) > 0:
+                        holding_days_map[int(rid)] = int(hdays)
+
+            if signal_positions:
+                sig_syms = sorted({p.stock_symbol for p in signal_positions if p.stock_symbol})
+                sig_mkts = sorted({p.stock_market for p in signal_positions if p.stock_market})
+                min_snaps = [p.signal_snapshot_date for p in signal_positions if p.signal_snapshot_date]
+                sig_q = db.query(
+                    StrategySignalRun.stock_symbol,
+                    StrategySignalRun.stock_market,
+                    StrategySignalRun.snapshot_date,
+                    StrategySignalRun.action,
+                ).filter(
+                    StrategySignalRun.stock_symbol.in_(sig_syms),
+                    StrategySignalRun.stock_market.in_(sig_mkts),
+                )
+                if min_snaps and len(min_snaps) == len(signal_positions):
+                    sig_q = sig_q.filter(StrategySignalRun.snapshot_date >= min(min_snaps))
+                for sym, mkt, snap, action in sig_q.all():
+                    if not snap:
+                        continue
+                    k = (sym, mkt)
+                    cur = latest_signals.get(k)
+                    if cur is None or snap > cur[0]:
+                        latest_signals[k] = (snap, [action or ""])
+                    elif snap == cur[0]:
+                        cur[1].append(action or "")
+
+            if NEWS_BEARISH_EXIT_ENABLED and cn_symbols:
+                window_start = now - timedelta(hours=NEWS_BEARISH_EXIT_LOOKBACK_HOURS)
+                window_start_naive = window_start.astimezone(timezone.utc).replace(tzinfo=None)
+                like_clauses = []
+                for sym in cn_symbols:
+                    pat = f"%{sym}%"
+                    like_clauses.append(MarketNews.digest.like(pat))
+                    like_clauses.append(cast(MarketNews.relations_stocks, String).like(pat))
+                bearish_rows = (
+                    db.query(MarketNews)
+                    .filter(
+                        MarketNews.analyzed == 1,
+                        MarketNews.news_time >= window_start_naive,
+                        MarketNews.relation_level >= int(NEWS_BEARISH_EXIT_RELATION),
+                        MarketNews.bullish_level <= int(NEWS_BEARISH_EXIT_BULLISH),
+                        or_(*like_clauses),
+                    )
+                    .order_by(MarketNews.news_time.desc())
+                    .limit(max(80, len(cn_symbols) * 40))
+                    .all()
+                )
+        return latest_signals, holding_days_map, bearish_rows
+
     def _check_exits(
         self, db: Session, account: PaperTradingAccount, skip_keys: set[tuple[str, str]] | None = None,
     ) -> tuple[int, list[tuple[PaperTradingPosition, PaperTradingTrade]]]:
@@ -1286,9 +1402,13 @@ class PaperTradingEngine:
         if not positions:
             return 0, exit_events
 
-        # 批量获取报价
+        # 批量获取报价 + 一次性预取平仓检查所需上下文（消除持仓循环内 N+1 查库）
         syms = [(p.stock_symbol, p.stock_market) for p in positions]
         quotes = self._fetch_quotes_map(syms)
+        now_utc = _utc_now()
+        latest_signals, holding_days_map, prefetched_bearish = self._prefetch_exit_context(
+            db, positions, now_utc
+        )
 
         closed = 0
         for pos in positions:
@@ -1386,36 +1506,17 @@ class PaperTradingEngine:
                 closed += 1
                 continue
 
-            # 检查信号反转:先取该股最新快照日（不早于建仓信号快照日），
-            # 再检查该快照日下所有策略行，任意一行给出反转动作即离场，避免多策略同股时 .first() 漏判。
+            # 检查信号反转:使用预取的该股最新快照日（不早于建仓信号快照日）全部策略动作，
+            # 任意一行给出反转动作即离场，避免多策略同股时 .first() 漏判，同时避免 N+1 查库。
             if pos.signal_run_id:
-                # no_autoflush: 信号查询是只读的,不要把本轮累积的持仓现价更新提前 flush——
-                # 否则扫描中途会反复抢 SQLite 写锁,与其它调度器并发写时触发 "database is locked"。
-                # 所有写入统一在本方法末尾 db.commit() 时一次性落盘。
-                with db.no_autoflush:
-                    snap_q = db.query(func.max(StrategySignalRun.snapshot_date)).filter(
-                        StrategySignalRun.stock_symbol == pos.stock_symbol,
-                        StrategySignalRun.stock_market == pos.stock_market,
-                    )
-                    if pos.signal_snapshot_date:
-                        snap_q = snap_q.filter(
-                            StrategySignalRun.snapshot_date >= pos.signal_snapshot_date
-                        )
-                    latest_snap = snap_q.scalar()
-                    has_reversal = False
-                    if latest_snap:
-                        latest_actions = (
-                            db.query(StrategySignalRun.action)
-                            .filter(
-                                StrategySignalRun.stock_symbol == pos.stock_symbol,
-                                StrategySignalRun.stock_market == pos.stock_market,
-                                StrategySignalRun.snapshot_date == latest_snap,
-                            )
-                            .all()
-                        )
+                sig_entry = latest_signals.get((pos.stock_symbol, pos.stock_market))
+                has_reversal = False
+                if sig_entry is not None:
+                    latest_snap, latest_actions = sig_entry
+                    if not pos.signal_snapshot_date or latest_snap >= pos.signal_snapshot_date:
                         has_reversal = any(
                             (act or "").strip().lower() in REVERSAL_ACTIONS
-                            for (act,) in latest_actions
+                            for act in latest_actions
                         )
                 if has_reversal:
                     trade = self._close_position(db, account, pos, current_price, "signal_reversal")
@@ -1424,7 +1525,9 @@ class PaperTradingEngine:
                     continue
 
             # 检查建仓后突发个股直接重大利空（打通事件驱动 -> 模拟盘风控闭环）
-            bearish_hit = self._find_bearish_news_exit(db, pos, _utc_now())
+            bearish_hit = self._find_bearish_news_exit(
+                db, pos, now_utc, prefetched_rows=prefetched_bearish
+            )
             if bearish_hit is not None:
                 logger.info(
                     "[模拟盘] 突发重大利空离场 %s:%s news_id=%s relation=%s bullish=%s",
@@ -1442,15 +1545,11 @@ class PaperTradingEngine:
             # 时间止损:持有超过最大交易日离场(信号天数与机会盘上限取较小值)
             max_days = DEFAULT_TIME_STOP_DAYS
             if pos.signal_run_id:
-                sig_hold = (
-                    db.query(StrategySignalRun.holding_days)
-                    .filter(StrategySignalRun.id == pos.signal_run_id)
-                    .scalar()
-                )
-                if sig_hold and int(sig_hold) > 0:
-                    max_days = min(int(sig_hold), int(DEFAULT_TIME_STOP_DAYS))
+                sig_hold = holding_days_map.get(int(pos.signal_run_id))
+                if sig_hold and sig_hold > 0:
+                    max_days = min(sig_hold, int(DEFAULT_TIME_STOP_DAYS))
             if pos.opened_at:
-                if trading_days_held(pos.stock_market, pos.opened_at, _utc_now()) >= max_days:
+                if trading_days_held(pos.stock_market, pos.opened_at, now_utc) >= max_days:
                     # 强势浮盈且已激活移动止损保护的仓位，交由移动止损自然跟踪主升浪，不机械时间止损
                     if (
                         TIME_STOP_PROTECT_TRAILING
@@ -1479,6 +1578,8 @@ class PaperTradingEngine:
         db: Session,
         pos: PaperTradingPosition,
         now: datetime,
+        *,
+        prefetched_rows: list[MarketNews] | None = None,
     ) -> dict[str, Any] | None:
         """检查持仓建仓后是否出现个股直接重大利空新闻（仅限建仓之后发布的已分析强利空）。"""
         if not NEWS_BEARISH_EXIT_ENABLED:
@@ -1493,32 +1594,35 @@ class PaperTradingEngine:
             if opened_at.tzinfo is None
             else opened_at.astimezone(timezone.utc)
         )
-        window_start = now - timedelta(hours=NEWS_BEARISH_EXIT_LOOKBACK_HOURS)
-        # SQL 先按近 72h 粗筛，再在 Python 统一转 UTC 严格比较 news_time > opened_utc，
-        # 避免 SQLite 中 naive/aware ISO 字符串混存导致漏判或误判。
-        window_start_naive = window_start.astimezone(timezone.utc).replace(tzinfo=None)
         symbol = (pos.stock_symbol or "").strip().upper()
         if not symbol:
             return None
-        with db.no_autoflush:
-            # 粗筛：digest / relations_stocks 文本含代码，避免全局 Top-N 漏掉本持仓利空。
-            symbol_like = f"%{symbol}%"
-            rows = (
-                db.query(MarketNews)
-                .filter(
-                    MarketNews.analyzed == 1,
-                    MarketNews.news_time >= window_start_naive,
-                    MarketNews.relation_level >= int(NEWS_BEARISH_EXIT_RELATION),
-                    MarketNews.bullish_level <= int(NEWS_BEARISH_EXIT_BULLISH),
-                    or_(
-                        MarketNews.digest.like(symbol_like),
-                        cast(MarketNews.relations_stocks, String).like(symbol_like),
-                    ),
+        if prefetched_rows is not None:
+            rows = prefetched_rows
+        else:
+            window_start = now - timedelta(hours=NEWS_BEARISH_EXIT_LOOKBACK_HOURS)
+            # SQL 先按近 72h 粗筛，再在 Python 统一转 UTC 严格比较 news_time > opened_utc，
+            # 避免 SQLite 中 naive/aware ISO 字符串混存导致漏判或误判。
+            window_start_naive = window_start.astimezone(timezone.utc).replace(tzinfo=None)
+            with db.no_autoflush:
+                # 粗筛：digest / relations_stocks 文本含代码，避免全局 Top-N 漏掉本持仓利空。
+                symbol_like = f"%{symbol}%"
+                rows = (
+                    db.query(MarketNews)
+                    .filter(
+                        MarketNews.analyzed == 1,
+                        MarketNews.news_time >= window_start_naive,
+                        MarketNews.relation_level >= int(NEWS_BEARISH_EXIT_RELATION),
+                        MarketNews.bullish_level <= int(NEWS_BEARISH_EXIT_BULLISH),
+                        or_(
+                            MarketNews.digest.like(symbol_like),
+                            cast(MarketNews.relations_stocks, String).like(symbol_like),
+                        ),
+                    )
+                    .order_by(MarketNews.news_time.desc())
+                    .limit(80)
+                    .all()
                 )
-                .order_by(MarketNews.news_time.desc())
-                .limit(80)
-                .all()
-            )
         for n in rows:
             nt = n.news_time
             if nt is None:

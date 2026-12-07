@@ -51,10 +51,18 @@ def scope_policy(policy, config, targets):
 
 
 class Events:
-    def __init__(self, run_id):
+    def __init__(self, run_id, *, drop_skipped_gate: bool = False):
         self.run_id = run_id
+        self.drop_skipped_gate = drop_skipped_gate
 
     async def publish(self, event):
+        if (
+            self.drop_skipped_gate
+            and isinstance(event, dict)
+            and event.get("role") == "gate"
+            and event.get("status") == "skipped"
+        ):
+            return
         await repository.progress(self.run_id, event)
 
 
@@ -87,8 +95,9 @@ async def execute(agent, context, config):
         if remaining <= 0:
             raise TimeoutError("Research preparation exhausted the deadline")
         policy = policy.model_copy(update={"deadline_seconds": remaining})
+        drop_skipped_gate = agent.name == "intraday_monitor" and str(trace).startswith("sch-")
         research = await _get_research_engine().run(prepared, model=ResearchModelGateway(context.ai_client),
-            tools=EvidenceTools(details), events=Events(run_id), policy=policy)
+            tools=EvidenceTools(details), events=Events(run_id, drop_skipped_gate=drop_skipped_gate), policy=policy)
         result = present(agent, context, prepared, research, elapsed_seconds=time.monotonic() - started)
         agent.localize_result_title(result, context)
         targets = context.notifier.delivery_targets() if hasattr(context.notifier, "delivery_targets") else [("configured", context.notifier)]

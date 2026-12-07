@@ -342,6 +342,11 @@ def _safe_collect(name: str, task: Callable[[], list[dict]]) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+# 进程内采集写库串行锁：保留快采/全量并行网络抓取，仅在去重快照+入库写 SQLite 时串行，
+# 避免 30s 高频快采与 3min 全量采集同时写库撞 busy_timeout 或重复入库同一事件。
+_INGEST_WRITE_LOCK = threading.Lock()
+
+
 def ingest_news_sources(
     db: Session | None = None,
     *,
@@ -406,20 +411,20 @@ def ingest_news_sources(
             for key in order
         ]
         pooled = [rows for rows in prepared if rows]
-        snapshot = build_dedup_snapshot(session, pooled) if pooled else None
-
-        counts: dict[str, int] = {}
+        counts: dict[str, int] = {key: 0 for key in order}
         created: list[tuple[int, datetime]] = []
-        for key in order:
-            rows, _ = _insert_batch(
-                session,
-                groups.get(key) or [],
-                snapshot=snapshot,
-                max_age_hours=windows.get(key, INGEST_MAX_AGE_HOURS),
-            )
-            counts[key] = len(rows)
-            news_source_health.record_inserted(key, len(rows))
-            created.extend(rows)
+        with _INGEST_WRITE_LOCK:
+            snapshot = build_dedup_snapshot(session, pooled) if pooled else None
+            for key in order:
+                rows, _ = _insert_batch(
+                    session,
+                    groups.get(key) or [],
+                    snapshot=snapshot,
+                    max_age_hours=windows.get(key, INGEST_MAX_AGE_HOURS),
+                )
+                counts[key] = len(rows)
+                news_source_health.record_inserted(key, len(rows))
+                created.extend(rows)
         created.sort(key=lambda pair: pair[1], reverse=True)
 
         total = len(created)

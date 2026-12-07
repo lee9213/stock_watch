@@ -81,8 +81,15 @@ async def commit(run_id, agent, prepared, research, result, snapshots, targets, 
             else "committed"
         )
         if delivery_status == "skipped":
-            # 盘中门禁跳过记录不会推送也不会写分析历史，裁剪庞大的 research_report 渲染树，
-            # 保留重入 start() 所需的 title / 首行摘要 / 全部状态控制字段，降低 90% SQLite 占用。
+            # 盘中定时轮询的无变化空跑不会被重入、不推送也不写分析历史，
+            # 直接清理临时 ResearchRun，避免每 5 分钟产生大量 skipped 垃圾写放大。
+            if agent.name == "intraday_monitor" and str(run.trace_id or "").startswith("sch-"):
+                db.query(ResearchArtifact).filter(ResearchArtifact.run_id == run_id).delete(
+                    synchronize_session=False
+                )
+                db.delete(run)
+                return "skipped"
+            # 手动触发或非盘中定时跳过仍保留精简审计记录，裁剪庞大的 research_report 渲染树。
             compact_raw = {
                 k: v for k, v in (result.raw_data or {}).items() if k != "research_report"
             }

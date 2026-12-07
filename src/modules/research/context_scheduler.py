@@ -71,13 +71,15 @@ _active_context_scheduler: "ContextMaintenanceScheduler | None" = None
 
 
 async def trigger_opportunity_refresh_soon(*, reason: str = "event") -> bool:
-    """事件驱动等上游产出强信号时，安全请求一次机会刷新（受 refresh_state 互斥锁保护）。"""
+    """事件驱动等上游产出强信号时，安全请求一次机会刷新（受 refresh_state 互斥锁保护）。
+
+    返回 True 表示本轮真正执行了机会刷新；返回 False 表示调度器未就绪、非交易日或已有刷新占锁。
+    """
     sched = _active_context_scheduler
     if sched is None:
         return False
     logger.info("[上下文维护] 收到事件驱动刷新请求: reason=%s", reason)
-    await sched._refresh_opportunities_job()
-    return True
+    return bool(await sched._refresh_opportunities_job())
 
 
 def _intraday_refresh_markets(markets: list[str]) -> list[str]:
@@ -388,8 +390,10 @@ class ContextMaintenanceScheduler:
             return
         await self._refresh_opportunities_job(markets_override=active_markets)
 
-    async def _refresh_opportunities_job(self, *, markets_override: list[str] | None = None):
-        """定时刷新机会池（候选 + 策略信号）。全市场休市日跳过。"""
+    async def _refresh_opportunities_job(
+        self, *, markets_override: list[str] | None = None
+    ) -> bool:
+        """定时刷新机会池（候选 + 策略信号）。全市场休市日跳过；返回是否真正启动执行。"""
         from src.platform.scheduling.trading_calendar import eligible_markets
         from src.modules.strategy.opportunity_markets import resolve_opportunity_markets
 
@@ -400,13 +404,13 @@ class ContextMaintenanceScheduler:
         )
         if not markets:
             logger.debug("[上下文维护] 非交易日，跳过机会刷新")
-            return
+            return False
         # 与手动刷新、启动补跑共用同一把锁：此前 API 用模块级状态、调度器用
         # self._refreshing，两处互不知情，撞在同一分钟会重复拉行情并争抢写锁。
         started, _state = refresh_state.try_begin(source="scheduler")
         if not started:
             logger.debug("[上下文维护] 已有机会刷新在执行，跳过本轮")
-            return
+            return False
         self._refreshing = True
         try:
             with track_job_run("context", "context_maintenance_refresh_opportunities") as summary:
@@ -437,9 +441,11 @@ class ContextMaintenanceScheduler:
                     count=int(result.get("count", 0) or 0),
                 )
                 self._last_opportunity_refresh_finished_at = time.monotonic()
+            return True
         except Exception as e:
             logger.exception(f"[上下文维护] 机会自动刷新异常: {e}")
             refresh_state.finish(error=str(e))
+            return True
         finally:
             self._refreshing = False
 
@@ -597,11 +603,12 @@ class ContextMaintenanceScheduler:
                 self.scheduler.remove_job(f"context_maintenance_refresh_opportunities_{h:02d}{m:02d}")
             except Exception:
                 pass
-        # 交易日盘中每 3 分钟刷新（由 _refresh_opportunities_intraday_job 跳过午休与收盘后空转）
+        # 交易日盘中每 3 分钟刷新（minute="1-59/3" 与新闻全量采集 */3 错峰 1 分钟，
+        # 避免新闻快车道在 :00~:06 秒频繁撞上全量机会刷新；由 _refresh_opportunities_intraday_job 跳过午休与收盘后空转）
         self.scheduler.add_job(
             self._refresh_opportunities_intraday_job,
             "cron",
-            minute="*/3",
+            minute="1-59/3",
             hour="9-11,13-15",
             day_of_week="mon-fri",
             jitter=25,  # 适配 3 分钟周期：小幅错峰避免与其它调度同刻写 SQLite，且不打乱刷新间隔

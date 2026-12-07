@@ -340,8 +340,10 @@ class NewsFlowScheduler:
         self._force_immediate_until = 0.0
         # 上轮采集完成时刻（monotonic），用于按市场阶段节流（见 _ingest_job）。
         self._last_ingest_at = 0.0
+        # 节流跳过日志去重：仅在阶段切换时记一次 DEBUG，避免休市/午休每分钟刷库。
+        self._last_throttle_phase: str | None = None
         # refresh_busy 指数退避（秒）：5 → 15 → 30，finish 钩子触发时重置。
-        self._fast_busy_backoff_sec = 5.0
+        self._fast_busy_backoff_sec = 15.0
         self._analyze_queue: asyncio.Queue[int] = asyncio.Queue(
             maxsize=ANALYZE_QUEUE_MAXSIZE
         )
@@ -354,9 +356,11 @@ class NewsFlowScheduler:
         self._collect_lock = asyncio.Lock()
         # 强信号推送的后台任务（不阻塞分析 worker 消费）。
         self._push_tasks: set[asyncio.Task] = set()
-        # Trailing Debounce 待办合并队列：冷却期内新到的标的/利空/建仓事件不丢弃，到期自动补跑。
+        # Trailing Debounce 待办合并队列：冷却期内新到的标的/利空/建仓/宏观刷新事件不丢弃，到期或解锁后自动补跑。
         self._pending_fast_symbols: set[str] = set()
         self._fast_flush_task: asyncio.Task | None = None
+        self._pending_opp_refresh: bool = False
+        self._opp_flush_task: asyncio.Task | None = None
         self._pending_exit_scan: bool = False
         self._exit_flush_task: asyncio.Task | None = None
         self._pending_entry_scan: bool = False
@@ -769,11 +773,12 @@ class NewsFlowScheduler:
             )
             elapsed = max(0.0, time.monotonic() - t0)
             self._metric_fast_path_sec.append(elapsed)
-            # 全量刷新占锁时勿丢票：挂回 pending，指数退避或等 finish 钩子补跑。
+            # 全量刷新占锁时勿丢票：挂回 pending，主要由 finish 钩子在 0.2s 内秒级拉起；
+            # 定时退避仅作异常兜底（初始 15s，避免在 10~12s 全量刷新中途白撞一次）。
             if (fast_res or {}).get("skipped") == "refresh_busy":
                 self._pending_fast_symbols.update(uniq)
-                delay = float(self._fast_busy_backoff_sec or 5.0)
-                self._fast_busy_backoff_sec = min(30.0, max(5.0, delay) * 2.0)
+                delay = float(self._fast_busy_backoff_sec or 15.0)
+                self._fast_busy_backoff_sec = min(45.0, max(15.0, delay) * 1.5)
                 self._schedule_fast_path_flush(delay, replace=True)
                 logger.info(
                     "[事件驱动] 快车道遇全量刷新忙，%s 只标的已挂起 %.1fs 后补跑（耗时 %.2fs）",
@@ -782,7 +787,7 @@ class NewsFlowScheduler:
                     elapsed,
                 )
                 return
-            self._fast_busy_backoff_sec = 5.0
+            self._fast_busy_backoff_sec = 15.0
             actionable = list((fast_res or {}).get("actionable_symbols") or [])
             if actionable:
                 now_scan = time.monotonic()
@@ -863,25 +868,69 @@ class NewsFlowScheduler:
             _flush(), name="news_flow_fast_path_flush"
         )
 
+    def _schedule_opp_refresh_flush(self, delay_sec: float, *, replace: bool = False) -> None:
+        """全量机会刷新冷却结束或解锁后，自动补跑期间挂起的宏观强信号全量刷新。"""
+        if self._opp_flush_task is not None and not self._opp_flush_task.done():
+            if not replace:
+                return
+            self._opp_flush_task.cancel()
+
+        async def _flush() -> None:
+            try:
+                await asyncio.sleep(max(0.05, float(delay_sec)))
+                pending = self._pending_opp_refresh
+                self._pending_opp_refresh = False
+                if not pending or market_phase() != "trading":
+                    return
+                from src.modules.research.context_scheduler import (
+                    trigger_opportunity_refresh_soon,
+                )
+
+                started = await trigger_opportunity_refresh_soon(
+                    reason="news_strong_signal_deferred"
+                )
+                if started:
+                    self._last_opp_refresh_at = time.monotonic()
+                else:
+                    # 仍忙：重新挂起，待全量 finish 钩子再次拉起
+                    self._pending_opp_refresh = True
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("宏观强信号延迟补刷机会池失败", exc_info=True)
+
+        self._opp_flush_task = asyncio.create_task(
+            _flush(), name="news_flow_opp_refresh_flush"
+        )
+
     def _on_opportunity_refresh_finish(self, *, name: str, state: dict) -> None:
-        """全量机会刷新结束后立刻冲一次 pending 快车道，避免固定退避空转。
+        """全量机会刷新结束后立刻冲一次 pending 快车道或宏观补刷，避免固定退避空转。
 
         ``finish`` 常在工作线程调用，因此用 ``call_soon_threadsafe`` 回到事件循环。
         """
-        if name != "refresh" or not self._pending_fast_symbols:
+        if name != "refresh":
             return
-        self._fast_busy_backoff_sec = 5.0
+        has_fast = bool(self._pending_fast_symbols)
+        has_opp = bool(self._pending_opp_refresh)
+        if not has_fast and not has_opp:
+            return
+        if has_fast:
+            self._fast_busy_backoff_sec = 15.0
         loop = getattr(self, "_asyncio_loop", None)
         if loop is None or not loop.is_running():
             return
 
         def _kick() -> None:
-            self._schedule_fast_path_flush(0.2, replace=True)
+            if self._pending_fast_symbols:
+                self._schedule_fast_path_flush(0.2, replace=True)
+            if self._pending_opp_refresh:
+                # 稍微错开 1s，优先让单票快车道先写完
+                self._schedule_opp_refresh_flush(1.0, replace=True)
 
         try:
             loop.call_soon_threadsafe(_kick)
         except Exception:
-            logger.debug("调度快车道 finish 补跑失败", exc_info=True)
+            logger.debug("调度 finish 补跑失败", exc_info=True)
 
     def _schedule_exit_scan_flush(self, delay_sec: float) -> None:
         """利空风控冷却期结束后若期间仍有持仓命中利空，自动补扫一次模拟盘。"""
@@ -956,8 +1005,9 @@ class NewsFlowScheduler:
 
         opp_rem = _remaining("_last_opp_refresh_at", EVENT_OPPORTUNITY_REFRESH_COOLDOWN_SEC, now_post)
         should_opp_refresh = has_strong and not bullish_symbols and opp_rem <= 0.0
-        if should_opp_refresh:
-            self._last_opp_refresh_at = now_post
+        if has_strong and not bullish_symbols and opp_rem > 0.0:
+            self._pending_opp_refresh = True
+            self._schedule_opp_refresh_flush(opp_rem)
 
         if should_exit_scan:
             try:
@@ -975,7 +1025,14 @@ class NewsFlowScheduler:
             try:
                 from src.modules.research.context_scheduler import trigger_opportunity_refresh_soon
 
-                await trigger_opportunity_refresh_soon(reason="news_strong_signal")
+                started = await trigger_opportunity_refresh_soon(reason="news_strong_signal")
+                if started:
+                    self._last_opp_refresh_at = time.monotonic()
+                    self._pending_opp_refresh = False
+                else:
+                    # 全量刷新占锁忙：不误打 180s 冷却，挂起待 finish 钩子补跑。
+                    self._pending_opp_refresh = True
+                    logger.info("[事件驱动] 宏观强信号触发机会刷新遇忙，已挂起待本轮刷新结束后补跑")
             except Exception:
                 logger.debug("事件驱动触发机会刷新失败", exc_info=True)
 
@@ -1023,9 +1080,20 @@ class NewsFlowScheduler:
 
         盘中优先将已标注明确个股代码的快讯插到队列前部，避免被宏观/泛财经条目堵住；
         开启 allow_preempt：队列满时抢占最老存量给新采集的新闻让位。
+        若 AI 处于余额/鉴权长熔断期，只保留 DB 入库、不再往内存队列灌入，避免恢复瞬间泄洪。
         """
         if created_ids:
             self._record_ingest_lag(created_ids)
+        from src.modules.market.news_analysis import is_quota_breaker_active
+
+        if is_quota_breaker_active():
+            rem = analysis_breaker_remaining()
+            logger.debug(
+                "AI 配额/鉴权长熔断中（剩余 %.0fs），采集新入库 %s 条暂不入分析队列（恢复后由补扫消费）",
+                rem,
+                len(created_ids),
+            )
+            return 0
         ordered_ids = (
             _prioritize_stock_news_ids(created_ids)
             if len(created_ids) > 1 and should_run_fast_ingest(market_phase())
@@ -1085,13 +1153,16 @@ class NewsFlowScheduler:
         if interval > 0 and self._last_ingest_at:
             elapsed = time.monotonic() - self._last_ingest_at
             if elapsed < interval:
-                logger.debug(
-                    "采集节流：阶段=%s 最小间隔=%ss 距上轮=%.0fs，本轮跳过",
-                    phase,
-                    interval,
-                    elapsed,
-                )
+                if self._last_throttle_phase != phase:
+                    self._last_throttle_phase = phase
+                    logger.debug(
+                        "采集节流：阶段=%s 最小间隔=%ss 距上轮=%.0fs，本轮跳过",
+                        phase,
+                        interval,
+                        elapsed,
+                    )
                 return
+        self._last_throttle_phase = None
         # 盘中高频快通道活跃时，3 分钟全源轮次跳过已由快通道 30s 抓取的主源，避免整点重复请求。
         exclude = (
             FAST_INGEST_SOURCES
@@ -1433,13 +1504,20 @@ class NewsFlowScheduler:
             if task is not None and not task.done():
                 task.cancel()
         self._push_tasks.clear()
-        for task in (self._fast_flush_task, self._exit_flush_task, self._entry_flush_task):
+        for task in (
+            self._fast_flush_task,
+            self._opp_flush_task,
+            self._exit_flush_task,
+            self._entry_flush_task,
+        ):
             if task is not None and not task.done():
                 task.cancel()
         self._fast_flush_task = None
+        self._opp_flush_task = None
         self._exit_flush_task = None
         self._entry_flush_task = None
         self._pending_fast_symbols.clear()
+        self._pending_opp_refresh = False
         self._pending_exit_scan = False
         self._pending_entry_scan = False
         for task in self._analyze_worker_tasks:

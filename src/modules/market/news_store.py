@@ -1113,12 +1113,27 @@ def prune_digests(db: Session, keep_days: int = KEEP_DAYS) -> int:
     return int(deleted or 0)
 
 
-def prune_market_news(db: Session, keep_days: int = KEEP_DAYS) -> int:
-    """事件驱动新闻只保留近 N 天（默认 30），与速览同一窗口。"""
-    deadline = datetime.now(timezone.utc) - timedelta(days=max(1, int(keep_days)))
-    deleted = db.query(MarketNews).filter(MarketNews.news_time < deadline).delete(synchronize_session=False)
+def prune_market_news(
+    db: Session, keep_days: int = KEEP_DAYS, *, stale_unanalyzed_hours: int = 48
+) -> int:
+    """事件驱动新闻只保留近 N 天（默认 30），并顺带清理超窗过期的僵尸未分析快讯。"""
+    now_utc = datetime.now(timezone.utc)
+    deadline = now_utc - timedelta(days=max(1, int(keep_days)))
+    deleted = (
+        db.query(MarketNews)
+        .filter(MarketNews.news_time < deadline)
+        .delete(synchronize_session=False)
+    )
+    stale_deleted = 0
+    if stale_unanalyzed_hours > 0:
+        stale_before = now_utc - timedelta(hours=int(stale_unanalyzed_hours))
+        stale_deleted = (
+            db.query(MarketNews)
+            .filter(MarketNews.analyzed == 0, MarketNews.created_at < stale_before)
+            .delete(synchronize_session=False)
+        )
     db.commit()
-    return int(deleted or 0)
+    return int(deleted or 0) + int(stale_deleted or 0)
 
 
 def next_refresh_at(now: datetime | None = None) -> datetime:

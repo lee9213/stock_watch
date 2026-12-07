@@ -50,6 +50,38 @@ def material(item):
     return (number(item.get("importance")) or 0) >= 2
 
 
+def _normalize_tech_signature(tech: dict) -> dict:
+    """提取用于盘中变化门禁的技术状态签名。
+
+    剥离 ``macd_status`` 括号内的持续天数（如 ``金叉(6日)`` -> ``金叉``），
+    避免仅因跨日或 K 线源盘中 bar 差 1 根而误触发技术状态突变。
+    """
+    sig = {k: tech.get(k) for k in ("trend", "macd_status", "rsi_status", "kdj_status", "boll_status", "kline_pattern")}
+    macd = sig.get("macd_status")
+    if isinstance(macd, str):
+        sig["macd_status"] = re.sub(r"\(\d+日\)", "", macd).strip()
+    return sig
+
+
+def _within_technical_cooldown(previous: dict, now: datetime, agent) -> bool:
+    """检查纯技术指标抖动是否仍处于单股冷却窗口内（复用 agent.throttle_minutes）。"""
+    if getattr(agent, "bypass_throttle", False):
+        return False
+    throttle_min = int(getattr(agent, "throttle_minutes", 0) or 0)
+    if throttle_min <= 0:
+        return False
+    last_raw = previous.get("last_technical_run_at")
+    if not last_raw:
+        return False
+    try:
+        last_dt = datetime.fromisoformat(str(last_raw).replace("Z", "+00:00"))
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=timezone.utc)
+        return (now - last_dt.astimezone(timezone.utc)) < timedelta(minutes=throttle_min)
+    except (TypeError, ValueError):
+        return False
+
+
 def inspect_changes(key, pack, positions, now, agent, *, event_only=True):
     market = key.split(":", 1)[0]
     day = now.astimezone(ZoneInfo({"CN": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "US": "America/New_York"}.get(market, "UTC"))).date().isoformat()
@@ -74,8 +106,9 @@ def inspect_changes(key, pack, positions, now, agent, *, event_only=True):
         old_vr is None or old_vr < agent.volume_alert_ratio or vr - old_vr >= .5
     ):
         technical.append("volume_change")
-    signature = {k: tech.get(k) for k in ("trend", "macd_status", "rsi_status", "kdj_status", "boll_status", "kline_pattern")}
-    if previous.get("technical") and signature != previous["technical"]:
+    signature = _normalize_tech_signature(tech)
+    prev_sig = _normalize_tech_signature(previous["technical"]) if isinstance(previous.get("technical"), dict) else None
+    if prev_sig and signature != prev_sig:
         technical.append("technical_state_changed")
     for level, reason in (("support", "support_broken"), ("resistance", "resistance_broken")):
         value = number(tech.get(level))
@@ -102,14 +135,39 @@ def inspect_changes(key, pack, positions, now, agent, *, event_only=True):
     seen = set(previous.get("events", []))
     new_events = [i for i in items if event_id(i) not in seen and (t := published(i, now, market)) is not None
                   and now - timedelta(hours=24) <= t <= now]
+    # 仅有纯技术指标标签抖动（无价格异动/放量/破位/持仓预警/新事件）时，
+    # 遵守单股冷却期，避免指标临界点或盘中微幅震荡反复烧 LLM。
+    pure_tech_jitter = (
+        event_only
+        and technical == ["technical_state_changed"]
+        and not new_events
+        and _within_technical_cooldown(previous, now, agent)
+    )
+    if pure_tech_jitter:
+        technical = []
     signals = []
     if technical or not event_only:
         signals.append(ResearchSignal(stock_key=key, domain="technical", reasons=technical or ["explicit_continuous_analysis"], observed_at=now))
     if new_events:
         signals.append(ResearchSignal(stock_key=key, domain="events", reasons=["new_captured_event"], observed_at=now,
             material=any(material(i) for i in new_events)))
-    observation = {"day": day, "change_pct": cp, "price": price, "volume_ratio": vr, "technical": signature,
-        "position_warnings": warnings, "events": list(dict.fromkeys([*(event_id(i) for i in items if (t := published(i, now, market)) is None or t <= now), *previous.get("events", [])]))[:200]}
+    last_tech_run = (
+        now.astimezone(timezone.utc).isoformat()
+        if (technical or not event_only)
+        else previous.get("last_technical_run_at")
+    )
+    # 若本次纯技术抖动被冷却抑制，保留上次 technical 基线，待冷却期满若状态仍变化再放行。
+    saved_tech_sig = previous.get("technical") if pure_tech_jitter else signature
+    observation = {
+        "day": day,
+        "change_pct": cp,
+        "price": price,
+        "volume_ratio": vr,
+        "technical": saved_tech_sig,
+        "last_technical_run_at": last_tech_run,
+        "position_warnings": warnings,
+        "events": list(dict.fromkeys([*(event_id(i) for i in items if (t := published(i, now, market)) is None or t <= now), *previous.get("events", [])]))[:200],
+    }
     context = {"atr_pct": number(tech.get("atr_pct")), "adaptive_price_threshold": threshold, "style_price_floor": style_floor,
         "volume_threshold": agent.volume_alert_ratio, "stop_loss_warning": agent.stop_loss_warning,
         "take_profit_warning": agent.take_profit_warning, "position_warnings": warnings}

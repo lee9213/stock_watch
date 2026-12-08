@@ -376,6 +376,10 @@ class NewsFlowScheduler:
         self._metric_ingest_lag_sec: deque[float] = deque(maxlen=50)
         self._metric_analyze_sec: deque[float] = deque(maxlen=50)
         self._metric_fast_path_sec: deque[float] = deque(maxlen=50)
+        # 入队背压计数（进程内累计，供 flow status 排障）
+        self._metric_skipped_full_total = 0
+        self._metric_preempted_old_total = 0
+        self._metric_enqueue_events: deque[dict] = deque(maxlen=20)
 
     def _drain_analyze_queue(self) -> list[int]:
         """取出队列全部 id（配对 task_done），供重排；调用方负责重新 put。"""
@@ -387,6 +391,28 @@ class NewsFlowScheduler:
             except asyncio.QueueEmpty:
                 break
         return drained
+
+    def _record_enqueue_metrics(
+        self,
+        log_label: str,
+        enqueued: int,
+        skipped_full: int,
+        preempted_old: int,
+    ) -> None:
+        """累计入队背压指标，供 stats() 暴露。"""
+        self._metric_skipped_full_total += int(skipped_full or 0)
+        self._metric_preempted_old_total += int(preempted_old or 0)
+        if enqueued or skipped_full or preempted_old:
+            self._metric_enqueue_events.append(
+                {
+                    "label": log_label,
+                    "enqueued": int(enqueued or 0),
+                    "skipped_full": int(skipped_full or 0),
+                    "preempted_old": int(preempted_old or 0),
+                    "qsize": self._analyze_queue.qsize(),
+                    "ts": round(time.time(), 1),
+                }
+            )
 
     def _enqueue_news_ids(
         self,
@@ -515,20 +541,13 @@ class NewsFlowScheduler:
         older_than: datetime | None = None,
         newer_than: datetime | None = None,
     ) -> int:
-        """从库中捞未分析新闻 id 入队。"""
-        capacity = max(0, ANALYZE_QUEUE_MAXSIZE - self._analyze_queue.qsize())
-        pull = min(max(1, int(limit or 1)), capacity) if capacity else 0
-        if pull <= 0:
-            logger.warning(
-                "分析队列已满（max=%s），跳过：%s",
-                ANALYZE_QUEUE_MAXSIZE,
-                log_label,
-            )
-            with track_job_run("news_flow", job_id, persist_idle=False) as summary:
-                summary["enqueued"] = 0
-                summary["skipped_full"] = 1
-                summary["_idle"] = True
-            return 0
+        """从库中捞未分析新闻 id 入队。
+
+        队列满时仍捞一批交给 ``allow_preempt`` 入队，避免补扫在高压下整轮空转。
+        """
+        free = max(0, ANALYZE_QUEUE_MAXSIZE - self._analyze_queue.qsize())
+        # 满队时也至少捞 CATCHUP_ANALYZE_LIMIT，靠抢占给遗漏项腾位。
+        pull = max(1, min(max(1, int(limit or 1)), free if free > 0 else max(1, int(CATCHUP_ANALYZE_LIMIT))))
 
         db = SessionLocal()
         try:
@@ -547,13 +566,26 @@ class NewsFlowScheduler:
         finally:
             db.close()
 
+        # 补扫也允许有限抢占：队列满时别把遗漏的个股催化干等到下一轮 5min。
+        # 盘中顺带个股优先，避免宏观存量压住可交易快讯。
+        fast = should_run_fast_ingest(market_phase())
+        ordered_ids = (
+            _prioritize_stock_news_ids(news_ids) if fast and len(news_ids) > 1 else news_ids
+        )
         with track_job_run("news_flow", job_id, persist_idle=False) as summary:
-            enqueued, skipped_full, _preempted = self._enqueue_news_ids(
-                news_ids, log_label=log_label
+            enqueued, skipped_full, preempted_old = self._enqueue_news_ids(
+                ordered_ids,
+                log_label=log_label,
+                allow_preempt=True,
+                jump_stock_to_front=fast,
+            )
+            self._record_enqueue_metrics(
+                log_label, enqueued, skipped_full, preempted_old
             )
             summary["candidates"] = len(news_ids)
             summary["enqueued"] = enqueued
             summary["skipped_full"] = skipped_full
+            summary["preempted_old"] = preempted_old
             summary["qsize"] = self._analyze_queue.qsize()
             if older_than is not None:
                 summary["older_than_minutes"] = int(CATCHUP_MIN_AGE_MINUTES)
@@ -1187,6 +1219,9 @@ class NewsFlowScheduler:
                 # 盘中真插队：越过队列中已有宏观/无代码存量，避免只重排本轮仍堵在队尾。
                 jump_stock_to_front=fast,
             )
+            self._record_enqueue_metrics(
+                "采集后分析", enqueued, skipped_full, preempted_old
+            )
             summary["candidates"] = len(created_ids)
             summary["enqueued"] = enqueued
             summary["skipped_full"] = skipped_full
@@ -1461,6 +1496,13 @@ class NewsFlowScheduler:
         finally:
             db.close()
         phase = market_phase()
+        failover_cooldown: list[dict] = []
+        try:
+            from src.platform.ai.ai_failover import failover_cooldown_snapshot
+
+            failover_cooldown = failover_cooldown_snapshot()
+        except Exception:
+            failover_cooldown = []
         return {
             "queue_size": self._analyze_queue.qsize(),
             "queue_max": ANALYZE_QUEUE_MAXSIZE,
@@ -1478,6 +1520,12 @@ class NewsFlowScheduler:
             "fast_ingest_sources": list(FAST_INGEST_SOURCES),
             "fast_ingest_interval_sec": FAST_INGEST_INTERVAL_SEC,
             "analysis_breaker": analysis_breaker_info(),
+            "enqueue_pressure": {
+                "skipped_full_total": int(self._metric_skipped_full_total),
+                "preempted_old_total": int(self._metric_preempted_old_total),
+                "recent": list(self._metric_enqueue_events),
+            },
+            "failover_cooldown": failover_cooldown,
             "latency_metrics": {
                 "ingest_lag": _summarize_latency(self._metric_ingest_lag_sec),
                 "analyze_batch": _summarize_latency(self._metric_analyze_sec),

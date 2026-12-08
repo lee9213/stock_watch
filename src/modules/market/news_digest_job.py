@@ -268,15 +268,18 @@ async def _complete_digest(client, prompt: str) -> str:
 async def _ask_digest(prompt: str) -> tuple[dict | None, str | None]:
     from src.modules.market.news_analysis import (
         analysis_breaker_info,
-        is_quota_breaker_active,
+        analysis_breaker_remaining,
     )
     from src.platform.ai.usage_recorder import llm_usage_context
 
-    if is_quota_breaker_active():
+    # 任意分析熔断（含 transient 429/5xx）期间都跳过，避免与新闻分析抢配额。
+    rem = analysis_breaker_remaining()
+    if rem > 0:
         info = analysis_breaker_info()
         logger.warning(
-            "新闻速览跳过：AI 模型处于余额/鉴权长熔断中（剩余 %.0fs，%s）",
-            float(info.get("remaining_sec") or 0.0),
+            "新闻速览跳过：AI 分析熔断中（剩余 %.0fs，reason=%s，%s）",
+            rem,
+            str(info.get("reason") or "") or "-",
             str(info.get("last_error") or "")[:120],
         )
         return None, None

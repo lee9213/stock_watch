@@ -18,15 +18,19 @@ from src.platform.persistence.models import AppSettings, MarketNews, NotifyChann
 
 logger = logging.getLogger(__name__)
 
-# 关联度达到此值且方向绝对值达到 STRONG_BULLISH_ABS 才算「强信号」。
+# 关联度达到此值且方向绝对值达到 STRONG_BULLISH_ABS 才算「强信号」
+# （驱动机会刷新 / 快车道；与飞书推送门槛分开，避免抬高推送阈值后拖慢策略链路）。
 STRONG_RELATION_LEVEL = 7
 STRONG_BULLISH_ABS = 6
+# 飞书推送：关联度达标且 |利多/利空| ≥ 8。
+NOTIFY_RELATION_LEVEL = 7
+NOTIFY_BULLISH_ABS = 8
 # 开关与渠道：news_signal_alert_enabled=true/false；渠道留空用默认渠道。
 ENABLED_KEY = "news_signal_alert_enabled"
 CHANNEL_IDS_KEY = "news_signal_alert_channel_ids"
 # 限流：每小时最多 N 条、两条之间至少间隔 N 秒，避免批量分析时刷屏。
-MAX_PER_HOUR = 6
-MIN_INTERVAL_SEC = 30
+MAX_PER_HOUR = 8
+MIN_INTERVAL_SEC = 20
 
 _sent_at: deque[float] = deque(maxlen=64)
 _last_sent = 0.0
@@ -43,6 +47,16 @@ def is_strong_signal(relation_level, bullish_level) -> bool:
     except (TypeError, ValueError):
         return False
     return relation >= STRONG_RELATION_LEVEL and abs(bullish) >= STRONG_BULLISH_ABS
+
+
+def is_notify_signal(relation_level, bullish_level) -> bool:
+    """飞书推送门槛：高关联 + 利多/利空绝对值 ≥ 8。"""
+    try:
+        relation = int(relation_level or 0)
+        bullish = int(bullish_level or 0)
+    except (TypeError, ValueError):
+        return False
+    return relation >= NOTIFY_RELATION_LEVEL and abs(bullish) >= NOTIFY_BULLISH_ABS
 
 
 def _setting(db, key: str, default: str = "") -> str:
@@ -119,7 +133,7 @@ async def _push_if_strong_locked(news_id: int) -> bool:
         row = db.get(MarketNews, int(news_id))
         if row is None or int(row.analyzed or 0) != 1:
             return False
-        if not is_strong_signal(row.relation_level, row.bullish_level):
+        if not is_notify_signal(row.relation_level, row.bullish_level):
             return False
         if _setting(db, ENABLED_KEY, "true").strip().lower() != "true":
             return False
@@ -138,7 +152,10 @@ async def _push_if_strong_locked(news_id: int) -> bool:
         return False
 
     try:
-        result = await notifier.notify_with_result(title, content)
+        # 事件驱动利多/利空高分推送不受静默时段限制。
+        result = await notifier.notify_with_result(
+            title, content, bypass_quiet_hours=True
+        )
         if (result or {}).get("skipped"):
             logger.debug("强信号新闻未推送：skipped=%s id=%s", result.get("skipped"), news_id)
             return False

@@ -112,6 +112,19 @@ def clear_ai_failover_state() -> None:
     _AI_FAIL_UNTIL.clear()
 
 
+def failover_cooldown_snapshot() -> list[dict]:
+    """当前仍在冷却中的候选摘要（label + 剩余秒），供 flow status 排障。"""
+    now = time.monotonic()
+    rows: list[dict] = []
+    for label, until in list(_AI_FAIL_UNTIL.items()):
+        rem = float(until) - now
+        if rem <= 0:
+            continue
+        rows.append({"label": str(label), "remaining_sec": round(rem, 1)})
+    rows.sort(key=lambda r: r["remaining_sec"], reverse=True)
+    return rows
+
+
 def _is_cooling(label: str) -> bool:
     return time.monotonic() < _AI_FAIL_UNTIL.get(label, 0.0)
 

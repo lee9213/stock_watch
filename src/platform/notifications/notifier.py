@@ -128,6 +128,25 @@ _MARKDOWN_CHANNELS = {"wecom", "serverchan", "pushplus", "dingtalk", "lark", "di
 _PLAIN_TEXT_CHANNELS = {"telegram", "bark", "pushover"}
 
 
+def normalize_lark_webhook_token(raw: str) -> str:
+    """兼容完整 Webhook URL 与纯 token。
+
+    飞书群机器人地址形如::
+        https://open.feishu.cn/open-apis/bot/v2/hook/{uuid}
+    Apprise 只认 ``lark://{uuid}/``；用户常把整段 URL 贴进表单，会导致
+    ``Apprise.add`` 返回 False、渠道静默注册失败。
+    """
+    token = (raw or "").strip()
+    if not token:
+        return ""
+    match = re.search(r"/hook/([A-Za-z0-9_-]+)/?", token)
+    if match:
+        return match.group(1)
+    if token.lower().startswith("lark://"):
+        token = token[7:]
+    return token.strip().strip("/")
+
+
 def build_apprise_url(channel_type: str, config: dict) -> str | None:
     """
     根据渠道类型和配置构建 Apprise URL
@@ -162,6 +181,10 @@ def build_apprise_url(channel_type: str, config: dict) -> str | None:
         # - 加签：  dingtalk://{secret}@{access_token}/
         # - @手机号：在 URL 末尾追加 ?to=13800138000,13900139000
         token = (config.get("token") or "").strip()
+        # 兼容完整 webhook URL
+        url_token = re.search(r"access_token=([A-Za-z0-9_-]+)", token)
+        if url_token:
+            token = url_token.group(1)
         secret = (config.get("secret") or "").strip()
         phones = (config.get("phones") or "").strip()
         if not token:
@@ -179,7 +202,9 @@ def build_apprise_url(channel_type: str, config: dict) -> str | None:
         return base
 
     elif channel_type == "lark":
-        webhook_token = config.get("webhook_token", "")
+        webhook_token = normalize_lark_webhook_token(
+            str(config.get("webhook_token") or "")
+        )
         if not webhook_token:
             raise ValueError("飞书需要 webhook_token")
         return f"lark://{webhook_token}/"
@@ -229,7 +254,8 @@ class NotifierManager:
                     self._channel_count += 1
                     logger.info(f"注册通知渠道: {channel_type}")
                 else:
-                    logger.error(f"注册通知渠道失败: {channel_type} (URL 无效)")
+                    # 以前只打日志不抛错：自检/测试会误报「配置 OK」但实际 _channel_count=0。
+                    raise ValueError(f"通知渠道 URL 无效: {channel_type}")
                 if channel_type == "dingtalk":
                     kw = (config.get("keyword") or "").strip()
                     if kw:
@@ -240,6 +266,7 @@ class NotifierManager:
                 logger.info(f"注册自定义通知渠道: {channel_type}")
         except ValueError as e:
             logger.error(f"注册通知渠道失败: {e}")
+            raise
         if self._channel_count > previous_count:
             self._channel_specs.append((channel_type, deepcopy(config)))
 

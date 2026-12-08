@@ -108,18 +108,22 @@ def _build_notifier() -> NotifierManager | None:
 
 EXIT_REASON_LABELS = {
     "stop_loss": "止损",
+    "quote_stale_stop": "止损(行情过期)",
     "target_price": "止盈",
     "trailing_stop": "移动止损",
     "signal_reversal": "信号反转",
+    "signal_invalidated": "信号失效",
     "news_bearish": "重大利空",
     "time_stop": "时间止损",
     "manual": "手动平仓",
 }
 EXIT_REASON_LABELS_EN = {
     "stop_loss": "Stop loss",
+    "quote_stale_stop": "Stop loss (stale quote)",
     "target_price": "Take profit",
     "trailing_stop": "Trailing stop",
     "signal_reversal": "Signal reversal",
+    "signal_invalidated": "Signal invalidated",
     "news_bearish": "Bearish news",
     "time_stop": "Time stop",
     "manual": "Manual close",
@@ -352,7 +356,10 @@ async def notify_entry(pos: dict, sig: dict | None) -> None:
         if not mgr:
             return
         title, body = _format_entry_message(pos, sig, english=_report_is_english())
-        await mgr.notify(title, body)
+        # 买卖成交通知不受静默时段限制，避免盘中漏报。
+        result = await mgr.notify_with_result(title, body, bypass_quiet_hours=True)
+        if not result.get("success"):
+            logger.warning("[模拟盘通知] 建仓通知未成功: %s", result.get("error") or result)
     except Exception:
         logger.exception("[模拟盘通知] 建仓通知发送失败")
 
@@ -366,7 +373,9 @@ async def notify_exit(pos: dict, trade: dict) -> None:
         if not mgr:
             return
         title, body = _format_exit_message(pos, trade, english=_report_is_english())
-        await mgr.notify(title, body)
+        result = await mgr.notify_with_result(title, body, bypass_quiet_hours=True)
+        if not result.get("success"):
+            logger.warning("[模拟盘通知] 平仓通知未成功: %s", result.get("error") or result)
     except Exception:
         logger.exception("[模拟盘通知] 平仓通知发送失败")
 

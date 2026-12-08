@@ -945,7 +945,11 @@ def count_pending_analysis(
     *,
     newer_than: datetime | None = None,
 ) -> int:
-    """待分析条数（不含失败次数用尽或超出补扫时效上限的旧新闻），用于监控面板显示积压。"""
+    """待分析条数（不含失败次数用尽或超出补扫时效上限的旧新闻），用于监控面板显示积压。
+
+    ``newer_than`` 按 ``news_time`` 过滤，与 ``list_unanalyzed`` / ``expire_stale_unanalyzed``
+    及 catchup 窗口对齐，避免面板积压与真实可补扫集合脱节。
+    """
     query = db.query(func.count(MarketNews.id)).filter(
         MarketNews.analyzed == 0,
         or_(
@@ -959,7 +963,9 @@ def count_pending_analysis(
             if newer_than.tzinfo is not None
             else newer_than
         )
-        query = query.filter(MarketNews.created_at >= cutoff)
+        query = query.filter(
+            MarketNews.news_time.isnot(None), MarketNews.news_time >= cutoff
+        )
     return int(query.scalar() or 0)
 
 

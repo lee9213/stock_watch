@@ -300,6 +300,21 @@ def _migrate(engine):
             "ALTER TABLE paper_trading_positions ADD COLUMN highest_price REAL",
         ),
         (
+            "paper_trading_positions",
+            "strategy_name",
+            "ALTER TABLE paper_trading_positions ADD COLUMN strategy_name TEXT DEFAULT ''",
+        ),
+        (
+            "paper_trading_positions",
+            "entry_signal",
+            "ALTER TABLE paper_trading_positions ADD COLUMN entry_signal TEXT DEFAULT ''",
+        ),
+        (
+            "paper_trading_positions",
+            "entry_reason",
+            "ALTER TABLE paper_trading_positions ADD COLUMN entry_reason TEXT DEFAULT ''",
+        ),
+        (
             "stock_agents",
             "schedule",
             "ALTER TABLE stock_agents ADD COLUMN schedule TEXT DEFAULT ''",

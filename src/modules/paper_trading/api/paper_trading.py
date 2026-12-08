@@ -15,11 +15,14 @@ from src.modules.paper_trading.paper_trading_engine import (
     ENGINE,
     account_buying_power,
     compute_market_cash,
+    entry_snapshot_from_signal,
     market_available_cash,
     market_allocations_or_default,
     normalize_allocations,
     position_buy_cost,
     sell_block_reason,
+    strategy_display_name,
+    synthesize_entry_reason,
     trading_days_held,
 )
 from src.modules.paper_trading.paper_settlement import (
@@ -35,6 +38,7 @@ from src.platform.persistence.models import (
     PaperTradingPosition,
     PaperTradingSettlement,
     PaperTradingTrade,
+    StrategySignalRun,
 )
 from src.web.errors import api_error
 
@@ -314,7 +318,11 @@ def _strategy_performance(db: Session, market: str | None) -> list[dict]:
     return strategy_perf
 
 
-def _position_response(p: PaperTradingPosition) -> dict:
+def _position_response(
+    p: PaperTradingPosition,
+    *,
+    signal: StrategySignalRun | None = None,
+) -> dict:
     holding_days = 0
     if p.opened_at:
         holding_days = trading_days_held(
@@ -322,6 +330,24 @@ def _position_response(p: PaperTradingPosition) -> dict:
         )
     block = sell_block_reason(p) if p.status == "open" else None
     due = p.settlement_date or settlement_date(p.stock_market, p.opened_at)
+    snap = entry_snapshot_from_signal(signal) if signal is not None else {
+        "strategy_name": "",
+        "entry_signal": "",
+        "entry_reason": "",
+    }
+    strategy_name = strategy_display_name(
+        p.strategy_code,
+        (getattr(p, "strategy_name", None) or "").strip() or snap["strategy_name"],
+    )
+    entry_signal = (getattr(p, "entry_signal", None) or "").strip() or snap["entry_signal"]
+    entry_reason = (getattr(p, "entry_reason", None) or "").strip() or snap["entry_reason"]
+    if not entry_reason:
+        entry_reason = synthesize_entry_reason(
+            strategy_code=p.strategy_code,
+            strategy_name=strategy_name,
+            signal_action=p.signal_action,
+            entry_signal=entry_signal,
+        )
     return {
         "id": p.id,
         "stock_symbol": p.stock_symbol,
@@ -346,6 +372,9 @@ def _position_response(p: PaperTradingPosition) -> dict:
         "signal_snapshot_date": p.signal_snapshot_date or "",
         "signal_action": p.signal_action or "",
         "strategy_code": p.strategy_code or "",
+        "strategy_name": strategy_name,
+        "entry_signal": entry_signal,
+        "entry_reason": entry_reason,
         "holding_days": holding_days,
         "opened_at": _format_dt(p.opened_at),
         "closed_at": _format_dt(p.closed_at),
@@ -401,7 +430,29 @@ def list_positions(status: str = "open", market: str | None = None, db: Session 
     if market in ALL_MARKETS:
         query = query.filter(PaperTradingPosition.stock_market == market)
     rows = query.order_by(PaperTradingPosition.opened_at.desc()).all()
-    return [_position_response(p) for p in rows]
+    missing_ids = sorted(
+        {
+            int(p.signal_run_id)
+            for p in rows
+            if p.signal_run_id
+            and not (getattr(p, "entry_reason", None) or "").strip()
+        }
+    )
+    signal_map: dict[int, StrategySignalRun] = {}
+    if missing_ids:
+        for sig in (
+            db.query(StrategySignalRun)
+            .filter(StrategySignalRun.id.in_(missing_ids))
+            .all()
+        ):
+            signal_map[int(sig.id)] = sig
+    return [
+        _position_response(
+            p,
+            signal=signal_map.get(int(p.signal_run_id)) if p.signal_run_id else None,
+        )
+        for p in rows
+    ]
 
 
 @router.get("/trades")

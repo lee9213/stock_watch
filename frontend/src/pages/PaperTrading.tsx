@@ -582,6 +582,7 @@ export default function PaperTradingPage() {
                   <th className="text-right py-2 px-2">{tr('stopLoss')}</th>
                   <th className="text-right py-2 px-2">{tr('takeProfit')}</th>
                   <th className="text-left py-2 px-2">{tr('strategy')}</th>
+                  <th className="text-left py-2 px-2 min-w-40">{tr('entryReason')}</th>
                   <th className="text-right py-2 px-2">{tr('holdingDays')}</th>
                   <th className="text-right py-2 px-2">{tr('securitiesSettlement')}</th>
                   <th className="text-right py-2 pl-2">{tr('actions')}</th>
@@ -610,7 +611,17 @@ export default function PaperTradingPage() {
                     </td>
                     <td className="text-right py-2 px-2">{p.stop_loss?.toFixed(2) ?? '-'}</td>
                     <td className="text-right py-2 px-2">{p.target_price?.toFixed(2) ?? '-'}</td>
-                    <td className="py-2 px-2 text-xs text-muted-foreground">{p.strategy_code || '-'}</td>
+                    <td className="py-2 px-2 text-xs text-muted-foreground">
+                      <div>{p.strategy_name || p.strategy_code || '-'}</div>
+                      {p.strategy_name && p.strategy_code && p.strategy_name !== p.strategy_code && (
+                        <div className="text-[11px] opacity-70">{p.strategy_code}</div>
+                      )}
+                    </td>
+                    <td className="py-2 px-2 text-xs text-muted-foreground max-w-56">
+                      <div className="leading-snug whitespace-normal break-words" title={p.entry_reason || p.entry_signal || ''}>
+                        {p.entry_reason || p.entry_signal || '-'}
+                      </div>
+                    </td>
                     <td className="text-right py-2 px-2">{tr('days', { count: p.holding_days })}</td>
                     <td className="text-right py-2 px-2 text-xs text-muted-foreground whitespace-nowrap">
                       <div>{tr(`settlementStatuses.${p.settlement_status ?? 'legacy'}`)}</div>

@@ -94,14 +94,30 @@ TIME_STOP_PROTECT_TRAILING = _env_bool("PAPER_TIME_STOP_PROTECT_TRAILING", True)
 REENTRY_COOLDOWN_SESSIONS = max(0, _env_int("PAPER_REENTRY_COOLDOWN_SESSIONS", 2))
 # 收盘前多少分钟起不再新开仓
 ENTRY_CUTOFF_MINUTES = max(0, _env_int("PAPER_ENTRY_CUTOFF_MINUTES", 15))
-# 当日首个交易时段开盘后多少分钟内不新开仓
-ENTRY_OPEN_DELAY_MINUTES = max(0, _env_int("PAPER_ENTRY_OPEN_DELAY_MINUTES", 30))
+# 当日首个交易时段开盘后多少分钟内不新开仓（10cm 主板默认 15；高弹性板可更长）
+ENTRY_OPEN_DELAY_MINUTES = max(0, _env_int("PAPER_ENTRY_OPEN_DELAY_MINUTES", 15))
+# 创业板/科创板/北交所开盘缓冲（默认 30，覆盖更剧烈的早盘脉冲）
+ENTRY_OPEN_DELAY_HIGH_VOL_MINUTES = max(
+    ENTRY_OPEN_DELAY_MINUTES,
+    _env_int("PAPER_ENTRY_OPEN_DELAY_HIGH_VOL_MINUTES", 30),
+)
 # 止盈至少为止损距离的倍数
 MIN_RR_RATIO = _env_float("PAPER_MIN_RR_RATIO", 1.5)
 # 现价相对入场中轴最大偏离（串票/脏计划防护，默认 3 倍）
 MAX_ENTRY_PLAN_PRICE_RATIO = _env_float("PAPER_MAX_ENTRY_PLAN_RATIO", 3.0)
-# 入场区间相对容差（默认 ±1%）
-ENTRY_BAND_TOLERANCE = _env_float("PAPER_ENTRY_BAND_TOLERANCE", 0.01)
+# 入场区间基础相对容差（默认 ±2%；高波动票再按计划带宽非对称放大）
+ENTRY_BAND_TOLERANCE = _env_float("PAPER_ENTRY_BAND_TOLERANCE", 0.02)
+# 由入场带宽反推波动后，上沿/下沿分别放大的倍数（上沿更大，避免趋势票刚突破就踏空）
+ENTRY_BAND_VOL_UPSIDE_MULT = max(
+    0.0, _env_float("PAPER_ENTRY_BAND_VOL_UPSIDE_MULT", 1.25)
+)
+ENTRY_BAND_VOL_DOWNSIDE_MULT = max(
+    0.0, _env_float("PAPER_ENTRY_BAND_VOL_DOWNSIDE_MULT", 0.6)
+)
+# 自适应容差上限（默认 8%，防止脏计划把区间拉成无边）
+ENTRY_BAND_TOL_MAX = max(
+    ENTRY_BAND_TOLERANCE, _env_float("PAPER_ENTRY_BAND_TOL_MAX", 0.08)
+)
 # 信号快照最多允许落后几个交易日（0=仅当日，1=当日+上一交易日）
 MAX_SIGNAL_AGE_SESSIONS = max(0, _env_int("PAPER_MAX_SIGNAL_AGE_SESSIONS", 1))
 # 持仓后突发个股直接重大利空自动平仓（与事件驱动强信号阈值对齐）
@@ -154,6 +170,43 @@ TRAILING_STOP_PCT = _env_float("PAPER_TRAILING_STOP_PCT", 0.04)
 DEFAULT_TIME_STOP_DAYS = max(1, _env_int("PAPER_TIME_STOP_DAYS", 5))
 # 最新信号变成这些动作时按反转离场(看空信号一律 inactive,故不按状态过滤)
 REVERSAL_ACTIONS = ("avoid", "sell", "reduce")
+# 仍可持有的动作；降级为 watch/inactive 且带结构性否决时按 signal_invalidated 离场
+KEEP_HOLD_ACTIONS = ("buy", "add", "hold")
+# 临时盘口否决：不因「盘中未确认/行情过期」单独平仓，避免抖动误杀
+TEMPORARY_INVALIDATION_MARKERS = ("盘中未确认", "行情过期")
+# 结构性否决 / 失效：过热、大跌、流动性、补位等 → 主动离场
+STRUCTURAL_INVALIDATION_MARKERS = ("过热", "大跌", "流动性", "补位", "失效", "否决")
+
+
+def _is_signal_invalidated(
+    status: str | None,
+    action: str | None,
+    action_label: str | None,
+) -> bool:
+    """建仓策略最新快照是否已结构性失效（不含临时盘口否决、不含反转动作）。"""
+    st = (status or "").strip().lower()
+    act = (action or "").strip().lower()
+    label = (action_label or "").strip()
+    if st == "invalidated":
+        return True
+    if act in REVERSAL_ACTIONS:
+        return False
+    if act in KEEP_HOLD_ACTIONS and st == "active":
+        return False
+    if any(m in label for m in TEMPORARY_INVALIDATION_MARKERS):
+        return False
+    if act == "watch" and st in ("inactive", "invalidated", ""):
+        if any(m in label for m in STRUCTURAL_INVALIDATION_MARKERS):
+            return True
+        # 无标签的 watch+inactive：分数/质量掉出可执行，视为失效
+        if not label:
+            return True
+        # 其它 watch 标签（如分数不够观望）也视为失效
+        return True
+    # buy/add/hold 但已 inactive：计划不再可执行
+    if act in KEEP_HOLD_ACTIONS and st == "inactive":
+        return True
+    return False
 
 
 def market_regime_multiplier(
@@ -264,16 +317,37 @@ def _position_weight(rank_score: float) -> float:
     return 0.08
 
 
-def entry_window_open(market: str) -> bool:
-    """当前是否还允许新开仓：开盘缓冲之后、尾盘截止之前。"""
+def entry_open_delay_minutes(symbol: str | None = None, market: str = "CN") -> int:
+    """开盘后禁止新开仓的缓冲分钟数：高弹性板更长，其余用基础值。"""
+    if symbol and _is_high_vol_board(symbol, market):
+        return int(ENTRY_OPEN_DELAY_HIGH_VOL_MINUTES)
+    return int(ENTRY_OPEN_DELAY_MINUTES)
+
+
+def entry_window_open(
+    market: str,
+    *,
+    symbol: str | None = None,
+    open_delay_minutes: int | None = None,
+) -> bool:
+    """当前是否还允许新开仓：开盘缓冲之后、尾盘截止之前。
+
+    不传 ``symbol`` 时用基础缓冲（市场级是否进入建仓扫描）；
+    传标的时按 10cm / 20cm·30cm 板差异化缓冲。
+    """
     from src.platform.scheduling.trading_calendar import _now_in_market_tz, trading_sessions
 
     now = _now_in_market_tz(market)
     sessions = trading_sessions(market, now)
     if not sessions:
         return False
+    delay = (
+        int(open_delay_minutes)
+        if open_delay_minutes is not None
+        else entry_open_delay_minutes(symbol, market)
+    )
     first_open = datetime.combine(now.date(), sessions[0].start, tzinfo=now.tzinfo)
-    if now < first_open + timedelta(minutes=ENTRY_OPEN_DELAY_MINUTES):
+    if now < first_open + timedelta(minutes=max(0, delay)):
         return False
     close_at = datetime.combine(now.date(), sessions[-1].end, tzinfo=now.tzinfo)
     return now < close_at - timedelta(minutes=ENTRY_CUTOFF_MINUTES)
@@ -502,6 +576,12 @@ def _is_trading_time(market: str) -> bool:
     return market_status(market) == "trading"
 
 
+def _is_exit_session(market: str) -> bool:
+    """平仓窗口：连续竞价 + 午休（纸面可用最近价做风控，入场仍只认 trading）。"""
+    from src.platform.scheduling.trading_calendar import market_status
+    return market_status(market) in ("trading", "break")
+
+
 def _safe_float(v: Any) -> float | None:
     try:
         if v is None:
@@ -601,6 +681,69 @@ def account_buying_power(db: Session, account: PaperTradingAccount) -> float:
                sum(market_available_cash(db, account, m) for m in ALL_MARKETS))
 
 
+_STRATEGY_NAME_FALLBACK = {
+    "macd_golden": "MACD金叉",
+    "volume_breakout": "放量突破",
+    "trend_follow": "趋势延续",
+    "momentum": "动量",
+    "market_scan": "市场扫描",
+    "pullback": "回踩确认",
+    "rebound": "超跌反弹",
+    "watchlist_agent": "Agent建议",
+}
+_ACTION_LABEL_FALLBACK = {
+    "buy": "建仓",
+    "add": "加仓",
+}
+
+
+def strategy_display_name(strategy_code: str | None, strategy_name: str | None = None) -> str:
+    name = (strategy_name or "").strip()
+    if name:
+        return name
+    code = (strategy_code or "").strip()
+    return _STRATEGY_NAME_FALLBACK.get(code, code)
+
+
+def synthesize_entry_reason(
+    *,
+    strategy_code: str | None = None,
+    strategy_name: str | None = None,
+    signal_action: str | None = None,
+    entry_signal: str | None = None,
+) -> str:
+    """信号原文缺失时，用策略名+动作拼一条可读的买入原因。"""
+    signal = (entry_signal or "").strip()
+    if signal:
+        return signal[:500]
+    name = strategy_display_name(strategy_code, strategy_name)
+    action = _ACTION_LABEL_FALLBACK.get((signal_action or "").strip().lower(), "买入")
+    if name:
+        return f"{name}·{action}"
+    return action
+
+
+def entry_snapshot_from_signal(sig: StrategySignalRun | None) -> dict[str, str]:
+    """从策略信号提取建仓展示字段（原因优先 reason，其次 signal / 策略名）。"""
+    if sig is None:
+        return {"strategy_name": "", "entry_signal": "", "entry_reason": ""}
+    strategy_name = str(getattr(sig, "strategy_name", "") or "").strip()
+    entry_signal = str(getattr(sig, "signal", "") or "").strip()
+    entry_reason = str(getattr(sig, "reason", "") or "").strip()
+    if not entry_reason:
+        entry_reason = synthesize_entry_reason(
+            strategy_code=getattr(sig, "strategy_code", None),
+            strategy_name=strategy_name,
+            signal_action=getattr(sig, "action", None),
+            entry_signal=entry_signal,
+        )
+    return {
+        "strategy_name": strategy_name[:80],
+        "entry_signal": entry_signal[:200],
+        "entry_reason": entry_reason[:500],
+    }
+
+
 def _serialize_position(pos: PaperTradingPosition) -> dict:
     """将 ORM Position 提取为 plain dict，避免 detached 问题。"""
     return {
@@ -616,6 +759,9 @@ def _serialize_position(pos: PaperTradingPosition) -> dict:
         "unrealized_pnl": pos.unrealized_pnl,
         "status": pos.status,
         "strategy_code": pos.strategy_code or "",
+        "strategy_name": getattr(pos, "strategy_name", "") or "",
+        "entry_signal": getattr(pos, "entry_signal", "") or "",
+        "entry_reason": getattr(pos, "entry_reason", "") or "",
     }
 
 
@@ -652,6 +798,26 @@ def _serialize_signal(sig: StrategySignalRun) -> dict:
     }
 
 
+def _entry_band_vol_proxy(
+    entry_low: float,
+    entry_high: float,
+    *,
+    atr_pct: float | None = None,
+) -> float:
+    """估计标的短线波动，用于自适应放宽入场带。
+
+    优先用信号/计划里的 atr_pct；否则用入场带宽相对中轴的宽度作代理
+    （策略层半宽本就按 ATR 生成，带宽越宽说明票越活）。
+    """
+    if atr_pct is not None and atr_pct > 0:
+        # 兼容 0.05 与 5.0 两种写法
+        return float(atr_pct) / 100.0 if atr_pct > 1.0 else float(atr_pct)
+    mid = (entry_low + entry_high) / 2.0
+    if mid <= 0:
+        return 0.0
+    return max(0.0, (entry_high - entry_low) / mid)
+
+
 def price_passes_entry_band(
     current_price: float,
     entry_low: float | None,
@@ -659,8 +825,14 @@ def price_passes_entry_band(
     *,
     tolerance: float | None = None,
     max_plan_ratio: float | None = None,
+    atr_pct: float | None = None,
 ) -> tuple[bool, str]:
-    """现价须落在入场区间内，且相对计划中轴不能离谱（防串票脏计划）。"""
+    """现价须落在入场区间内，且相对计划中轴不能离谱（防串票脏计划）。
+
+    高波动票在计划生成后常沿趋势上冲/回踩：基础容差之外，按波动代理非对称
+    放宽（上沿更宽），减少 ``price_outside_entry_band`` 踏空；脏计划仍由中轴
+    倍率 ``MAX_ENTRY_PLAN_PRICE_RATIO`` 兜底。
+    """
     if entry_low is None or entry_high is None:
         return False, "missing_entry_plan"
     price = float(current_price)
@@ -670,9 +842,16 @@ def price_passes_entry_band(
         return False, "invalid_entry_plan"
     if low > high:
         low, high = high, low
-    tol = float(ENTRY_BAND_TOLERANCE if tolerance is None else tolerance)
-    band_low = low * (1.0 - max(0.0, tol))
-    band_high = high * (1.0 + max(0.0, tol))
+    base_tol = float(ENTRY_BAND_TOLERANCE if tolerance is None else tolerance)
+    vol = _entry_band_vol_proxy(low, high, atr_pct=atr_pct)
+    tol_cap = float(ENTRY_BAND_TOL_MAX)
+    if tolerance is None and vol > 0:
+        tol_down = max(base_tol, min(tol_cap, vol * float(ENTRY_BAND_VOL_DOWNSIDE_MULT)))
+        tol_up = max(base_tol, min(tol_cap, vol * float(ENTRY_BAND_VOL_UPSIDE_MULT)))
+    else:
+        tol_down = tol_up = max(0.0, base_tol)
+    band_low = low * (1.0 - tol_down)
+    band_high = high * (1.0 + tol_up)
     if price < band_low or price > band_high:
         return False, "price_outside_entry_band"
 
@@ -1088,6 +1267,24 @@ class PaperTradingEngine:
                 break
             if not _is_trading_time(sig.stock_market):
                 continue
+            # 高弹性板开盘缓冲更长：市场级已过基础 15 分钟后，20cm/30cm 仍可能被拦住到 30 分钟。
+            if not entry_window_open(sig.stock_market, symbol=sig.stock_symbol):
+                key = (sig.stock_market, sig.stock_symbol)
+                delay = entry_open_delay_minutes(sig.stock_symbol, sig.stock_market)
+                skip_lvl = (
+                    logging.INFO
+                    if self._last_entry_skip_reasons.get(key) != "entry_open_delay"
+                    else logging.DEBUG
+                )
+                self._last_entry_skip_reasons[key] = "entry_open_delay"
+                logger.log(
+                    skip_lvl,
+                    "[模拟盘] 跳过入场 %s:%s reason=entry_open_delay delay=%smin",
+                    sig.stock_market,
+                    sig.stock_symbol,
+                    delay,
+                )
+                continue
             key = (sig.stock_market, sig.stock_symbol)
             quote = quotes.get(key)
             if not quote or not quote_date_is_current(sig.stock_market, quote):
@@ -1096,8 +1293,17 @@ class PaperTradingEngine:
             if current_price is None or current_price <= 0:
                 continue
 
+            payload = sig.payload if isinstance(sig.payload, dict) else {}
+            atr_pct = _safe_float(payload.get("atr_pct"))
+            if atr_pct is None:
+                breakdown = payload.get("score_breakdown")
+                if isinstance(breakdown, dict):
+                    atr_pct = _safe_float(breakdown.get("atr_pct"))
             band_ok, band_reason = price_passes_entry_band(
-                current_price, sig.entry_low, sig.entry_high
+                current_price,
+                sig.entry_low,
+                sig.entry_high,
+                atr_pct=atr_pct,
             )
             if not band_ok:
                 skip_lvl = (
@@ -1188,6 +1394,7 @@ class PaperTradingEngine:
                     target_price = round(entry_price * (1 + target_ratio), 4) if target_price else None
             stop_loss, target_price = clamp_exit_levels(entry_price, stop_loss, target_price)
 
+            entry_snap = entry_snapshot_from_signal(sig)
             pos = PaperTradingPosition(
                 stock_symbol=sig.stock_symbol,
                 stock_market=sig.stock_market,
@@ -1204,6 +1411,9 @@ class PaperTradingEngine:
                 signal_snapshot_date=sig.snapshot_date or "",
                 signal_action=sig.action or "",
                 strategy_code=sig.strategy_code or "",
+                strategy_name=entry_snap["strategy_name"],
+                entry_signal=entry_snap["entry_signal"],
+                entry_reason=entry_snap["entry_reason"],
                 opened_at=_utc_now(),
                 settlement_date=settlement_date(sig.stock_market, _utc_now()),
             )
@@ -1311,10 +1521,20 @@ class PaperTradingEngine:
         db: Session,
         positions: list[PaperTradingPosition],
         now: datetime,
-    ) -> tuple[dict[tuple[str, str], tuple[str, list[str]]], dict[int, int], list[MarketNews]]:
-        """一次性批量预取平仓检查所需的信号反转、持仓天数上限与 CN 重大利空新闻，消除 N+1 查库。"""
-        latest_signals: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    ) -> tuple[
+        dict[tuple[str, str, str], dict[str, Any]],
+        dict[int, int],
+        dict[int, str],
+        list[MarketNews],
+    ]:
+        """一次性批量预取平仓检查所需的信号状态、持仓天数上限与 CN 重大利空新闻。
+
+        信号按 ``(symbol, market, strategy_code)`` 取最新快照，与建仓策略对齐，
+        避免多策略同股时误平 / 漏判。
+        """
+        latest_signals: dict[tuple[str, str, str], dict[str, Any]] = {}
         holding_days_map: dict[int, int] = {}
+        run_strategy_map: dict[int, str] = {}
         bearish_rows: list[MarketNews] = []
 
         signal_positions = [p for p in positions if p.signal_run_id]
@@ -1330,13 +1550,19 @@ class PaperTradingEngine:
 
         with db.no_autoflush:
             if run_ids:
-                for rid, hdays in (
-                    db.query(StrategySignalRun.id, StrategySignalRun.holding_days)
+                for rid, hdays, scode in (
+                    db.query(
+                        StrategySignalRun.id,
+                        StrategySignalRun.holding_days,
+                        StrategySignalRun.strategy_code,
+                    )
                     .filter(StrategySignalRun.id.in_(run_ids))
                     .all()
                 ):
                     if hdays and int(hdays) > 0:
                         holding_days_map[int(rid)] = int(hdays)
+                    if scode:
+                        run_strategy_map[int(rid)] = str(scode)
 
             if signal_positions:
                 sig_syms = sorted({p.stock_symbol for p in signal_positions if p.stock_symbol})
@@ -1345,23 +1571,31 @@ class PaperTradingEngine:
                 sig_q = db.query(
                     StrategySignalRun.stock_symbol,
                     StrategySignalRun.stock_market,
+                    StrategySignalRun.strategy_code,
                     StrategySignalRun.snapshot_date,
                     StrategySignalRun.action,
+                    StrategySignalRun.status,
+                    StrategySignalRun.actionable,
+                    StrategySignalRun.action_label,
                 ).filter(
                     StrategySignalRun.stock_symbol.in_(sig_syms),
                     StrategySignalRun.stock_market.in_(sig_mkts),
                 )
                 if min_snaps and len(min_snaps) == len(signal_positions):
                     sig_q = sig_q.filter(StrategySignalRun.snapshot_date >= min(min_snaps))
-                for sym, mkt, snap, action in sig_q.all():
+                for sym, mkt, scode, snap, action, status, actionable, action_label in sig_q.all():
                     if not snap:
                         continue
-                    k = (sym, mkt)
+                    k = (sym, mkt, (scode or "").strip())
                     cur = latest_signals.get(k)
-                    if cur is None or snap > cur[0]:
-                        latest_signals[k] = (snap, [action or ""])
-                    elif snap == cur[0]:
-                        cur[1].append(action or "")
+                    if cur is None or snap > cur["snapshot_date"]:
+                        latest_signals[k] = {
+                            "snapshot_date": snap,
+                            "action": action or "",
+                            "status": status or "",
+                            "actionable": bool(actionable),
+                            "action_label": action_label or "",
+                        }
 
             if NEWS_BEARISH_EXIT_ENABLED and cn_symbols:
                 window_start = now - timedelta(hours=NEWS_BEARISH_EXIT_LOOKBACK_HOURS)
@@ -1384,14 +1618,18 @@ class PaperTradingEngine:
                     .limit(max(80, len(cn_symbols) * 40))
                     .all()
                 )
-        return latest_signals, holding_days_map, bearish_rows
+        return latest_signals, holding_days_map, run_strategy_map, bearish_rows
 
     def _check_exits(
         self, db: Session, account: PaperTradingAccount, skip_keys: set[tuple[str, str]] | None = None,
     ) -> tuple[int, list[tuple[PaperTradingPosition, PaperTradingTrade]]]:
-        """检查持仓止损/止盈/信号反转，自动平仓。skip_keys 中的股票跳过（本轮新建仓）。"""
+        """检查持仓止损/止盈/信号反转，自动平仓。skip_keys 中的股票跳过（本轮新建仓）。
+
+        午休（break）也跑：纸面按最近有效价做风控；入场仍只在 continuous trading。
+        报价过期时降级：仍允许硬止损与重大利空离场，跳过依赖即时盘口的止盈/移动止损等。
+        """
         exit_events: list[tuple[PaperTradingPosition, PaperTradingTrade]] = []
-        active_markets = [market for market in ALL_MARKETS if _is_trading_time(market)]
+        active_markets = [market for market in ALL_MARKETS if _is_exit_session(market)]
         if not active_markets:
             return 0, exit_events
         positions = (
@@ -1406,33 +1644,39 @@ class PaperTradingEngine:
         syms = [(p.stock_symbol, p.stock_market) for p in positions]
         quotes = self._fetch_quotes_map(syms)
         now_utc = _utc_now()
-        latest_signals, holding_days_map, prefetched_bearish = self._prefetch_exit_context(
-            db, positions, now_utc
+        latest_signals, holding_days_map, run_strategy_map, prefetched_bearish = (
+            self._prefetch_exit_context(db, positions, now_utc)
         )
 
         closed = 0
         for pos in positions:
-            if not _is_trading_time(pos.stock_market):
+            if not _is_exit_session(pos.stock_market):
                 continue
             # 跳过本轮刚建仓的持仓
             if skip_keys and (pos.stock_symbol, pos.stock_market) in skip_keys:
                 continue
             key = (pos.stock_market, pos.stock_symbol)
             quote = quotes.get(key)
-            if not quote or not quote_date_is_current(pos.stock_market, quote):
-                continue
-            current_price = _safe_float(quote.get("current_price"))
+            quote_fresh = bool(
+                quote and quote_date_is_current(pos.stock_market, quote)
+            )
+            current_price = _safe_float((quote or {}).get("current_price")) if quote else None
+            if current_price is None or current_price <= 0:
+                current_price = _safe_float(pos.current_price) or _safe_float(pos.entry_price)
+                quote_fresh = False
+            elif not quote_fresh:
+                # 有报价但非当日：仍可用于硬止损/利空成交价，不更新最高价主升跟踪
+                pass
 
             if current_price is None or current_price <= 0:
                 continue
 
-            # 异常毛刺价 / 疑似除权跳空防护：单次报价骤跌超出市场合理涨跌停范围时先跳过本轮
-            # （不污染现价也不误触止损），若下一轮仍持续跌破再放行确认。
+            # 异常毛刺价 / 疑似除权跳空防护：仅在有较新报价时启用；过期价不因毛刺再拖一轮。
             suspicious_cache = getattr(self, "_suspicious_stop_seen", None)
             if suspicious_cache is None:
                 suspicious_cache = {}
                 self._suspicious_stop_seen = suspicious_cache
-            if pos.stop_loss and current_price <= pos.stop_loss:
+            if quote_fresh and pos.stop_loss and current_price <= pos.stop_loss:
                 is_susp, susp_reason = _is_suspicious_stop_quote(pos, current_price, quote)
                 if is_susp:
                     pos_key = int(pos.id or 0)
@@ -1454,36 +1698,57 @@ class PaperTradingEngine:
             elif pos.id is not None:
                 suspicious_cache.pop(int(pos.id), None)
 
-            # 更新现价、净浮动盈亏(含若此刻平仓的双边成本)、持仓期最高价
+            # 更新现价、净浮动盈亏；最高价仅在当日有效报价时抬升，避免过期价污染移动止损
             pos.current_price = current_price
             _buy_cost_u = -COST_MODEL.fill("buy", pos.entry_price, pos.quantity).cash_delta
             _sell_u = COST_MODEL.fill("sell", current_price, pos.quantity).cash_delta
             pos.unrealized_pnl = round(_sell_u - _buy_cost_u, 4)
-            if pos.highest_price is None or current_price > pos.highest_price:
+            if quote_fresh and (pos.highest_price is None or current_price > pos.highest_price):
                 pos.highest_price = current_price
 
             # Mark-to-market continues while today's A-share purchase is locked.
             # Every automatic exit shares this guard, including reversal/time exits.
             if sell_block_reason(pos):
                 continue
-            tape_block = quote_sell_block_reason(
-                quote, pos.stock_symbol, pos.stock_market
-            )
-            if tape_block:
-                logger.info(
-                    "[模拟盘] 暂不可卖 %s:%s reason=%s price=%.4f",
-                    pos.stock_market,
-                    pos.stock_symbol,
-                    tape_block,
-                    current_price,
+            if quote_fresh:
+                tape_block = quote_sell_block_reason(
+                    quote, pos.stock_symbol, pos.stock_market
                 )
-                continue
+                if tape_block:
+                    logger.info(
+                        "[模拟盘] 暂不可卖 %s:%s reason=%s price=%.4f",
+                        pos.stock_market,
+                        pos.stock_symbol,
+                        tape_block,
+                        current_price,
+                    )
+                    continue
 
-            # 检查止损
+            # 检查止损（过期行情仍允许，标注 quote_stale_stop 便于复盘）
             if pos.stop_loss and current_price <= pos.stop_loss:
-                trade = self._close_position(db, account, pos, current_price, "stop_loss")
+                reason = "stop_loss" if quote_fresh else "quote_stale_stop"
+                trade = self._close_position(db, account, pos, current_price, reason)
                 exit_events.append((pos, trade))
                 closed += 1
+                continue
+
+            # 过期行情：硬止损之后只再看重大利空，跳过依赖即时盘口的止盈/跟踪/反转/时间止损
+            if not quote_fresh:
+                bearish_hit = self._find_bearish_news_exit(
+                    db, pos, now_utc, prefetched_rows=prefetched_bearish
+                )
+                if bearish_hit is not None:
+                    logger.info(
+                        "[模拟盘] 过期行情下突发重大利空离场 %s:%s news_id=%s",
+                        pos.stock_market,
+                        pos.stock_symbol,
+                        bearish_hit.get("news_id"),
+                    )
+                    trade = self._close_position(
+                        db, account, pos, current_price, "news_bearish"
+                    )
+                    exit_events.append((pos, trade))
+                    closed += 1
                 continue
 
             # 检查止盈
@@ -1506,23 +1771,45 @@ class PaperTradingEngine:
                 closed += 1
                 continue
 
-            # 检查信号反转:使用预取的该股最新快照日（不早于建仓信号快照日）全部策略动作，
-            # 任意一行给出反转动作即离场，避免多策略同股时 .first() 漏判，同时避免 N+1 查库。
+            # 检查信号反转 / 失效：只看建仓策略（strategy_code），避免多策略同股误平。
             if pos.signal_run_id:
-                sig_entry = latest_signals.get((pos.stock_symbol, pos.stock_market))
-                has_reversal = False
+                strategy = (pos.strategy_code or "").strip()
+                if not strategy and pos.signal_run_id:
+                    strategy = (run_strategy_map.get(int(pos.signal_run_id)) or "").strip()
+                sig_entry = latest_signals.get(
+                    (pos.stock_symbol, pos.stock_market, strategy)
+                )
                 if sig_entry is not None:
-                    latest_snap, latest_actions = sig_entry
+                    latest_snap = sig_entry.get("snapshot_date") or ""
                     if not pos.signal_snapshot_date or latest_snap >= pos.signal_snapshot_date:
-                        has_reversal = any(
-                            (act or "").strip().lower() in REVERSAL_ACTIONS
-                            for act in latest_actions
-                        )
-                if has_reversal:
-                    trade = self._close_position(db, account, pos, current_price, "signal_reversal")
-                    exit_events.append((pos, trade))
-                    closed += 1
-                    continue
+                        act = (sig_entry.get("action") or "").strip().lower()
+                        if act in REVERSAL_ACTIONS:
+                            trade = self._close_position(
+                                db, account, pos, current_price, "signal_reversal"
+                            )
+                            exit_events.append((pos, trade))
+                            closed += 1
+                            continue
+                        if _is_signal_invalidated(
+                            sig_entry.get("status"),
+                            sig_entry.get("action"),
+                            sig_entry.get("action_label"),
+                        ):
+                            logger.info(
+                                "[模拟盘] 建仓信号失效离场 %s:%s strategy=%s status=%s action=%s label=%s",
+                                pos.stock_market,
+                                pos.stock_symbol,
+                                strategy,
+                                sig_entry.get("status"),
+                                sig_entry.get("action"),
+                                (sig_entry.get("action_label") or "")[:40],
+                            )
+                            trade = self._close_position(
+                                db, account, pos, current_price, "signal_invalidated"
+                            )
+                            exit_events.append((pos, trade))
+                            closed += 1
+                            continue
 
             # 检查建仓后突发个股直接重大利空（打通事件驱动 -> 模拟盘风控闭环）
             bearish_hit = self._find_bearish_news_exit(

@@ -62,6 +62,12 @@ export interface PaperTradingPositionItem {
   signal_snapshot_date: string
   signal_action: string
   strategy_code: string
+  /** 策略显示名（建仓快照） */
+  strategy_name?: string
+  /** 信号摘要（建仓快照） */
+  entry_signal?: string
+  /** 买入原因（建仓快照；信号表日更后仍可读） */
+  entry_reason?: string
   holding_days: number
   opened_at: string
   closed_at: string

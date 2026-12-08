@@ -3646,6 +3646,109 @@ def _m173_research_audit_indexes(conn: Connection) -> None:
             conn.execute(text(ddl))
 
 
+def _m174_paper_position_entry_reason(conn: Connection) -> None:
+    """模拟盘持仓落库买入原因快照，避免信号日更后列表看不到建仓依据。"""
+    _add_column_if_missing(
+        conn,
+        "paper_trading_positions",
+        "strategy_name",
+        "ALTER TABLE paper_trading_positions ADD COLUMN strategy_name TEXT DEFAULT ''",
+    )
+    _add_column_if_missing(
+        conn,
+        "paper_trading_positions",
+        "entry_signal",
+        "ALTER TABLE paper_trading_positions ADD COLUMN entry_signal TEXT DEFAULT ''",
+    )
+    _add_column_if_missing(
+        conn,
+        "paper_trading_positions",
+        "entry_reason",
+        "ALTER TABLE paper_trading_positions ADD COLUMN entry_reason TEXT DEFAULT ''",
+    )
+    if not _has_table(conn, "paper_trading_positions"):
+        return
+    if not _has_table(conn, "strategy_signal_runs"):
+        return
+
+    def _compose(reason: str | None, signal: str | None, name: str | None) -> tuple[str, str, str]:
+        sig = (signal or "").strip()
+        nam = (name or "").strip()
+        why = (reason or "").strip() or sig or nam
+        return why[:500], sig[:200], nam[:80]
+
+    rows = conn.execute(
+        text(
+            """
+SELECT id, signal_run_id, stock_symbol, stock_market, signal_snapshot_date, strategy_code,
+       COALESCE(entry_reason, ''), COALESCE(entry_signal, ''), COALESCE(strategy_name, '')
+FROM paper_trading_positions
+WHERE COALESCE(entry_reason, '') = ''
+   OR COALESCE(entry_signal, '') = ''
+   OR COALESCE(strategy_name, '') = ''
+"""
+        )
+    ).fetchall()
+    updated = 0
+    for row in rows:
+        pos_id, run_id, symbol, market, snap, code, old_reason, old_signal, old_name = row
+        found = None
+        if run_id:
+            found = conn.execute(
+                text(
+                    """
+SELECT reason, signal, strategy_name
+FROM strategy_signal_runs WHERE id = :id LIMIT 1
+"""
+                ),
+                {"id": int(run_id)},
+            ).first()
+        if found is None and symbol and snap and code:
+            found = conn.execute(
+                text(
+                    """
+SELECT reason, signal, strategy_name
+FROM strategy_signal_runs
+WHERE stock_symbol = :symbol
+  AND stock_market = :market
+  AND snapshot_date = :snap
+  AND strategy_code = :code
+ORDER BY id DESC
+LIMIT 1
+"""
+                ),
+                {
+                    "symbol": symbol,
+                    "market": market or "CN",
+                    "snap": snap,
+                    "code": code,
+                },
+            ).first()
+        if found is None:
+            continue
+        why, sig, nam = _compose(found[0], found[1], found[2])
+        conn.execute(
+            text(
+                """
+UPDATE paper_trading_positions
+SET entry_reason = :reason,
+    entry_signal = :signal,
+    strategy_name = :name
+WHERE id = :id
+"""
+            ),
+            {
+                "id": int(pos_id),
+                "reason": why or (old_reason or ""),
+                "signal": sig or (old_signal or ""),
+                "name": nam or (old_name or ""),
+            },
+        )
+        updated += 1
+    if updated:
+        logger.info("已回填模拟盘持仓买入原因 %s 条", updated)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -3719,6 +3822,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(171, "drop_unlisted_stocks", _m171_drop_unlisted_stocks),
     Migration(172, "discard_exhausted_rows", _m172_discard_exhausted_rows),
     Migration(173, "research_audit_indexes", _m173_research_audit_indexes),
+    Migration(174, "paper_position_entry_reason", _m174_paper_position_entry_reason),
 )
 
 

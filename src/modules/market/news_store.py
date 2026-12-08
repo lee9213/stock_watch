@@ -1113,10 +1113,70 @@ def prune_digests(db: Session, keep_days: int = KEEP_DAYS) -> int:
     return int(deleted or 0)
 
 
-def prune_market_news(
-    db: Session, keep_days: int = KEEP_DAYS, *, stale_unanalyzed_hours: int = 48
+def expire_stale_unanalyzed(
+    db: Session,
+    *,
+    max_age_hours: int,
+    limit: int = 500,
 ) -> int:
-    """事件驱动新闻只保留近 N 天（默认 30），并顺带清理超窗过期的僵尸未分析快讯。"""
+    """把超过分析时效窗的未分析快讯移入 discard，与 catchup ``newer_than`` 口径对齐。
+
+    过滤字段用 ``news_time``（与 ``list_unanalyzed(..., newer_than=)`` 一致）。
+    过期快讯不再浪费补扫配额，也不会长期污染 ``analyzed=0`` 存量。
+    """
+    hours = int(max_age_hours or 0)
+    if hours <= 0:
+        return 0
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=hours)
+    pull = max(1, int(limit or 1))
+    rows = (
+        db.query(MarketNews)
+        .filter(
+            MarketNews.analyzed == 0,
+            or_(
+                and_(
+                    MarketNews.news_time.isnot(None),
+                    MarketNews.news_time < cutoff,
+                ),
+                and_(
+                    MarketNews.news_time.is_(None),
+                    MarketNews.created_at.isnot(None),
+                    MarketNews.created_at < cutoff,
+                ),
+            ),
+        )
+        .order_by(MarketNews.id.asc())
+        .limit(pull)
+        .all()
+    )
+    expired = 0
+    for row in rows:
+        discard_news_row(db, row, reason="stale_unanalyzed")
+        expired += 1
+    if expired:
+        db.commit()
+        logger.info(
+            "已清理超窗未分析快讯 %s 条（news_time/created_at < %s，时效 %sh）",
+            expired,
+            cutoff.isoformat(sep=" ", timespec="seconds"),
+            hours,
+        )
+    return expired
+
+
+def prune_market_news(
+    db: Session,
+    keep_days: int = KEEP_DAYS,
+    *,
+    stale_unanalyzed_hours: int | None = None,
+) -> int:
+    """事件驱动新闻只保留近 N 天（默认 30），并顺带清理超窗过期的僵尸未分析快讯。
+
+    未分析过期默认对齐 ``NEWS_ANALYZE_MAX_AGE_HOURS``（与 catchup 一致），经 discard
+    留去重键；不再等到 48h 硬删才消失。
+    """
+    import os
+
     now_utc = datetime.now(timezone.utc)
     deadline = now_utc - timedelta(days=max(1, int(keep_days)))
     deleted = (
@@ -1124,14 +1184,26 @@ def prune_market_news(
         .filter(MarketNews.news_time < deadline)
         .delete(synchronize_session=False)
     )
+    if stale_unanalyzed_hours is None:
+        try:
+            stale_unanalyzed_hours = int(
+                os.environ.get("NEWS_ANALYZE_MAX_AGE_HOURS", "12") or 12
+            )
+        except ValueError:
+            stale_unanalyzed_hours = 12
     stale_deleted = 0
-    if stale_unanalyzed_hours > 0:
-        stale_before = now_utc - timedelta(hours=int(stale_unanalyzed_hours))
-        stale_deleted = (
-            db.query(MarketNews)
-            .filter(MarketNews.analyzed == 0, MarketNews.created_at < stale_before)
-            .delete(synchronize_session=False)
-        )
+    if int(stale_unanalyzed_hours) > 0:
+        # 分批走 discard，保留 md5/标题去重，避免超窗后同条再次入库。
+        while True:
+            n = expire_stale_unanalyzed(
+                db,
+                max_age_hours=int(stale_unanalyzed_hours),
+                limit=500,
+            )
+            stale_deleted += n
+            if n < 500:
+                break
+    # expire 在无行可清时不会 commit；这里落盘 keep_days 硬删结果。
     db.commit()
     return int(deleted or 0) + int(stale_deleted or 0)
 

@@ -64,7 +64,7 @@ SYSTEM_JOB_CATALOG: tuple[JobSpec, ...] = (
     JobSpec("context", "context_maintenance_evaluate_cn_close", "A股收盘复盘", "45 15 * * *", description="收盘后快速评估"),
     JobSpec("context", "context_maintenance_cleanup", "过期数据清理", "15 4 * * *"),
     JobSpec("context", "context_maintenance_trading_calendar", "交易日历刷新", "0 3 * * *"),
-    JobSpec("context", "context_maintenance_refresh_opportunities_intraday", "机会刷新(盘中每3分钟)", "*/3 9-11,13-15 * * 1-5", description="交易日盘中(避开午休)每3分钟自动刷新机会池"),
+    JobSpec("context", "context_maintenance_refresh_opportunities_intraday", "机会刷新(盘中每3分钟)", "1-59/3 9-11,13-15 * * 1-5", description="交易日盘中(避开午休)每3分钟自动刷新机会池；与新闻全量采集 */3 错峰1分钟，避免同刻撞 SQLite"),
     JobSpec("context", "context_maintenance_refresh_opportunities_after_hours", "机会刷新(盘后汇总)", "0 22 * * 1-5", description="交易日 22:00 盘后汇总刷新机会池"),
     JobSpec("paper_trading", "paper_trading_scan", "模拟盘扫描", "interval:60s", description="交易时段自动开平仓"),
     JobSpec("price_alert", "price_alert_scan", "价格提醒扫描", "interval:60s", editable=True),

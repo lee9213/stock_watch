@@ -291,34 +291,41 @@ def _summarize_latency(samples: deque[float]) -> dict:
     }
 
 
-def _prioritize_stock_news_ids(news_ids: list[int]) -> list[int]:
-    """将本轮已明确标注个股代码的快讯排到队列前部，同层保持原有时间倒序。"""
-    if len(news_ids) <= 1:
-        return list(news_ids)
+def _news_ids_with_stock_codes(news_ids: list[int]) -> set[int]:
+    """返回 relations_stocks 已带个股代码的 id 集合。"""
+    if not news_ids:
+        return set()
     from src.platform.persistence.models import MarketNews
 
     db = SessionLocal()
     try:
         rows = (
             db.query(MarketNews.id, MarketNews.relations_stocks)
-            .filter(MarketNews.id.in_(news_ids))
+            .filter(MarketNews.id.in_(list(news_ids)))
             .all()
         )
-        stock_ids = {
+        return {
             int(nid)
             for nid, rel in rows
             if isinstance(rel, list)
             and any(isinstance(x, dict) and str(x.get("code") or "").strip() for x in rel)
         }
-        if not stock_ids:
-            return list(news_ids)
-        with_stock = [nid for nid in news_ids if int(nid) in stock_ids]
-        others = [nid for nid in news_ids if int(nid) not in stock_ids]
-        return with_stock + others
     except Exception:
-        return list(news_ids)
+        return set()
     finally:
         db.close()
+
+
+def _prioritize_stock_news_ids(news_ids: list[int]) -> list[int]:
+    """将本轮已明确标注个股代码的快讯排到队列前部，同层保持原有时间倒序。"""
+    if len(news_ids) <= 1:
+        return list(news_ids)
+    stock_ids = _news_ids_with_stock_codes(news_ids)
+    if not stock_ids:
+        return list(news_ids)
+    with_stock = [nid for nid in news_ids if int(nid) in stock_ids]
+    others = [nid for nid in news_ids if int(nid) not in stock_ids]
+    return with_stock + others
 
 
 class NewsFlowScheduler:
@@ -370,22 +377,92 @@ class NewsFlowScheduler:
         self._metric_analyze_sec: deque[float] = deque(maxlen=50)
         self._metric_fast_path_sec: deque[float] = deque(maxlen=50)
 
+    def _drain_analyze_queue(self) -> list[int]:
+        """取出队列全部 id（配对 task_done），供重排；调用方负责重新 put。"""
+        drained: list[int] = []
+        while True:
+            try:
+                drained.append(int(self._analyze_queue.get_nowait()))
+                self._analyze_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+        return drained
+
     def _enqueue_news_ids(
         self,
         news_ids: list[int],
         *,
         log_label: str,
         allow_preempt: bool = False,
+        jump_stock_to_front: bool = False,
     ) -> tuple[int, int, int]:
         """按 id 入队；返回 (入队数, 因队列满跳过数, 抢占丢弃的旧条目数)。
 
         已在队列中的 id 静默跳过。``allow_preempt=True`` 时，队列满会从 FIFO
         头部取出最老的存量给新 id 让位——事件驱动的核心是时效性，新采集的新闻
         价值远高于已排队多时的存量。抢占出的旧条目仍在库中，由 catchup 下轮捞回。
+
+        ``jump_stock_to_front=True``：对本轮带个股代码的 id 做真插队——排空队列后
+        把个股 id 放到队头，宏观/无代码存量排后；超容从队尾丢弃（仍可由 catchup 捞回）。
         """
         enqueued = 0
         skipped_full = 0
         preempted_old = 0
+
+        if jump_stock_to_front and news_ids:
+            stock_in_batch = _news_ids_with_stock_codes(news_ids)
+            priority_new = [
+                int(nid)
+                for nid in news_ids
+                if int(nid) in stock_in_batch and int(nid) not in self._queued_ids
+            ]
+            if priority_new:
+                existing = self._drain_analyze_queue()
+                # 只摘掉队列内 id；正在分析的 id 仍留在 _queued_ids，避免重复入队。
+                for eid in existing:
+                    self._queued_ids.discard(eid)
+                stock_in_existing = (
+                    _news_ids_with_stock_codes(existing) if existing else set()
+                )
+                existing_stock = [eid for eid in existing if eid in stock_in_existing]
+                existing_other = [eid for eid in existing if eid not in stock_in_existing]
+                priority_set = set(priority_new)
+                other_new = [
+                    int(nid)
+                    for nid in news_ids
+                    if int(nid) not in self._queued_ids and int(nid) not in priority_set
+                ]
+                # 去重保序：新个股 → 存量个股 → 新其它 → 存量其它
+                seen: set[int] = set()
+                merged: list[int] = []
+                for nid in [*priority_new, *existing_stock, *other_new, *existing_other]:
+                    if nid in seen:
+                        continue
+                    seen.add(nid)
+                    merged.append(nid)
+                if len(merged) > ANALYZE_QUEUE_MAXSIZE:
+                    dropped = merged[ANALYZE_QUEUE_MAXSIZE:]
+                    merged = merged[:ANALYZE_QUEUE_MAXSIZE]
+                    preempted_old += len(dropped)
+                    skipped_full += len(dropped)
+                for nid in merged:
+                    self._analyze_queue.put_nowait(nid)
+                    self._queued_ids.add(nid)
+                new_set = {int(x) for x in news_ids}
+                enqueued = sum(1 for nid in merged if nid in new_set)
+                logger.info(
+                    "分析 id 入队：%s enqueued=%s skipped_full=%s preempted_old=%s "
+                    "stock_jump=%s qsize=%s/%s",
+                    log_label,
+                    enqueued,
+                    skipped_full,
+                    preempted_old,
+                    len(priority_new),
+                    self._analyze_queue.qsize(),
+                    ANALYZE_QUEUE_MAXSIZE,
+                )
+                return enqueued, skipped_full, preempted_old
+
         for index, raw_id in enumerate(news_ids):
             news_id = int(raw_id)
             if news_id in self._queued_ids:
@@ -1094,16 +1171,21 @@ class NewsFlowScheduler:
                 len(created_ids),
             )
             return 0
+        fast = should_run_fast_ingest(market_phase())
         ordered_ids = (
             _prioritize_stock_news_ids(created_ids)
-            if len(created_ids) > 1 and should_run_fast_ingest(market_phase())
+            if len(created_ids) > 1 and fast
             else list(created_ids)
         )
         with track_job_run(
             "news_flow", "news_flow_analyze_after_ingest", persist_idle=False
         ) as summary:
             enqueued, skipped_full, preempted_old = self._enqueue_news_ids(
-                ordered_ids, log_label="采集后分析", allow_preempt=True
+                ordered_ids,
+                log_label="采集后分析",
+                allow_preempt=True,
+                # 盘中真插队：越过队列中已有宏观/无代码存量，避免只重排本轮仍堵在队尾。
+                jump_stock_to_front=fast,
             )
             summary["candidates"] = len(created_ids)
             summary["enqueued"] = enqueued
@@ -1124,6 +1206,22 @@ class NewsFlowScheduler:
                 summary["breaker_remaining_sec"] = round(rem, 1)
                 summary["_idle"] = True
             return
+        # 先清掉已超分析时效窗的僵尸未分析，避免 pending 指标长期虚高、误导运维。
+        if CATCHUP_MAX_AGE_HOURS > 0:
+            try:
+                from src.modules.market.news_store import expire_stale_unanalyzed
+
+                db = SessionLocal()
+                try:
+                    expire_stale_unanalyzed(
+                        db,
+                        max_age_hours=int(CATCHUP_MAX_AGE_HOURS),
+                        limit=max(100, ANALYZE_QUEUE_MAXSIZE),
+                    )
+                finally:
+                    db.close()
+            except Exception:
+                logger.exception("清理超窗未分析快讯失败")
         now_utc = datetime.now(timezone.utc)
         older_than = now_utc - timedelta(
             minutes=max(1, int(CATCHUP_MIN_AGE_MINUTES))

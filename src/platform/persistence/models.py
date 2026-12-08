@@ -1234,6 +1234,10 @@ class PaperTradingPosition(Base):
     signal_snapshot_date = Column(String, default="")
     signal_action = Column(String, default="")
     strategy_code = Column(String, default="")
+    # 建仓时快照：信号表会被日更覆盖/清理，原因必须落在持仓上才能长期展示。
+    strategy_name = Column(String, default="")
+    entry_signal = Column(String, default="")
+    entry_reason = Column(String, default="")
     opened_at = Column(DateTime, server_default=func.now())
     settlement_date = Column(Date, nullable=True)
     closed_at = Column(DateTime, nullable=True)

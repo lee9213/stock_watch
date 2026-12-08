@@ -64,23 +64,28 @@ _GATEWAY_REJECT_MARKERS = (
     "rejected by an internal maas component",
     "internal maas component",
 )
-_LONG_COOLDOWN_MARKERS = (
+# 单模型免费额度/配额耗尽：长冷却当前模型即可。TokenHub 等同 key 多模型池常见「一个模型试用耗尽、
+# 同服务其它模型仍可用」，不可整组连坐（否则会误伤 minimax / glm-5.3-flash 等仍可用候选）。
+_MODEL_SCOPED_QUOTA_MARKERS = (
+    "free trial quota",
+    "insufficient_quota",
+    "quota exceeded",
+    "error code: 402",
+    "'code': '401008'",
+    '"code": "401008"',
+)
+# 真正账户级故障：同服务候选大概率一起不可用，才允许整组连坐冷却。
+_ACCOUNT_PEER_COOLDOWN_MARKERS = (
     "余额不足",
     "无可用资源包",
     "请充值",
     "额度已耗尽",
-    "free trial quota",
-    "insufficient_quota",
     "insufficient balance",
-    "quota exceeded",
     "billing",
     "account overdue",
-    "error code: 402",
     "'code': '1113'",
     '"code": "1113"',
     "code=1113",
-    "'code': '401008'",
-    '"code": "401008"',
     "'code': '401006'",
     '"code": "401006"',
     "'code': '1211'",
@@ -90,6 +95,10 @@ _LONG_COOLDOWN_MARKERS = (
     "model_not_found",
     "model does not exist",
     "模型不存在",
+)
+_LONG_COOLDOWN_MARKERS = (
+    *_MODEL_SCOPED_QUOTA_MARKERS,
+    *_ACCOUNT_PEER_COOLDOWN_MARKERS,
 )
 # 服务商/配置/网关内部异常类 HTTP 400：并非用户 prompt 内容问题，应切换备选模型而非判为 FATAL 中止降级
 _PROVIDER_OR_CONFIG_400_MARKERS = (
@@ -128,11 +137,31 @@ def _is_long_cooldown_error(exc: Exception | None) -> bool:
     return any(m in msg for m in _LONG_COOLDOWN_MARKERS)
 
 
-def _is_peer_cooldown_error(exc: Exception | None) -> bool:
-    """仅账户/鉴权/配额类故障才同服务整组冷却；400001 等模型级拒单不连坐。"""
-    if exc is None or _is_gateway_reject_error(exc):
+def _is_model_scoped_quota_error(exc: Exception | None) -> bool:
+    """单模型免费额度/试用配额耗尽（如 TokenHub 401008/402）：只冷却当前模型。"""
+    if exc is None:
         return False
-    return _is_long_cooldown_error(exc)
+    msg = str(exc).lower()
+    if any(m in msg for m in _MODEL_SCOPED_QUOTA_MARKERS):
+        return True
+    # HTTP 402 在 TokenHub 上常表示单模型试用耗尽，不代表同服务其它模型也挂了。
+    return getattr(exc, "status_code", None) == 402
+
+
+def _is_peer_cooldown_error(exc: Exception | None) -> bool:
+    """仅真正账户/鉴权级故障才同服务整组冷却。
+
+    400001 网关拒单、401008/402 单模型试用额度耗尽都不连坐，避免误伤同池可用模型。
+    """
+    if exc is None or _is_gateway_reject_error(exc) or _is_model_scoped_quota_error(exc):
+        return False
+    if isinstance(exc, AuthenticationError):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status in (401, 403):
+        return True
+    msg = str(exc).lower()
+    return any(m in msg for m in _ACCOUNT_PEER_COOLDOWN_MARKERS)
 
 
 def _looks_like_provider_or_config_400(exc: Exception) -> bool:
@@ -149,8 +178,8 @@ def _mark_fail(
 ) -> float:
     """标记失败冷却。
 
-    - 402/欠费/鉴权：长冷却，并可连坐同服务候选；
-    - 400001 等网关拒单：中长冷却**仅当前模型**，避免误伤同池可用模型；
+    - 账户欠费/鉴权失效：长冷却，并可连坐同服务候选；
+    - 单模型试用额度耗尽（401008/402）与 400001 网关拒单：长/中长冷却**仅当前模型**；
     - 其它可降级错误：短冷却。
     """
     if _is_gateway_reject_error(exc):

@@ -701,14 +701,28 @@ def _load_pending(news_ids: list[int]) -> list[NewsSnapshot]:
         db.close()
 
 
-def _record_failure(news_id: int) -> int:
-    """调用/解析失败加一次计数；独立短会话，不占着连接。"""
+def _record_failure(news_id: int, *, discard_reason: str | None = None) -> int:
+    """调用/解析失败加一次计数；独立短会话，不占着连接。
+
+    达 ``MAX_ANALYZE_FAILS`` 且传入 ``discard_reason`` 时直接丢弃，避免
+    catchup 对「毒丸」条目周期性白烧 LLM。
+    """
     db = SessionLocal()
     try:
         row = db.get(MarketNews, int(news_id))
         if row is None:
             return 0
         fails = mark_analyze_failure(row)
+        if discard_reason and fails >= MAX_ANALYZE_FAILS:
+            discard_news_row(db, row, reason=discard_reason)
+            db.commit()
+            logger.warning(
+                "新闻分析失败达上限，已丢弃 id=%s fails=%s reason=%s",
+                news_id,
+                fails,
+                discard_reason,
+            )
+            return fails
         db.commit()
         return fails
     finally:
@@ -774,11 +788,21 @@ def _save_batch_results(pairs: list[tuple[NewsSnapshot, dict]]) -> list[int]:
             ok = _apply_analysis_result(row, result)
             if not ok:
                 fails = mark_analyze_failure(row)
-                logger.warning(
-                    "新闻分析结果无法解析，保持未分析 id=%s fails=%s",
-                    snapshot.id,
-                    fails,
-                )
+                if fails >= MAX_ANALYZE_FAILS:
+                    discard_news_row(db, row, reason="model_output_unparseable")
+                    discarded_ids.append(int(snapshot.id))
+                    logger.warning(
+                        "新闻分析结果无法解析达上限，已丢弃 id=%s fails=%s",
+                        snapshot.id,
+                        fails,
+                    )
+                else:
+                    logger.warning(
+                        "新闻分析结果无法解析，计入重试额度 id=%s fails=%s/%s",
+                        snapshot.id,
+                        fails,
+                        MAX_ANALYZE_FAILS,
+                    )
                 continue
             if is_weak_signal(row.bullish_level):
                 discard_news_row(db, row)
@@ -811,12 +835,22 @@ def _save_result(snapshot: NewsSnapshot, result: dict | None) -> bool:
         ok = _apply_analysis_result(row, result)
         if not ok:
             fails = mark_analyze_failure(row)
-            db.commit()
-            logger.warning(
-                "新闻分析结果无法解析，保持未分析 id=%s fails=%s",
-                snapshot.id,
-                fails,
-            )
+            if fails >= MAX_ANALYZE_FAILS:
+                discard_news_row(db, row, reason="model_output_unparseable")
+                db.commit()
+                logger.warning(
+                    "新闻分析结果无法解析达上限，已丢弃 id=%s fails=%s",
+                    snapshot.id,
+                    fails,
+                )
+            else:
+                db.commit()
+                logger.warning(
+                    "新闻分析结果无法解析，计入重试额度 id=%s fails=%s/%s",
+                    snapshot.id,
+                    fails,
+                    MAX_ANALYZE_FAILS,
+                )
             return False
         if is_weak_signal(row.bullish_level):
             discard_news_row(db, row)
@@ -900,11 +934,13 @@ async def _analyze_snapshot(client, snapshot: NewsSnapshot) -> bool:
     # 调用成功说明模型链是通的，清掉之前的连续失败计数。
     _reset_breaker()
     if result is None:
-        # 调用成功但 JSON 无法解析：不扣重试额度，留待下轮补扫。
-        # 只有 BadRequestError（内容问题，重试也过不了）才扣额度。
-        logger.debug(
-            "新闻分析 JSON 无法解析，不计入重试额度、留待下轮补扫 id=%s",
+        # 调用成功但 JSON 无法解析：计重试额度；达上限丢弃，避免毒丸周期性烧 token。
+        fails = _record_failure(snapshot.id, discard_reason="model_output_unparseable")
+        logger.warning(
+            "新闻分析 JSON 无法解析，计入重试额度 id=%s fails=%s/%s",
             snapshot.id,
+            fails,
+            MAX_ANALYZE_FAILS,
         )
         return False
     return _save_result(snapshot, result)

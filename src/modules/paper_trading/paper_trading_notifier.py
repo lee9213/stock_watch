@@ -355,10 +355,47 @@ async def notify_entry(pos: dict, sig: dict | None) -> None:
         mgr = _build_notifier()
         if not mgr:
             return
+        from src.platform.notifications.notify_dedupe import (
+            check_and_mark_notify,
+            claim_notify_slot,
+            release_notify_slot,
+        )
+        from src.modules.market.news_signal_alert import CROSS_DEDUPE_WITH_PAPER_MINUTES
+
+        mkt = str(pos.get("stock_market") or "CN").strip().upper() or "CN"
+        sym = str(pos.get("stock_symbol") or "").strip().upper()
+        claim = None
+        if sym:
+            # 主路径常是新闻先推再建仓：若同标的刚推过利多新闻，跳过建仓飞书，避免双推。
+            if not check_and_mark_notify(
+                agent_name="news_signal",
+                scope=f"{mkt}:{sym}",
+                ttl_minutes=int(CROSS_DEDUPE_WITH_PAPER_MINUTES),
+                mark=False,
+            ):
+                logger.debug(
+                    "[模拟盘通知] 建仓通知跳过：同标的刚有新闻强信号 %s:%s", mkt, sym
+                )
+                return
+            allowed, claim = claim_notify_slot(
+                agent_name="paper_trading_entry",
+                scope=f"{mkt}:{sym}",
+                ttl_minutes=15,
+            )
+            if not allowed:
+                logger.debug(
+                    "[模拟盘通知] 建仓通知去重跳过 %s:%s", mkt, sym
+                )
+                return
         title, body = _format_entry_message(pos, sig, english=_report_is_english())
         # 买卖成交通知不受静默时段限制，避免盘中漏报。
-        result = await mgr.notify_with_result(title, body, bypass_quiet_hours=True)
+        try:
+            result = await mgr.notify_with_result(title, body, bypass_quiet_hours=True)
+        except Exception:
+            release_notify_slot(claim)
+            raise
         if not result.get("success"):
+            release_notify_slot(claim)
             logger.warning("[模拟盘通知] 建仓通知未成功: %s", result.get("error") or result)
     except Exception:
         logger.exception("[模拟盘通知] 建仓通知发送失败")

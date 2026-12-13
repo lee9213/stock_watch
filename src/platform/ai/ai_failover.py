@@ -73,6 +73,17 @@ _MODEL_SCOPED_QUOTA_MARKERS = (
     "error code: 402",
     "'code': '401008'",
     '"code": "401008"',
+    "code=401008",
+    "401008",
+    "免费额度",
+    "试用额度",
+    "模型额度",
+    "额度用完",
+    "额度已用完",
+    "该模型免费",
+    "该模型额度",
+    "free quota",
+    "trial quota",
 )
 # 真正账户级故障：同服务候选大概率一起不可用，才允许整组连坐冷却。
 _ACCOUNT_PEER_COOLDOWN_MARKERS = (
@@ -546,10 +557,19 @@ def _make_client(
     )
 
 
+def _norm_base_url(url: str) -> str:
+    return (url or "").strip().rstrip("/").lower()
+
+
 def _service_key(service_id: object | None, base_url: str, api_key: str) -> str:
+    """同网关 + 同 key 视为同一服务商池（跨 AIService 行也能识别 TokenHub 多入口）。"""
+    base = _norm_base_url(base_url)
+    key_prefix = (api_key or "")[:12]
+    if base and key_prefix:
+        return f"gw:{base}|{key_prefix}"
     if service_id is not None:
         return f"svc:{service_id}"
-    return f"url:{(base_url or '').rstrip('/')}|{(api_key or '')[:8]}"
+    return f"url:{base}|{(api_key or '')[:8]}"
 
 
 def build_failover_client(
@@ -570,18 +590,24 @@ def build_failover_client(
         proxy: HTTP 代理。
         db: 可选的 Session;传入则复用,否则内部开一个只读会话查备选模型。
         settings: 可选的 Settings(环境变量兜底用)。
-        max_fallbacks: 主模型之外最多挂几个备选。
+        max_fallbacks: 主模型之外「跨服务商」备选上限；同服务商/同网关模型会全部纳入，
+            不受此上限截断，保证额度用尽时能切到同池其它模型。
         attempt_timeout: 单个候选墙钟超时（秒）；新闻分析等场景应传入。
 
-    与四级路由自洽:主候选沿用上层已解析结果,备选按 `is_default` 优先、其余按 id
-    顺序补齐,天然复用现有 AIService/AIModel 配置体系,无需新增全局配置。
+    备选排序：同 ``service_id`` → 同 base_url（同一服务商网关）→ 其它；组内 ``is_default`` 优先。
     """
     from src.platform.runtime.config import Settings
 
     candidates: list[Candidate] = []
     primary_model_id = None
+    primary_service_id = None
+    primary_base = ""
+    primary_key = ""
 
     if primary_model and primary_service:
+        primary_base = str(getattr(primary_service, "base_url", "") or "")
+        primary_key = str(getattr(primary_service, "api_key", "") or "")
+        primary_service_id = getattr(primary_service, "id", None)
         candidates.append(
             (
                 _make_client(
@@ -592,16 +618,14 @@ def build_failover_client(
                     platform=str(getattr(primary_service, "name", "") or ""),
                 ),
                 f"{primary_service.name}/{primary_model.model}",
-                _service_key(
-                    getattr(primary_service, "id", None),
-                    str(getattr(primary_service, "base_url", "") or ""),
-                    str(getattr(primary_service, "api_key", "") or ""),
-                ),
+                _service_key(primary_service_id, primary_base, primary_key),
             )
         )
         primary_model_id = getattr(primary_model, "id", None)
     else:
         s = settings or Settings()
+        primary_base = s.ai_base_url
+        primary_key = s.ai_api_key
         candidates.append(
             (
                 _make_client(s.ai_base_url, s.ai_api_key, s.ai_model, proxy, platform="env"),
@@ -610,7 +634,7 @@ def build_failover_client(
             )
         )
 
-    # 补齐备选候选
+    # 补齐备选候选：同服务商优先，额度用尽时先切池内其它模型
     own_session = False
     if db is None:
         from src.platform.persistence.database import SessionLocal
@@ -620,19 +644,44 @@ def build_failover_client(
     try:
         from src.platform.persistence.models import AIModel, AIService
 
-        rows = (
-            db.query(AIModel)
-            .order_by(AIModel.is_default.desc(), AIModel.id.asc())
-            .all()
-        )
+        rows = db.query(AIModel).order_by(AIModel.is_default.desc(), AIModel.id.asc()).all()
+        same_service: list[tuple] = []
+        same_gateway: list[tuple] = []
+        others: list[tuple] = []
+        primary_base_n = _norm_base_url(primary_base)
         for m in rows:
-            if len(candidates) >= max_fallbacks + 1:
-                break
             if primary_model_id is not None and m.id == primary_model_id:
                 continue
             svc = db.query(AIService).filter(AIService.id == m.service_id).first()
             if not svc:
                 continue
+            item = (m, svc)
+            if primary_service_id is not None and svc.id == primary_service_id:
+                same_service.append(item)
+            elif primary_base_n and _norm_base_url(str(svc.base_url or "")) == primary_base_n:
+                same_gateway.append(item)
+            else:
+                others.append(item)
+
+        def _group_sort(item: tuple) -> tuple:
+            model_row, _svc = item
+            return (0 if bool(getattr(model_row, "is_default", False)) else 1, int(model_row.id or 0))
+
+        ordered = (
+            sorted(same_service, key=_group_sort)
+            + sorted(same_gateway, key=_group_sort)
+            + sorted(others, key=_group_sort)
+        )
+        peer_ids = {int(m.id) for m, _ in same_service} | {int(m.id) for m, _ in same_gateway}
+        # 同服务商/同网关全部纳入；跨服务商才受 max_fallbacks 限制
+        cross_budget = max(0, int(max_fallbacks))
+        added_cross = 0
+        for m, svc in ordered:
+            is_peer = int(m.id) in peer_ids
+            if not is_peer:
+                if added_cross >= cross_budget:
+                    continue
+                added_cross += 1
             candidates.append(
                 (
                     _make_client(
@@ -645,6 +694,15 @@ def build_failover_client(
                     f"{svc.name}/{m.model}",
                     _service_key(svc.id, str(svc.base_url or ""), str(svc.api_key or "")),
                 )
+            )
+        if len(candidates) > 1:
+            logger.info(
+                "AI failover 候选链已构建: primary=%s peers=%s cross=%s total=%s labels=%s",
+                candidates[0][1],
+                len(peer_ids),
+                added_cross,
+                len(candidates),
+                [lbl for _, lbl, _ in candidates],
             )
     except Exception:  # noqa: BLE001 — 备选查询失败不影响主候选可用
         logger.warning("构建 failover 备选候选失败,仅用主模型", exc_info=True)

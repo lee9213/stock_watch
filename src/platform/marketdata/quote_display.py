@@ -28,12 +28,27 @@ def daily_quote_fields(market: str, quote: dict | None, now: datetime | None = N
 
 
 def quote_date_is_current(market: str, quote: dict) -> bool:
-    """Reject a known stale date; providers without quote dates retain compatibility."""
-    quote_date = quote.get("quote_date")
-    if not quote_date:
-        return True
+    """交易路径：必须是当日 quote_date，或可解析的同日 source_timestamp。
+
+    缺日期不再默认放行——否则供应商漏字段时会用隔夜缓存做入场/止盈。
+    """
     code = calendar._to_market_code(market)
-    return code is not None and str(quote_date)[:10] == calendar._now_in_market_tz(code).date().isoformat()
+    if code is None:
+        return False
+    today = calendar._now_in_market_tz(code).date().isoformat()
+    quote_date = quote.get("quote_date")
+    if quote_date:
+        return str(quote_date)[:10] == today
+    source_time = quote.get("source_timestamp")
+    if not source_time:
+        return False
+    try:
+        parsed = datetime.fromisoformat(str(source_time).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if parsed.tzinfo is None:
+        return False
+    return parsed.astimezone(calendar._market_tz(code)).date().isoformat() == today
 
 
 def assistant_quote_fields(market: str, quote: dict, now: datetime | None = None) -> dict:

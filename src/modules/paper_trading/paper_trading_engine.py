@@ -972,7 +972,12 @@ def signal_passes_entry_gate(
         return True, "ok"
 
     news_metric = payload.get("news_metric") if isinstance(payload.get("news_metric"), dict) else {}
+    news_gate = str(payload.get("news_gate") or "").strip()
     if int(news_metric.get("direct_news_count") or 0) < 1:
+        # 与策略层对齐：news_count=0 的覆盖空洞（news_data_missing）fail-open；
+        # 有新闻但不直接（missing_direct_news）仍硬拒。
+        if news_gate == "news_data_missing":
+            return True, "ok"
         return False, "missing_news_catalyst"
     event_bias = float(news_metric.get("event_bias") or 0.0)
     if event_bias < float(MIN_EVENT_BIAS_FOR_ENTRY):
@@ -988,8 +993,14 @@ def quote_passes_tape_gate(
     quote: dict | None,
     symbol: str,
     market: str,
+    *,
+    strategy_code: str = "",
+    strategy_tags: list | None = None,
 ) -> tuple[bool, str]:
-    """现价盘口：接近涨停或成交额过低则不开仓。缺涨跌幅/成交额不拦。"""
+    """现价盘口：接近涨停或成交额过低则不开仓。缺涨跌幅/成交额不拦。
+
+    回踩（pullback）策略允许绿盘/平盘确认（高开回落是常见形态），但仍拒绝大跌砸盘。
+    """
     from src.modules.strategy.entry_candidates import overheat_change_pct
 
     q = quote or {}
@@ -997,8 +1008,16 @@ def quote_passes_tape_gate(
     pct = _safe_float(q.get("change_pct"))
     if mkt == "CN" and pct is not None and pct >= float(overheat_change_pct(symbol)):
         return False, "near_limit_up"
+    tags = {str(x).strip().lower() for x in (strategy_tags or []) if x}
+    code = (strategy_code or "").strip().lower()
+    is_pullback = "pullback" in tags or code == "pullback" or "pullback" in code
     if pct is not None and pct <= 0:
-        return False, "intraday_unconfirmed"
+        if is_pullback:
+            # 回踩允许小幅绿盘；跌幅过深仍视为未确认/过弱
+            if pct <= -5.0:
+                return False, "intraday_weak"
+        else:
+            return False, "intraday_unconfirmed"
     turnover = _safe_float(q.get("turnover"))
     floors = {"CN": MIN_TURNOVER_CN}
     floor = float(floors.get(mkt) or 0.0)
@@ -1323,8 +1342,15 @@ class PaperTradingEngine:
                     float(sig.entry_high or 0.0),
                 )
                 continue
+            payload_tags = payload.get("strategy_tags")
+            if not isinstance(payload_tags, list):
+                payload_tags = []
             tape_ok, tape_reason = quote_passes_tape_gate(
-                quote, sig.stock_symbol, sig.stock_market
+                quote,
+                sig.stock_symbol,
+                sig.stock_market,
+                strategy_code=str(sig.strategy_code or ""),
+                strategy_tags=payload_tags,
             )
             if not tape_ok:
                 skip_lvl = (
@@ -1961,6 +1987,13 @@ class PaperTradingEngine:
     def _scan_sync(self) -> dict:
         """同步扫描（在线程中执行）。"""
         db = SessionLocal()
+        settled = 0
+        closed = 0
+        opened = 0
+        # 平仓/建仓均在各自检查函数内 commit：先序列化事件，后续 metrics/异常
+        # 仍须带回，否则飞书永久漏推已成交的通知。
+        serialized_exits: list[dict] = []
+        serialized_entries: list[dict] = []
         try:
             account = self._get_or_create_account(db)
             settled = settle_due(db, now=_utc_now())
@@ -1972,20 +2005,19 @@ class PaperTradingEngine:
             # 板块上限、总敞口与 A 股当日可复用卖出资金可在本轮立即可用，且刚平仓标的会被
             # REENTRY_COOLDOWN_SESSIONS 自动拦住、不会被同轮买回。
             closed, exit_events = self._check_exits(db, account)
-            opened, _new_keys, entry_events = self._check_entries(db, account)
-            if opened > 0:
-                self._update_account_metrics(db, account)
-                db.commit()
-
-            # 在 db.close() 前将 ORM 对象序列化为 dict，避免 detached 问题
-            serialized_entries = [
-                {"pos_data": _serialize_position(pos), "sig_data": _serialize_signal(sig) if sig else None}
-                for pos, sig in entry_events
-            ]
             serialized_exits = [
                 {"pos_data": _serialize_position(pos), "trade_data": _serialize_trade(trade)}
                 for pos, trade in exit_events
             ]
+            opened, _new_keys, entry_events = self._check_entries(db, account)
+            # 建仓已在 _check_entries 内 commit：立刻序列化，避免后续 metrics 异常丢通知。
+            serialized_entries = [
+                {"pos_data": _serialize_position(pos), "sig_data": _serialize_signal(sig) if sig else None}
+                for pos, sig in entry_events
+            ]
+            if opened > 0:
+                self._update_account_metrics(db, account)
+                db.commit()
 
             return {
                 "status": "ok",
@@ -1997,7 +2029,18 @@ class PaperTradingEngine:
             }
         except Exception as e:
             logger.exception(f"[模拟盘] 扫描异常: {e}")
-            return {"status": "error", "error": str(e)}
+            out: dict = {
+                "status": "error",
+                "error": str(e),
+                "opened": opened,
+                "closed": closed,
+                "settled": settled,
+            }
+            if serialized_exits:
+                out["exit_events"] = serialized_exits
+            if serialized_entries:
+                out["entry_events"] = serialized_entries
+            return out
         finally:
             db.close()
 

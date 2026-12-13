@@ -69,6 +69,10 @@ EVENT_FAST_PATH_COOLDOWN_SEC = 10.0
 EVENT_PAPER_ENTRY_SCAN_COOLDOWN_SEC = 10.0
 # 盘中持仓突发重大利空立即唤醒模拟盘风控扫描的最小冷却时间（秒）
 EVENT_PAPER_EXIT_SCAN_COOLDOWN_SEC = 30.0
+# 本批分析未成功落库的 id：延迟重入队，避免干等 CATCHUP_MIN_AGE（默认 5 分钟）
+ANALYZE_RETRY_DELAY_SEC = max(
+    15.0, float(os.environ.get("NEWS_ANALYZE_RETRY_DELAY_SEC", "45") or 45)
+)
 
 
 def _parse_fast_ingest_sources() -> tuple[str, ...]:
@@ -139,6 +143,58 @@ def market_phase(now: datetime | None = None) -> str:
     except Exception:
         logger.debug("交易日历不可用，采集节奏回退到 cron 默认值", exc_info=True)
         return "unknown"
+
+
+def seconds_until_trading(now: datetime | None = None) -> float:
+    """距离下一 A 股连续竞价开盘的秒数；已在 trading 返回 0。
+
+    午休按当日 13:00；盘前按当日 09:30；其余阶段最多等 60s 再轮询，
+    避免跨日/节假日硬编码出错。
+    """
+    moment = now or datetime.now(SHANGHAI)
+    phase = market_phase(moment)
+    if phase == "trading":
+        return 0.0
+    if phase == "break":
+        target = moment.replace(hour=13, minute=0, second=0, microsecond=0)
+        return max(1.0, (target - moment).total_seconds())
+    if phase == "pre_market":
+        target = moment.replace(hour=9, minute=30, second=0, microsecond=0)
+        if target > moment:
+            return max(1.0, (target - moment).total_seconds())
+    return 60.0
+
+
+def seconds_until_exit_session(now: datetime | None = None) -> float:
+    """距离下一纸面平仓窗口（trading|break）的秒数；已在窗口内返回 0。"""
+    phase = market_phase(now)
+    if phase in ("trading", "break"):
+        return 0.0
+    return seconds_until_trading(now)
+
+
+def request_breaker_recovery_flush() -> None:
+    """熔断解除后立刻补扫未分析新闻（绕过 CATCHUP_MIN_AGE）。线程安全。"""
+    sched = _active_scheduler
+    if sched is None:
+        return
+    loop = getattr(sched, "_asyncio_loop", None)
+    if loop is None or not loop.is_running():
+        return
+
+    def _kick() -> None:
+        try:
+            asyncio.create_task(
+                sched._flush_after_breaker_clear(),
+                name="news_flow_breaker_recovery_flush",
+            )
+        except Exception:
+            logger.debug("熔断恢复补扫调度失败", exc_info=True)
+
+    try:
+        loop.call_soon_threadsafe(_kick)
+    except Exception:
+        logger.debug("熔断恢复补扫 call_soon 失败", exc_info=True)
 
 
 def ingest_min_interval_sec(phase: str, now: datetime | None = None) -> int:
@@ -380,6 +436,89 @@ class NewsFlowScheduler:
         self._metric_skipped_full_total = 0
         self._metric_preempted_old_total = 0
         self._metric_enqueue_events: deque[dict] = deque(maxlen=20)
+        # 分析失败快重试：待延迟入队的 id（去重，避免同 id 叠多个 timer）
+        self._pending_analyze_retry_ids: set[int] = set()
+        self._analyze_retry_tasks: set[asyncio.Task] = set()
+
+    def _schedule_analyze_retry(
+        self, news_ids: list[int], *, delay_sec: float | None = None
+    ) -> None:
+        """未成功分析的 id 延迟重入队，绕过 catchup 的 5 分钟 older_than 门闩。"""
+        ids = [
+            int(x)
+            for x in news_ids
+            if x is not None and int(x) not in self._pending_analyze_retry_ids
+        ]
+        if not ids:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # 无事件循环时退回 catchup，避免 create_task 炸穿入队路径
+            logger.debug("分析快重试跳过：无运行中事件循环 ids=%s", ids[:8])
+            return
+        wait = float(ANALYZE_RETRY_DELAY_SEC if delay_sec is None else delay_sec)
+        self._pending_analyze_retry_ids.update(ids)
+
+        async def _flush() -> None:
+            try:
+                await asyncio.sleep(max(1.0, wait))
+                if analysis_breaker_remaining() > 0:
+                    # 熔断中再延一程，避免刚恢复就撞墙
+                    await asyncio.sleep(min(30.0, analysis_breaker_remaining() + 1.0))
+                from src.platform.persistence.models import MarketNews
+                from src.modules.market.news_store import MAX_ANALYZE_FAILS
+                from sqlalchemy import or_
+
+                db = SessionLocal()
+                try:
+                    fail_rows = (
+                        db.query(MarketNews.id, MarketNews.analyze_fail_count)
+                        .filter(
+                            MarketNews.id.in_(ids),
+                            MarketNews.analyzed == 0,
+                            or_(
+                                MarketNews.analyze_fail_count.is_(None),
+                                MarketNews.analyze_fail_count < int(MAX_ANALYZE_FAILS),
+                            ),
+                        )
+                        .all()
+                    )
+                    still = [int(nid) for nid, _fails in fail_rows]
+                finally:
+                    db.close()
+                if not still:
+                    return
+                fast = should_run_fast_ingest(market_phase())
+                ordered = (
+                    _prioritize_stock_news_ids(still) if fast and len(still) > 1 else still
+                )
+                enqueued, skipped_full, preempted = self._enqueue_news_ids(
+                    ordered,
+                    log_label="分析失败快重试",
+                    allow_preempt=True,
+                    jump_stock_to_front=fast,
+                )
+                self._record_enqueue_metrics(
+                    "分析失败快重试", enqueued, skipped_full, preempted
+                )
+                if enqueued:
+                    logger.info(
+                        "分析失败快重试入队 enqueued=%s skipped_full=%s ids=%s",
+                        enqueued,
+                        skipped_full,
+                        still[:10],
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("分析失败快重试异常", exc_info=True)
+            finally:
+                self._pending_analyze_retry_ids.difference_update(ids)
+
+        task = asyncio.create_task(_flush(), name="news_flow_analyze_retry")
+        self._analyze_retry_tasks.add(task)
+        task.add_done_callback(self._analyze_retry_tasks.discard)
 
     def _drain_analyze_queue(self) -> list[int]:
         """取出队列全部 id（配对 task_done），供重排；调用方负责重新 put。"""
@@ -429,11 +568,13 @@ class NewsFlowScheduler:
         价值远高于已排队多时的存量。抢占出的旧条目仍在库中，由 catchup 下轮捞回。
 
         ``jump_stock_to_front=True``：对本轮带个股代码的 id 做真插队——排空队列后
-        把个股 id 放到队头，宏观/无代码存量排后；超容从队尾丢弃（仍可由 catchup 捞回）。
+        把个股 id 放到队头，宏观/无代码存量排后；超容从队尾丢弃（快重试 + catchup）。
         """
         enqueued = 0
         skipped_full = 0
         preempted_old = 0
+        # 被踢出/超容丢弃的 id：短延迟重入队，避免干等 CATCHUP_MIN_AGE（默认 5 分钟）
+        evicted_for_retry: list[int] = []
 
         if jump_stock_to_front and news_ids:
             stock_in_batch = _news_ids_with_stock_codes(news_ids)
@@ -471,6 +612,7 @@ class NewsFlowScheduler:
                     merged = merged[:ANALYZE_QUEUE_MAXSIZE]
                     preempted_old += len(dropped)
                     skipped_full += len(dropped)
+                    evicted_for_retry.extend(int(x) for x in dropped)
                 for nid in merged:
                     self._analyze_queue.put_nowait(nid)
                     self._queued_ids.add(nid)
@@ -487,6 +629,11 @@ class NewsFlowScheduler:
                     self._analyze_queue.qsize(),
                     ANALYZE_QUEUE_MAXSIZE,
                 )
+                if evicted_for_retry:
+                    self._schedule_analyze_retry(
+                        evicted_for_retry,
+                        delay_sec=max(15.0, float(ANALYZE_RETRY_DELAY_SEC) * 0.4),
+                    )
                 return enqueued, skipped_full, preempted_old
 
         for index, raw_id in enumerate(news_ids):
@@ -504,6 +651,7 @@ class NewsFlowScheduler:
                         self._analyze_queue.task_done()
                         self._queued_ids.discard(evicted)
                         preempted_old += 1
+                        evicted_for_retry.append(int(evicted))
                         self._analyze_queue.put_nowait(news_id)
                     except asyncio.QueueEmpty:
                         # 极端竞争：刚好被 worker 取走（单 loop 内几乎不会发生）。
@@ -514,6 +662,11 @@ class NewsFlowScheduler:
                     break
             self._queued_ids.add(news_id)
             enqueued += 1
+        if evicted_for_retry:
+            self._schedule_analyze_retry(
+                evicted_for_retry,
+                delay_sec=max(15.0, float(ANALYZE_RETRY_DELAY_SEC) * 0.4),
+            )
         if enqueued or skipped_full or preempted_old:
             logger.info(
                 "分析 id 入队：%s enqueued=%s skipped_full=%s preempted_old=%s qsize=%s/%s",
@@ -737,6 +890,8 @@ class NewsFlowScheduler:
                             )
                 t0 = time.monotonic()
                 done_ids = await analyze_many(client, batch)
+                done_set = {int(x) for x in (done_ids or [])}
+                missed_ids = [int(x) for x in batch if int(x) not in done_set]
                 if done_ids:
                     elapsed = max(0.0, time.monotonic() - t0)
                     self._metric_analyze_sec.append(elapsed)
@@ -748,6 +903,9 @@ class NewsFlowScheduler:
                         elapsed,
                     )
                     self._schedule_strong_signals(done_ids)
+                if missed_ids:
+                    # 调用失败/解析未完成：短延迟重入队，不等 5 分钟补扫门闩。
+                    self._schedule_analyze_retry(missed_ids)
             except Exception:
                 if _due("analyze"):
                     logger.exception(
@@ -763,6 +921,8 @@ class NewsFlowScheduler:
                         batch,
                         exc_info=True,
                     )
+                # 整批异常同样快重试，避免只靠 catchup。
+                self._schedule_analyze_retry([int(x) for x in batch])
             finally:
                 if holding_probe:
                     release_analysis_breaker_probe()
@@ -923,18 +1083,27 @@ class NewsFlowScheduler:
         except Exception:
             logger.warning("事件驱动单票快车道刷新失败", exc_info=True)
 
-    def _schedule_entry_scan_flush(self, delay_sec: float) -> None:
-        """建仓唤醒冷却期结束后若期间快车道又产出可执行信号，自动补扫一次模拟盘。"""
+    def _schedule_entry_scan_flush(self, delay_sec: float, *, replace: bool = False) -> None:
+        """建仓唤醒冷却期结束后若期间快车道又产出可执行信号，自动补扫一次模拟盘。
+
+        非 trading 不清 pending，顺延到下一连续竞价（与快车道对齐）。
+        """
         if self._entry_flush_task is not None and not self._entry_flush_task.done():
-            return
+            if not replace:
+                return
+            self._entry_flush_task.cancel()
 
         async def _flush() -> None:
             try:
                 await asyncio.sleep(max(0.05, float(delay_sec)))
-                pending = self._pending_entry_scan
-                self._pending_entry_scan = False
-                if not pending or market_phase() != "trading":
+                if not self._pending_entry_scan:
                     return
+                if market_phase() != "trading":
+                    defer = seconds_until_trading()
+                    logger.debug("建仓补扫非交易时段顺延 %.1fs", defer)
+                    self._schedule_entry_scan_flush(defer, replace=True)
+                    return
+                self._pending_entry_scan = False
                 self._last_paper_entry_scan_at = time.monotonic()
                 from src.modules.paper_trading.paper_trading_engine import ENGINE
 
@@ -950,7 +1119,10 @@ class NewsFlowScheduler:
         )
 
     def _schedule_fast_path_flush(self, delay_sec: float, *, replace: bool = False) -> None:
-        """冷却期结束后把期间积攒的待刷新标的合并补跑一次快车道，确保零漏票。"""
+        """冷却期结束后把期间积攒的待刷新标的合并补跑一次快车道，确保零漏票。
+
+        非 trading（午休/盘前等）不清空 pending，而是顺延到下一连续竞价窗口再刷。
+        """
         if self._fast_flush_task is not None and not self._fast_flush_task.done():
             if not replace:
                 return
@@ -960,7 +1132,14 @@ class NewsFlowScheduler:
             try:
                 await asyncio.sleep(max(0.05, float(delay_sec)))
                 if market_phase() != "trading":
-                    self._pending_fast_symbols.clear()
+                    # 保留标的，挂到开盘（或下一轮询）再刷，避免午休分析成果被清掉。
+                    defer = seconds_until_trading()
+                    logger.debug(
+                        "快车道非交易时段顺延 %.1fs pending=%s",
+                        defer,
+                        len(self._pending_fast_symbols),
+                    )
+                    self._schedule_fast_path_flush(defer, replace=True)
                     return
                 symbols = sorted(self._pending_fast_symbols)
                 self._pending_fast_symbols.clear()
@@ -978,7 +1157,10 @@ class NewsFlowScheduler:
         )
 
     def _schedule_opp_refresh_flush(self, delay_sec: float, *, replace: bool = False) -> None:
-        """全量机会刷新冷却结束或解锁后，自动补跑期间挂起的宏观强信号全量刷新。"""
+        """全量机会刷新冷却结束或解锁后，自动补跑期间挂起的宏观强信号全量刷新。
+
+        非 trading 不清 pending，顺延到下一连续竞价（与快车道对齐）。
+        """
         if self._opp_flush_task is not None and not self._opp_flush_task.done():
             if not replace:
                 return
@@ -987,10 +1169,14 @@ class NewsFlowScheduler:
         async def _flush() -> None:
             try:
                 await asyncio.sleep(max(0.05, float(delay_sec)))
-                pending = self._pending_opp_refresh
-                self._pending_opp_refresh = False
-                if not pending or market_phase() != "trading":
+                if not self._pending_opp_refresh:
                     return
+                if market_phase() != "trading":
+                    defer = seconds_until_trading()
+                    logger.debug("宏观机会刷新非交易时段顺延 %.1fs", defer)
+                    self._schedule_opp_refresh_flush(defer, replace=True)
+                    return
+                self._pending_opp_refresh = False
                 from src.modules.research.context_scheduler import (
                     trigger_opportunity_refresh_soon,
                 )
@@ -1041,18 +1227,28 @@ class NewsFlowScheduler:
         except Exception:
             logger.debug("调度 finish 补跑失败", exc_info=True)
 
-    def _schedule_exit_scan_flush(self, delay_sec: float) -> None:
-        """利空风控冷却期结束后若期间仍有持仓命中利空，自动补扫一次模拟盘。"""
+    def _schedule_exit_scan_flush(self, delay_sec: float, *, replace: bool = False) -> None:
+        """利空风控冷却期结束后若期间仍有持仓命中利空，自动补扫一次模拟盘。
+
+        非 trading/break 不清 pending，顺延到下一平仓窗口（与 entry/fast/opp 对齐）。
+        """
         if self._exit_flush_task is not None and not self._exit_flush_task.done():
-            return
+            if not replace:
+                return
+            self._exit_flush_task.cancel()
 
         async def _flush() -> None:
             try:
                 await asyncio.sleep(max(0.05, float(delay_sec)))
-                pending = self._pending_exit_scan
-                self._pending_exit_scan = False
-                if not pending or market_phase() != "trading":
+                if not self._pending_exit_scan:
                     return
+                # 平仓窗口含午休：break 也补扫，与纸面 _is_exit_session 对齐。
+                if market_phase() not in ("trading", "break"):
+                    defer = seconds_until_exit_session()
+                    logger.debug("利空风控补扫非平仓窗口顺延 %.1fs", defer)
+                    self._schedule_exit_scan_flush(defer, replace=True)
+                    return
+                self._pending_exit_scan = False
                 self._last_paper_exit_scan_at = time.monotonic()
                 from src.modules.paper_trading.paper_trading_engine import ENGINE
 
@@ -1067,18 +1263,40 @@ class NewsFlowScheduler:
             _flush(), name="news_flow_exit_scan_flush"
         )
 
+    async def _flush_after_breaker_clear(self) -> None:
+        """熔断刚解除：立刻捞未分析新闻入队，不设 CATCHUP_MIN_AGE 门闩。"""
+        if analysis_breaker_remaining() > 0:
+            return
+        try:
+            enqueued = self._enqueue_unanalyzed(
+                limit=max(20, ANALYZE_QUEUE_MAXSIZE),
+                log_label="熔断恢复补扫",
+                job_id="news_flow_analyze_breaker_recovery",
+                older_than=None,
+                newer_than=(
+                    datetime.now(timezone.utc) - timedelta(hours=int(CATCHUP_MAX_AGE_HOURS))
+                    if CATCHUP_MAX_AGE_HOURS > 0
+                    else None
+                ),
+            )
+            if enqueued:
+                logger.info("熔断恢复补扫入队 enqueued=%s", enqueued)
+        except Exception:
+            logger.debug("熔断恢复补扫失败", exc_info=True)
+
     async def _maybe_trigger_opportunity_refresh(self, news_ids: list[int]) -> None:
         """盘中分析产出信号时联动下游（事件 → 机会 → 模拟盘秒级闭环，Trailing Debounce 零漏票）：
         1. 若命中当前模拟盘持仓的个股直接重大利空：未在冷却期立即唤醒模拟盘风控扫描；
            在 30s 冷却期内则标记待补扫，到期自动补扫，不漏第二只持仓；
+           午休（break）同样可立即唤醒风控（纸面平仓窗口含 break）；
+           盘前/盘后命中则挂起 `_pending_exit_scan`，顺延到下一平仓窗口；
         2. 若命中直接正向个股催化：未在冷却期立即走「单票快车道」（1-2s）；
            在 10s 冷却期内则并入 `_pending_fast_symbols`，到期合并补跑，零漏票；
            快车道产出可执行信号后立即唤醒模拟盘建仓；
+           午休/盘前分析出的个股催化写入 pending，顺延到下一 trading 再刷；
+           仅宏观强信号则挂起 `_pending_opp_refresh`，开盘补刷机会池；
         3. 若仅出现宏观/行业级强信号（无明确单票），按 180s 防抖触发全量机会池刷新兜底。
         """
-        if market_phase() != "trading":
-            return
-
         def _remaining(attr: str, cooldown: float, now_ts: float) -> float:
             last = getattr(self, attr, 0.0)
             if not last:
@@ -1088,9 +1306,64 @@ class NewsFlowScheduler:
         has_strong, hits_open_position, bullish_symbols = await asyncio.to_thread(
             self._inspect_batch_signals, news_ids
         )
-        # 在 await 返回后再次校验并立即落时间戳，消除双 worker 并发完成时的防抖竞态
+        phase = market_phase()
         now_post = time.monotonic()
 
+        # 非连续竞价：积攒快车道标的 / 宏观强信号并挂到开盘；午休仍可触发持仓利空风控。
+        if phase != "trading":
+            defer = seconds_until_trading()
+            if bullish_symbols:
+                self._pending_fast_symbols.update(bullish_symbols)
+                self._schedule_fast_path_flush(defer)
+                logger.info(
+                    "[事件驱动] 非交易时段积攒快车道标的 %s，顺延 %.0fs phase=%s",
+                    sorted(set(bullish_symbols))[:8],
+                    defer,
+                    phase,
+                )
+            elif has_strong:
+                # 仅宏观/行业强信号：开盘补刷机会池（有个股催化时走快车道即可）。
+                self._pending_opp_refresh = True
+                self._schedule_opp_refresh_flush(defer)
+                logger.info(
+                    "[事件驱动] 非交易时段挂起宏观强信号机会刷新，顺延 %.0fs phase=%s",
+                    defer,
+                    phase,
+                )
+            if hits_open_position:
+                if phase == "break":
+                    exit_rem = _remaining(
+                        "_last_paper_exit_scan_at",
+                        EVENT_PAPER_EXIT_SCAN_COOLDOWN_SEC,
+                        now_post,
+                    )
+                    if exit_rem <= 0.0:
+                        self._last_paper_exit_scan_at = now_post
+                        self._pending_exit_scan = False
+                        try:
+                            from src.modules.paper_trading.paper_trading_engine import ENGINE
+
+                            logger.info(
+                                "[事件驱动] 午休持仓命中重大利空，立即触发模拟盘风控扫描"
+                            )
+                            await ENGINE.request_scan_soon()
+                        except Exception:
+                            logger.debug("事件驱动午休风控扫描失败", exc_info=True)
+                    else:
+                        self._pending_exit_scan = True
+                        self._schedule_exit_scan_flush(exit_rem)
+                else:
+                    # 盘前/盘后：挂起，顺延到下一平仓窗口（trading|break）
+                    self._pending_exit_scan = True
+                    self._schedule_exit_scan_flush(seconds_until_exit_session())
+                    logger.info(
+                        "[事件驱动] 非平仓窗口挂起持仓利空风控，顺延 %.0fs phase=%s",
+                        seconds_until_exit_session(),
+                        phase,
+                    )
+            return
+
+        # 在 await 返回后再次校验并立即落时间戳，消除双 worker 并发完成时的防抖竞态
         exit_rem = _remaining("_last_paper_exit_scan_at", EVENT_PAPER_EXIT_SCAN_COOLDOWN_SEC, now_post)
         should_exit_scan = hits_open_position and exit_rem <= 0.0
         if should_exit_scan:
@@ -1650,6 +1923,11 @@ class NewsFlowScheduler:
             if task is not None and not task.done():
                 task.cancel()
         self._push_tasks.clear()
+        for task in list(self._analyze_retry_tasks):
+            if task is not None and not task.done():
+                task.cancel()
+        self._analyze_retry_tasks.clear()
+        self._pending_analyze_retry_ids.clear()
         for task in (
             self._fast_flush_task,
             self._opp_flush_task,

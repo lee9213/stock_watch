@@ -247,21 +247,36 @@ def analysis_breaker_info() -> dict:
     }
 
 
+def _notify_breaker_cleared_if_needed(was_tripped: bool) -> None:
+    """熔断刚解除时通知调度器立刻补扫入队（绕过 catchup 5 分钟门闩）。"""
+    if not was_tripped:
+        return
+    try:
+        from src.modules.market.news_flow_scheduler import request_breaker_recovery_flush
+
+        request_breaker_recovery_flush()
+    except Exception:
+        logger.debug("通知熔断恢复补扫失败", exc_info=True)
+
+
 def reset_analysis_breaker() -> None:
     """清空熔断状态（测试隔离 / 切换模型 / 手动恢复用）。"""
     global _breaker_until, _fail_streak, _breaker_reason, _breaker_last_error
     global _breaker_probe_in_flight, _breaker_verified_healthy
+    was_tripped = bool(_breaker_until > 0.0 or _breaker_reason)
     _breaker_until = 0.0
     _fail_streak = 0
     _breaker_reason = ""
     _breaker_last_error = ""
     _breaker_probe_in_flight = False
     _breaker_verified_healthy = False
+    _notify_breaker_cleared_if_needed(was_tripped)
 
 
 def _reset_breaker() -> None:
     global _breaker_until, _fail_streak, _breaker_reason, _breaker_last_error
     global _breaker_probe_in_flight, _breaker_verified_healthy
+    was_tripped = bool(_breaker_until > 0.0 or _breaker_reason)
     _breaker_verified_healthy = True
     if _fail_streak or _breaker_until or _breaker_reason or _breaker_last_error or _breaker_probe_in_flight:
         _fail_streak = 0
@@ -269,6 +284,7 @@ def _reset_breaker() -> None:
         _breaker_reason = ""
         _breaker_last_error = ""
         _breaker_probe_in_flight = False
+    _notify_breaker_cleared_if_needed(was_tripped)
 
 
 def _is_account_or_quota_error(exc: Exception | None) -> bool:

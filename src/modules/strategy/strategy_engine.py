@@ -972,7 +972,8 @@ def _apply_direct_news_constraint(*, rows: list[StrategySignalRun]) -> dict:
     硬降级的问题：当日没有新闻（或新闻服务覆盖不足）时，全市场买入信号会被整片
     清空——"未知"被当成了"利空"。现在缺直接新闻只扣 NEWS_MISSING_PENALTY 并封顶到
     NEWS_MISSING_CAP（低于可执行门槛 75）：页面仍能看到，但进不了可执行集合；
-    真正下单口（paper trading）另有 direct_news_count 硬门槛兜底。
+    真正下单口（paper trading）对 missing_direct_news 硬拒；对 news_data_missing
+    与策略一致 fail-open（见 signal_passes_entry_gate）。
 
     进一步区分两种"没有直接新闻"：
     - 该股一条新闻都没有（news_count=0）→ 数据覆盖缺失，只标记不封顶。
@@ -1060,10 +1061,10 @@ def _constraint_sort_key(row: StrategySignalRun) -> tuple[int, float]:
 
 
 def _eligible_for_portfolio_constraints(row: StrategySignalRun) -> bool:
-    """仅真正具备可执行资格（或盘前预演）的未持仓买点参与组合名额/集中度计算。
+    """仅真正具备可执行资格的未持仓买点参与组合名额/集中度计算。
 
-    已被新闻门禁封顶 74 分（missing_direct_news）或计划质量/入场区间不达标的行本就不可执行，
-    不应占用未持仓名额，更不应虚增高风险配额或触发策略集中度误杀真正可执行的标的。
+    与 ``_is_actionable`` 对齐：盘前 preview、missing_direct_news、计划质量/入场区间
+    不达标的行本就不可执行，不应占用未持仓名额，更不应在盘中快车道重算时挤掉真可执行票。
     """
     if (row.status or "inactive") != "active":
         return False
@@ -1074,6 +1075,8 @@ def _eligible_for_portfolio_constraints(row: StrategySignalRun) -> bool:
     payload = getattr(row, "payload", None)
     payload = payload if isinstance(payload, dict) else {}
     if payload.get("news_gate") == "missing_direct_news":
+        return False
+    if bool(payload.get("preview")):
         return False
     if hasattr(row, "entry_low") and hasattr(row, "entry_high"):
         if row.entry_low is None or row.entry_high is None:

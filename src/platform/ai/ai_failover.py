@@ -22,6 +22,7 @@ total_tokens_used` 等属性,兼容 TradingAgents 等需要底层配置的调用
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from typing import Callable
@@ -121,6 +122,24 @@ _PROVIDER_OR_CONFIG_400_MARKERS = (
 def clear_ai_failover_state() -> None:
     """清空冷却状态(测试隔离 / 用户修改模型或充值后立即恢复用)。"""
     _AI_FAIL_UNTIL.clear()
+
+
+def cooldown_model_label(label: str, seconds: float) -> None:
+    """外部质量信号(如输出为空/不可解析)触发的候选冷却。
+
+    与调用失败共用负缓存:窗口内 ``_iter_candidates`` 自动跳过该候选,
+    切换到池内其它模型;窗口过期后自然做恢复探测。
+    """
+    lbl = str(label or "").strip()
+    try:
+        secs = float(seconds)
+    except (TypeError, ValueError):
+        return
+    if not lbl or secs <= 0:
+        return
+    until = time.monotonic() + secs
+    if until > _AI_FAIL_UNTIL.get(lbl, 0.0):
+        _AI_FAIL_UNTIL[lbl] = until
 
 
 def failover_cooldown_snapshot() -> list[dict]:
@@ -561,6 +580,37 @@ def _norm_base_url(url: str) -> str:
     return (url or "").strip().rstrip("/").lower()
 
 
+def _parse_caps(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        return [c for c in data if isinstance(c, str)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _model_has_cap(model_id: str, capabilities_raw: str | None, want: str) -> bool:
+    """判断模型是否带某个能力标签(既看 capabilities 列,也按 model id 关键字推断兜底)。
+
+    兜底口径与 providers._infer_capabilities 保持一致,确保老数据(未迁移、capabilities
+    为空)也能被选到,避免 capability 路由全部返回空链。
+    """
+    caps = _parse_caps(capabilities_raw)
+    if want in caps:
+        return True
+    lower = (model_id or "").lower()
+    if want == "deep":
+        return lower.startswith(("o1", "o3", "o4", "glm-4.5", "glm-4.6", "glm-5")) or (
+            "deepseek-reasoner" in lower or "qwen3" in lower or "gemini-2.5" in lower
+        )
+    if want == "quick":
+        return any(k in lower for k in ("flash", "mini", "fast", "lite", "light", "turbo", "small"))
+    if want == "vision":
+        return any(k in lower for k in ("vision", "vl", "multimodal", "omni"))
+    return False
+
+
 def _service_key(service_id: object | None, base_url: str, api_key: str) -> str:
     """同网关 + 同 key 视为同一服务商池（跨 AIService 行也能识别 TokenHub 多入口）。"""
     base = _norm_base_url(base_url)
@@ -573,28 +623,37 @@ def _service_key(service_id: object | None, base_url: str, api_key: str) -> str:
 
 
 def build_failover_client(
-    primary_model,
-    primary_service,
+    primary_model=None,
+    primary_service=None,
     proxy: str = "",
     *,
     db=None,
     settings=None,
     max_fallbacks: int = 3,
     attempt_timeout: float | None = None,
+    capability: str | None = None,
+    prefer_service_id: int | None = None,
 ) -> FailoverAIClient:
     """根据主模型 + 库里其余模型构建候选链。
 
     Args:
         primary_model / primary_service: 上层四级/三级路由已选定的主模型(可为 detached
             ORM 对象;仅读字段,不触发 lazy load)。二者任一为空时用环境变量作主候选。
+            当 ``capability`` 非空时,若主模型不带该能力标签会被自动替换为带标签的首选。
         proxy: HTTP 代理。
         db: 可选的 Session;传入则复用,否则内部开一个只读会话查备选模型。
         settings: 可选的 Settings(环境变量兜底用)。
-        max_fallbacks: 主模型之外「跨服务商」备选上限；同服务商/同网关模型会全部纳入，
-            不受此上限截断，保证额度用尽时能切到同池其它模型。
+        max_fallbacks: 主模型之外「跨服务商」备选上限；同服务商/同网关模型会全部纳入,
+            不受此上限截断,保证额度用尽时能切到同池其它模型。
         attempt_timeout: 单个候选墙钟超时（秒）；新闻分析等场景应传入。
+        capability: 可选能力标签("deep"/"quick"/"vision")。传入时候选链自动筛选:
+            主模型必须带该标签,备选也只保留带该标签的,保证整条链风格一致。
+            若库里没有任何带标签的模型则回退为无过滤行为,避免整条链为空。
+        prefer_service_id: 可选,优先从该服务商里挑主候选(仅在 capability 非空
+            且 primary_model/primary_service 未显式提供时生效)。
 
     备选排序：同 ``service_id`` → 同 base_url（同一服务商网关）→ 其它；组内 ``is_default`` 优先。
+    当 capability 非空时,候选同时按「是否含该标签」再二次分组(非标签的永远靠后)。
     """
     from src.platform.runtime.config import Settings
 
@@ -603,6 +662,68 @@ def build_failover_client(
     primary_service_id = None
     primary_base = ""
     primary_key = ""
+    own_session = False
+    need_db_for_rows = capability is not None or not (primary_model and primary_service)
+
+    # capability 模式下先开会话挑主模型:若 primary_model 不带该标签则替换
+    primary_model_from_db = None
+    primary_service_from_db = None
+    if capability:
+        if db is None:
+            from src.platform.persistence.database import SessionLocal
+
+            db = SessionLocal()
+            own_session = True
+        try:
+            from src.platform.persistence.models import AIModel, AIService
+
+            q = db.query(AIModel).order_by(AIModel.is_default.desc(), AIModel.id.asc())
+            if prefer_service_id:
+                q = q.filter(AIModel.service_id == int(prefer_service_id))
+            all_rows = q.all()
+            matched = [
+                m for m in all_rows if _model_has_cap(str(m.model or ""), m.capabilities, capability)
+            ]
+            if matched:
+                # 显式传入的 primary_model 带标签才保留,否则挑匹配的 is_default 优先
+                if primary_model and primary_service and _model_has_cap(
+                    str(getattr(primary_model, "model", "") or ""),
+                    getattr(primary_model, "capabilities", None),
+                    capability,
+                ):
+                    primary_model_from_db = primary_model
+                    primary_service_from_db = primary_service
+                else:
+                    chosen = matched[0]
+                    primary_model_from_db = chosen
+                    primary_service_from_db = (
+                        db.query(AIService).filter(AIService.id == chosen.service_id).first()
+                    )
+                    logger.info(
+                        "capability=%s 替换主模型: %s/%s → %s/%s (候选共 %s 个带标签)",
+                        capability,
+                        getattr(primary_service, "name", None),
+                        getattr(primary_model, "model", None),
+                        getattr(primary_service_from_db, "name", None),
+                        getattr(primary_model_from_db, "model", None),
+                        len(matched),
+                    )
+            else:
+                logger.warning(
+                    "capability=%s 未匹配到任何带标签的模型,回退为无过滤",
+                    capability,
+                )
+                capability = None  # 兜底:回退无过滤
+        except Exception:
+            logger.warning("capability 主模型选择失败,回退无过滤", exc_info=True)
+            capability = None
+            if own_session:
+                db.close()
+                own_session = False
+
+    if primary_model_from_db and primary_service_from_db:
+        primary_model = primary_model_from_db
+        primary_service = primary_service_from_db
 
     if primary_model and primary_service:
         primary_base = str(getattr(primary_service, "base_url", "") or "")
@@ -635,8 +756,7 @@ def build_failover_client(
         )
 
     # 补齐备选候选：同服务商优先，额度用尽时先切池内其它模型
-    own_session = False
-    if db is None:
+    if (db is None) and need_db_for_rows:
         from src.platform.persistence.database import SessionLocal
 
         db = SessionLocal()
@@ -651,6 +771,9 @@ def build_failover_client(
         primary_base_n = _norm_base_url(primary_base)
         for m in rows:
             if primary_model_id is not None and m.id == primary_model_id:
+                continue
+            if capability and not _model_has_cap(str(m.model or ""), m.capabilities, capability):
+                # capability 模式下非标签模型跳过,保证整条链风格一致
                 continue
             svc = db.query(AIService).filter(AIService.id == m.service_id).first()
             if not svc:
@@ -718,17 +841,40 @@ def get_configured_failover_client(
     model_id: int | None = None,
     *,
     attempt_timeout: float | None = None,
+    capability: str | None = None,
+    prefer_service_id: int | None = None,
 ) -> FailoverAIClient:
     """Select the requested/default persisted model and build its failover chain.
 
     HTTP routers in several business modules need an AI client.  Model selection is
     infrastructure composition, so callers use this platform function instead of
     borrowing a helper from the assistant's HTTP router.
+
+    当 capability 非空时,整条候选链按标签筛选(deep/quick/vision),主模型自动从
+    带标签的 is_default 里挑,备选也只保留同标签的,保证 tradingagents 这种重场景
+    挑到 glm-5.* / deepseek-v4-pro 而非 flash 模型。
     """
     from src.platform.persistence.models import AIModel, AIService
 
     model = None
-    if model_id:
+    if capability and not model_id:
+        # capability 模式下优先按标签挑主模型
+        q = db.query(AIModel).order_by(AIModel.is_default.desc(), AIModel.id.asc())
+        if prefer_service_id:
+            q = q.filter(AIModel.service_id == int(prefer_service_id))
+        all_rows = q.all()
+        matched = [
+            m for m in all_rows if _model_has_cap(str(m.model or ""), m.capabilities, capability)
+        ]
+        if matched:
+            model = matched[0]
+            logger.info(
+                "get_configured_failover_client capability=%s 选主模型: %s (共 %s 个带标签)",
+                capability,
+                model.model,
+                len(matched),
+            )
+    if model is None and model_id:
         model = db.query(AIModel).filter(AIModel.id == model_id).first()
         if model is None:
             logger.warning(
@@ -740,4 +886,11 @@ def get_configured_failover_client(
     if not model:
         model = db.query(AIModel).first()
     service = db.query(AIService).filter(AIService.id == model.service_id).first() if model else None
-    return build_failover_client(model, service, db=db, attempt_timeout=attempt_timeout)
+    return build_failover_client(
+        model,
+        service,
+        db=db,
+        attempt_timeout=attempt_timeout,
+        capability=capability,
+        prefer_service_id=prefer_service_id,
+    )

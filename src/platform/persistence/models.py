@@ -46,6 +46,9 @@ class AIModel(Base):
     )
     model = Column(String, nullable=False)  # 实际模型标识，如 "glm-4-flash"
     is_default = Column(Boolean, default=False)
+    # 能力标签 JSON 数组，如 '["chat","quick"]'；为空时由网关按 model id 推断。
+    # 候选值: "chat"(默认), "quick"(轻量/便宜/快), "deep"(强推理), "vision"(多模态)
+    capabilities = Column(String, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
     service = relationship("AIService", back_populates="models")

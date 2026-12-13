@@ -3749,6 +3749,53 @@ WHERE id = :id
         logger.info("已回填模拟盘持仓买入原因 %s 条", updated)
 
 
+def _m175_ai_model_capabilities(conn: Connection) -> None:
+    """AIModel 加 capabilities JSON 列，让网关可按能力标签自动路由。
+
+    自动按 model id 关键字推断已有模型的 capabilities，避免首次迁移后全部为空，
+    导致路由层无候选可选。推断口径与 providers._infer_capabilities 保持一致。
+    """
+    table = "ai_models"
+    if _has_column(conn, table, "capabilities"):
+        return
+    conn.execute(
+        text(
+            f"ALTER TABLE {table} ADD COLUMN capabilities TEXT"
+        )
+    )
+
+    def _infer(model_id: str) -> str:
+        lower = (model_id or "").lower()
+        caps: list[str] = ["chat"]
+        if any(k in lower for k in ("vision", "vl", "multimodal", "omni")):
+            caps.append("vision")
+        if any(k in lower for k in ("flash", "mini", "fast", "lite", "light", "turbo")):
+            caps.append("quick")
+        # 深度推理候选: o1/o3/o4、glm-4.5/4.6/5*、deepseek-reasoner、qwen3、gemini-2.5
+        deep = (
+            lower.startswith(("o1", "o3", "o4"))
+            or lower.startswith(("glm-4.5", "glm-4.6", "glm-5"))
+            or "deepseek-reasoner" in lower
+            or "qwen3" in lower
+            or "gemini-2.5" in lower
+        )
+        if deep:
+            caps.append("deep")
+        return json.dumps(caps, ensure_ascii=False)
+
+    rows = conn.execute(
+        text(f"SELECT id, model FROM {table} WHERE capabilities IS NULL")
+    ).fetchall()
+    filled = 0
+    for mid, model_id in rows:
+        conn.execute(
+            text(f"UPDATE {table} SET capabilities = :c WHERE id = :id"),
+            {"c": _infer(model_id or ""), "id": int(mid)},
+        )
+        filled += 1
+    logger.info("m175: 为 %s 条 AI 模型推断 capabilities", filled)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(101, "agent_config_kind_and_visibility", _m101_agent_config_kind),
     Migration(102, "backfill_agent_kind_data", _m102_backfill_agent_kind),
@@ -3823,6 +3870,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(172, "discard_exhausted_rows", _m172_discard_exhausted_rows),
     Migration(173, "research_audit_indexes", _m173_research_audit_indexes),
     Migration(174, "paper_position_entry_reason", _m174_paper_position_entry_reason),
+    Migration(175, "ai_model_capabilities", _m175_ai_model_capabilities),
 )
 
 

@@ -1,3 +1,4 @@
+import json
 import time
 
 from fastapi import APIRouter, Depends
@@ -49,6 +50,43 @@ def _clear_deleted_model_references(db: Session, deleted_ids: set[int]) -> None:
 router = APIRouter()
 
 
+def _infer_capabilities(model_id: str) -> list[str]:
+    """按模型 id 关键字推断能力标签。
+
+    候选值:
+    - "chat": 默认,所有模型都有
+    - "quick": 轻量/便宜/快,适合盘中监测、新闻分析等高频场景
+    - "deep": 强推理,适合 tradingagents 多空辩论等重场景
+    - "vision": 多模态,可看图
+    """
+    lower = (model_id or "").lower()
+    caps: list[str] = ["chat"]
+    if any(k in lower for k in ("vision", "vl", "multimodal", "omni")):
+        caps.append("vision")
+    if any(k in lower for k in ("flash", "mini", "fast", "lite", "light", "turbo", "small")):
+        caps.append("quick")
+    deep = (
+        lower.startswith(("o1", "o3", "o4"))
+        or lower.startswith(("glm-4.5", "glm-4.6", "glm-5"))
+        or "deepseek-reasoner" in lower
+        or "qwen3" in lower
+        or "gemini-2.5" in lower
+    )
+    if deep:
+        caps.append("deep")
+    return caps
+
+
+def _parse_caps(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw)
+        return [c for c in data if isinstance(c, str)] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
 # --- Service ---
 
 
@@ -70,6 +108,7 @@ class ModelResponse(BaseModel):
     service_id: int
     model: str
     is_default: bool
+    capabilities: list[str] = []
 
     class Config:
         from_attributes = True
@@ -105,6 +144,7 @@ def _service_to_response(service: AIService) -> dict:
                 "service_id": m.service_id,
                 "model": m.model,
                 "is_default": m.is_default,
+                "capabilities": _parse_caps(m.capabilities) or _infer_capabilities(m.model),
             }
             for m in service.models
         ],
@@ -300,6 +340,68 @@ async def discover_models(service_id: int, db: Session = Depends(get_db)):
         return {"models": models}
     except Exception as exc:
         raise ai_api_error(exc, status_code=400) from exc
+
+
+class SyncModelsResponse(BaseModel):
+    fetched: int
+    added: int
+    skipped: int  # 已存在
+    inferred_caps_count: int  # 本次新入库模型里至少有一个推断出 deep/quick/vision 以外额外标签的数量
+    models: list[dict]  # 新增的模型详情
+
+
+@router.post("/services/{service_id}/models/sync")
+async def sync_models(service_id: int, db: Session = Depends(get_db)):
+    """一键同步服务商侧 /v1/models 到本地 ai_models 表。
+
+    - 拉取远端全部模型 id
+    - 对比 ai_models 已有条目,只做增量插入,已存在的保留 is_default 和用户手改 name/capabilities
+    - 新增模型按 _infer_capabilities 自动打标签,避免后续路由层无候选
+    - 不删除远端已下线但本地仍在的模型(风险大,留给人工)
+    """
+    service = db.query(AIService).filter(AIService.id == service_id).first()
+    if not service:
+        raise api_error(404, "ai_service_not_found", "AI 服务商不存在")
+
+    try:
+        client = AIClient(base_url=service.base_url, api_key=service.api_key)
+        remote_ids = await client.list_models()
+    except Exception as exc:
+        raise ai_api_error(exc, status_code=400) from exc
+
+    existing = {m.model: m for m in service.models}
+    added: list[dict] = []
+    skipped = 0
+    inferred_extra = 0
+
+    for mid in remote_ids:
+        if not mid or mid in existing:
+            if mid in existing:
+                skipped += 1
+            continue
+        caps = _infer_capabilities(mid)
+        has_extra = any(c in caps for c in ("deep", "quick", "vision"))
+        row = AIModel(
+            name=mid,
+            service_id=service.id,
+            model=mid,
+            is_default=False,
+            capabilities=json.dumps(caps, ensure_ascii=False),
+        )
+        db.add(row)
+        added.append({"model": mid, "capabilities": caps})
+        if has_extra:
+            inferred_extra += 1
+
+    db.commit()
+
+    return {
+        "fetched": len(remote_ids),
+        "added": len(added),
+        "skipped": skipped,
+        "inferred_caps_count": inferred_extra,
+        "models": added,
+    }
 
 
 def _batch_add_models_once(service_id: int, body: BatchModelCreate, db: Session):

@@ -71,11 +71,15 @@ def _clear_market_caches():
         kline_collector,
     )
     from src.modules.market.api import market as market_api
+    from src.modules.research.context_builder import invalidate_context_builder_caches
+    from src.modules.research.signals.signal_pack import invalidate_signal_pack_caches
 
     def _clear():
         kline_collector.clear_kline_cache()
         capital_flow_collector._FLOW_CACHE.clear()
         market_api.clear_indices_cache()
+        invalidate_context_builder_caches()
+        invalidate_signal_pack_caches()
 
     _clear()
     yield

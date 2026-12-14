@@ -91,6 +91,75 @@ def get_recent_stock_context_snapshots(
         db.close()
 
 
+def get_stock_context_memory_bulk(
+    *,
+    symbols: list[str],
+    market: str,
+    context_type: str | None = None,
+    days: int = 30,
+    limit: int = 12,
+    today: date | None = None,
+) -> dict[str, dict]:
+    """批量读取多只股票的快照记忆摘要，一次查询替代逐股 N 次。
+
+    返回 ``{symbol: {row_count, latest_snapshot_date, scores, last_topic, last_breakout}}``；
+    只保留轻量字段，不把完整 payload 带出会话。
+    """
+    ordered = list(dict.fromkeys(str(s) for s in symbols if s))
+    if not ordered:
+        return {}
+    today = today or date.today()
+    cutoff = (today - timedelta(days=max(days, 1))).strftime("%Y-%m-%d")
+    db = SessionLocal()
+    try:
+        q = db.query(StockContextSnapshot).filter(
+            StockContextSnapshot.symbol.in_(ordered),
+            StockContextSnapshot.market == market,
+            StockContextSnapshot.snapshot_date >= cutoff,
+        )
+        if context_type:
+            q = q.filter(StockContextSnapshot.context_type == context_type)
+        rows = q.order_by(
+            StockContextSnapshot.symbol.asc(),
+            StockContextSnapshot.snapshot_date.desc(),
+        ).all()
+    except Exception as e:
+        logger.warning(f"批量读取快照记忆失败: {e}")
+        return {}
+    finally:
+        db.close()
+
+    bounds = max(1, limit)
+    out: dict[str, dict] = {}
+    for row in rows:
+        bucket = out.setdefault(
+            str(row.symbol),
+            {"row_count": 0, "latest_snapshot_date": None, "scores": [], "last_topic": "", "last_breakout": ""},
+        )
+        if bucket["row_count"] >= bounds:
+            continue
+        bucket["row_count"] += 1
+        if bucket["latest_snapshot_date"] is None:
+            bucket["latest_snapshot_date"] = row.snapshot_date
+        quality = row.quality or {}
+        score = quality.get("score")
+        try:
+            if score is not None:
+                bucket["scores"].append(int(score))
+        except Exception:
+            pass
+        payload = row.payload or {}
+        if not bucket["last_topic"]:
+            bucket["last_topic"] = (
+                ((payload.get("news") or {}).get("history_topic") or {}).get("summary") or ""
+            )
+        if not bucket["last_breakout"]:
+            bucket["last_breakout"] = (
+                (payload.get("kline_history") or {}).get("breakout_state") or ""
+            )
+    return out
+
+
 def save_news_topic_snapshot(
     *,
     snapshot_date: str,
@@ -234,11 +303,23 @@ def save_agent_prediction_outcome(
     confidence: float | None = None,
     trigger_price: float | None = None,
     meta: dict | None = None,
+    dedupe_pending: bool = False,
     db_session=None,
 ) -> bool:
     db = db_session if db_session is not None else SessionLocal()
     try:
         meta_safe = to_jsonable(meta or {})
+        if dedupe_pending:
+            # 盘中每日多次触发：同 (agent, symbol, market, date, horizon) 只保留最新一条
+            # 待评估记录，避免验证中心对同日近似重复预测重复计数；已评估记录不动。
+            db.query(AgentPredictionOutcome).filter(
+                AgentPredictionOutcome.agent_name == agent_name,
+                AgentPredictionOutcome.stock_symbol == stock_symbol,
+                AgentPredictionOutcome.stock_market == stock_market,
+                AgentPredictionOutcome.prediction_date == prediction_date,
+                AgentPredictionOutcome.horizon_days == max(1, int(horizon_days)),
+                AgentPredictionOutcome.outcome_status == "pending",
+            ).delete(synchronize_session=False)
         db.add(
             AgentPredictionOutcome(
                 agent_name=agent_name,

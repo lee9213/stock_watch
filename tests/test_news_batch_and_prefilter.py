@@ -119,7 +119,7 @@ def test_analyze_many_uses_one_call_and_writes_every_row():
     ids = _seed(factory, 3)
     prompts: list[str] = []
 
-    async def fake_complete(_client, prompt):
+    async def fake_complete(_client, prompt, **_kwargs):
         prompts.append(prompt)
         return _batch_payload(3)
 
@@ -143,7 +143,7 @@ def test_partial_batch_results_are_retried_as_one_more_batch():
     ids = _seed(factory, 5)
     prompts: list[str] = []
 
-    async def fake_complete(_client, prompt):
+    async def fake_complete(_client, prompt, **_kwargs):
         prompts.append(prompt)
         # 第一次只回前 3 条；补跑时回剩下的 2 条
         return _batch_payload(3) if len(prompts) == 1 else _batch_payload(2)
@@ -165,7 +165,7 @@ def test_analyze_many_falls_back_to_single_when_batch_unparsable():
     ids = _seed(factory, 2)
     calls: list[str] = []
 
-    async def fake_complete(_client, prompt):
+    async def fake_complete(_client, prompt, **_kwargs):
         calls.append(prompt)
         if len(calls) == 1:
             return "抱歉，我无法完成"  # 整批不可解析 → 逐条回退
@@ -410,7 +410,7 @@ def test_batch_call_failure_does_not_retry_each_row():
     ids = _seed(factory, 3)
     calls: list[str] = []
 
-    async def fake_complete(_client, prompt):
+    async def fake_complete(_client, prompt, **_kwargs):
         calls.append(prompt)
         raise RuntimeError("Connection reset by peer")
 
@@ -438,7 +438,7 @@ def test_bad_request_still_falls_back_to_single_rows():
     ids = _seed(factory, 2)
     calls: list[str] = []
 
-    async def fake_complete(_client, prompt):
+    async def fake_complete(_client, prompt, **_kwargs):
         calls.append(prompt)
         if len(calls) == 1:
             raise BadRequestError(
@@ -473,7 +473,7 @@ def test_bad_request_bisects_to_isolate_offending_row():
     ids = _seed(factory, 5)  # digest 依次为 测试新闻0..4，0 号触发审核
     calls: list[str] = []
 
-    async def fake_complete(_client, prompt):
+    async def fake_complete(_client, prompt, **_kwargs):
         calls.append(prompt)
         if "测试新闻0" in prompt:
             raise BadRequestError(
@@ -517,7 +517,7 @@ def test_content_rejected_row_is_discarded_without_retry_quota():
     factory = _factory()
     ids = _seed(factory, 1)
 
-    async def fake_complete(_client, _prompt):
+    async def fake_complete(_client, _prompt, **_kwargs):
         raise BadRequestError(
             "系统检测到输入或生成内容可能包含不安全或敏感内容",
             response=_fake_response(),
@@ -537,7 +537,7 @@ def test_content_rejected_row_is_discarded_without_retry_quota():
 
     calls: list[str] = []
 
-    async def counting(_client, prompt):
+    async def counting(_client, prompt, **_kwargs):
         calls.append(prompt)
         return "{}"
 
@@ -555,7 +555,7 @@ def test_plain_bad_request_still_counts_failure():
     factory = _factory()
     ids = _seed(factory, 1)
 
-    async def fake_complete(_client, _prompt):
+    async def fake_complete(_client, _prompt, **_kwargs):
         raise BadRequestError(
             "invalid parameter: temperature", response=_fake_response(), body=None
         )
@@ -582,7 +582,7 @@ def test_breaker_opens_after_repeated_call_failures():
     factory = _factory()
     ids = _seed(factory, 3)
 
-    async def fake_complete(_client, _prompt):
+    async def fake_complete(_client, _prompt, **_kwargs):
         raise RuntimeError("upstream 502")
 
     with patch.object(news_analysis, "SessionLocal", factory), patch.object(
@@ -601,7 +601,7 @@ def test_slow_call_hits_own_timeout_instead_of_provider_default(monkeypatch):
     ids = _seed(factory, 3)
     calls: list[int] = []
 
-    async def slow_complete(_client, _prompt):
+    async def slow_complete(_client, _prompt, **_kwargs):
         calls.append(1)
         await asyncio.sleep(10)
         return "{}"
@@ -626,7 +626,7 @@ def test_single_item_call_failure_does_not_burn_retry_quota():
     factory = _factory()
     ids = _seed(factory, 1)
 
-    async def fake_complete(_client, _prompt):
+    async def fake_complete(_client, _prompt, **_kwargs):
         raise RuntimeError("Connection reset by peer")
 
     with patch.object(news_analysis, "SessionLocal", factory), patch.object(
@@ -648,7 +648,7 @@ def test_unparsable_batch_splits_instead_of_replaying_each_row():
     ids = _seed(factory, 4)
     sizes: list[int] = []
 
-    async def fake_complete(_client, prompt):
+    async def fake_complete(_client, prompt, **_kwargs):
         count = prompt.count("digest: 测试新闻")
         sizes.append(count)
         if count > 2:  # 大批量时“输出被截断”
@@ -667,13 +667,13 @@ def test_unparsable_batch_splits_instead_of_replaying_each_row():
     db.close()
 
 
-def test_split_failure_leaves_rows_pending_without_burning_quota():
-    """对半拆到底仍不可解析：逐条重打也失败，留待下轮补扫，不计失败次数。"""
+def test_split_failure_keeps_rows_pending_and_counts_one_failure_each():
+    """对半拆到底仍不可解析：逐条重打也失败，行留待下轮补扫，各计 1 次失败额度。"""
     factory = _factory()
     ids = _seed(factory, 4)
     calls: list[int] = []
 
-    async def fake_complete(_client, _prompt):
+    async def fake_complete(_client, _prompt, **_kwargs):
         calls.append(1)
         return "模型罢工了"
 
@@ -688,5 +688,6 @@ def test_split_failure_leaves_rows_pending_without_burning_quota():
     db = factory()
     rows = db.query(MarketNews).all()
     assert [int(row.analyzed or 0) for row in rows] == [0, 0, 0, 0]
-    assert [int(row.analyze_fail_count or 0) for row in rows] == [0, 0, 0, 0]
+    # 逐条重打拿到的是不可解析文本：按现行语义计入重试额度（达上限后丢弃毒丸）
+    assert [int(row.analyze_fail_count or 0) for row in rows] == [1, 1, 1, 1]
     db.close()

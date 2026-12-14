@@ -6,8 +6,12 @@ from zoneinfo import ZoneInfo
 
 from src.modules.research.signals.actions import ACTION_LABELS, ACTION_LABELS_EN, normalize_suggestion
 
+# Shared acceptance baseline: below this score the report adds a data-quality notice
+# and premarket_outlook logs a warning; keep both surfaces on the same number.
+LOW_QUALITY_SCORE_THRESHOLD = 70
 
-def build_report(agent_name, research, *, securities=(), evidence=(), scope=(), as_of="", language="zh-CN", timezone="Asia/Shanghai", elapsed_seconds=None):
+
+def build_report(agent_name, research, *, securities=(), evidence=(), scope=(), as_of="", language="zh-CN", timezone="Asia/Shanghai", elapsed_seconds=None, quality_overview=None):
     en = language == "en-US"
     def tr(zh, english):
         return english if en else zh
@@ -68,6 +72,16 @@ def build_report(agent_name, research, *, securities=(), evidence=(), scope=(), 
         lines += [tr("**研究未完成：以下仅为草案，未发布正式建议或预测。**", "**Incomplete research: drafts only; no formal recommendations or predictions published.**")]
         if research.get("reason"):
             lines.append(tr("原因：", "Reason: ") + research["reason"])
+    if isinstance(quality_overview, dict):
+        try:
+            lowest = int(quality_overview.get("min_score") or 0)
+        except (TypeError, ValueError):
+            lowest = 100
+        if lowest < LOW_QUALITY_SCORE_THRESHOLD:
+            lines.append(tr(
+                f"**数据质量提示：** 自选股数据覆盖偏低（最低 {lowest} 分），部分结论依据可能不完整，请结合原始信息复核。",
+                f"**Data quality notice:** watchlist coverage is low (min {lowest}/100); some conclusions may rest on incomplete inputs."
+            ))
     lines.append("## " + tr("隔夜市场" if agent_name == "premarket_outlook" else "大盘概览", "Overnight markets" if agent_name == "premarket_outlook" else "Market overview"))
     indices = {}
     for e in sources.values():
@@ -78,7 +92,7 @@ def build_report(agent_name, research, *, securities=(), evidence=(), scope=(), 
         line = f"- **{text(idx.get('name') or idx.get('symbol'))}** {number(idx.get('current_price', idx.get('current')))} · {number(idx.get('change_pct'), signed=True)}%"
         if idx.get("turnover") is not None:
             amount = idx["turnover"] / (1e9 if en else 1e8)
-            units = {"CN": tr(" 亿元", " bn CNY"), "HK": tr(" 亿港元", " bn HKD"), "US": tr(" 亿美元", " bn USD")}
+            units = {"CN": tr(" 亿元", " bn CNY")}
             line += tr(" · 成交额 ", " · Turnover ") + number(amount) + units.get(idx.get("market"), tr(" 亿（当地货币）", " bn (local currency)"))
         lines.append(line)
     if not indices:

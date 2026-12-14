@@ -83,6 +83,8 @@ AGENT_SEED_SPECS: tuple[AgentSeedSpec, ...] = (
             "volume_alert_ratio": 2.0,
             "stop_loss_warning": -5.0,
             "take_profit_warning": 10.0,
+            "atr_k": 1.5,
+            "style_floors": {"short": 2, "swing": 3, "long": 5},
             "throttle_minutes": 30,
         },
     ),

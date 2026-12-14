@@ -86,6 +86,12 @@ def news_analysis_max_tokens_for_batch(item_count: int) -> int:
 # 批量结果整体不可解析时，条数超过这个值就先对半拆再试，而不是逐条重打：
 # 一次批量失败逐条重打等于把 1 次失败放大成 N 次，还会把每条的重试额度一起烧掉。
 PARSE_FALLBACK_MAX_ITEMS = 2
+# 输出质量故障（空输出/整体不可解析）冷却当前模型时长：让 failover 链下一跳自动换池内备选。
+ANALYSIS_QUALITY_COOLDOWN_SEC = _env_int_clamped(
+    "NEWS_ANALYSIS_QUALITY_COOLDOWN_SEC", 300, 30, 3600
+)
+# 空输出（模型返回成功但 content 为空，常见于思考耗尽 max_tokens）时的换模型重试次数。
+EMPTY_OUTPUT_RETRIES = _env_int_clamped("NEWS_ANALYSIS_EMPTY_OUTPUT_RETRIES", 2, 0, 4)
 # 连续 N 次「调用本身失败」（超时/连接/5xx/鉴权）就熔断，避免 4 个 worker 空打
 # 同一组必挂的模型。退避 30s 起、最长 5 分钟，任何一次调用成功即清零。
 BREAKER_FAIL_THRESHOLD = 3
@@ -659,6 +665,28 @@ async def _complete_analysis(
         return await client.chat(ANALYSIS_SYSTEM, prompt, temperature=0.2)
 
 
+def _cooldown_analysis_model(client, *, reason: str) -> bool:
+    """输出质量故障：冷却刚出问题的模型，failover 链下一跳自动换池内备选。
+
+    只有 FailoverAIClient 有 ``used_model_label``；普通客户端无备选可切，返回 False。
+    """
+    label = str(getattr(client, "used_model_label", "") or "").strip()
+    if not label:
+        return False
+    try:
+        from src.platform.ai.ai_failover import cooldown_model_label
+    except Exception:  # noqa: BLE001
+        return False
+    cooldown_model_label(label, ANALYSIS_QUALITY_COOLDOWN_SEC)
+    logger.warning(
+        "事件驱动分析输出质量故障（%s），模型 %s 冷却 %ss，下轮自动切换池内备选",
+        reason,
+        label,
+        ANALYSIS_QUALITY_COOLDOWN_SEC,
+    )
+    return True
+
+
 async def _complete_with_timeout(
     client,
     prompt: str,
@@ -666,12 +694,25 @@ async def _complete_with_timeout(
     timeout: float | None = None,
     item_count: int = 1,
 ) -> str:
-    """整链安全上限；单候选超时由 FailoverAIClient.attempt_timeout 负责，保证备选能接力。"""
+    """整链安全上限；单候选超时由 FailoverAIClient.attempt_timeout 负责，保证备选能接力。
+
+    空输出（模型调用「成功」却未返回 content，常见于思考耗尽 max_tokens）视为输出
+    质量故障：冷却该模型后立即用池内下一个候选重试，而不是把空串交给解析层空转。
+    """
     _prepare_analysis_failover(client)
     limit = ANALYZE_TIMEOUT_SEC if timeout is None else float(timeout)
-    return await asyncio.wait_for(
+    text = await asyncio.wait_for(
         _complete_analysis(client, prompt, item_count=item_count), timeout=limit
     )
+    retries = 0
+    while not (text or "").strip() and retries < EMPTY_OUTPUT_RETRIES:
+        if not _cooldown_analysis_model(client, reason="空输出"):
+            break
+        retries += 1
+        text = await asyncio.wait_for(
+            _complete_analysis(client, prompt, item_count=item_count), timeout=limit
+        )
+    return text
 
 
 @dataclass
@@ -950,7 +991,9 @@ async def _analyze_snapshot(client, snapshot: NewsSnapshot) -> bool:
     # 调用成功说明模型链是通的，清掉之前的连续失败计数。
     _reset_breaker()
     if result is None:
-        # 调用成功但 JSON 无法解析：计重试额度；达上限丢弃，避免毒丸周期性烧 token。
+        # 调用成功但 JSON 无法解析：当前模型输出质量故障 → 冷却换池内备选，
+        # 再计重试额度；达上限丢弃，避免毒丸周期性烧 token。
+        _cooldown_analysis_model(client, reason="单条输出不可解析")
         fails = _record_failure(snapshot.id, discard_reason="model_output_unparseable")
         logger.warning(
             "新闻分析 JSON 无法解析，计入重试额度 id=%s fails=%s/%s",
@@ -1048,6 +1091,9 @@ async def _recover_missing(client, missing: list[NewsSnapshot]) -> list[int]:
         )
         batch_results = _parse_batch_results(raw, missing)
         _reset_breaker()
+        if not batch_results:
+            # 补充批次整体不可解析：同样按模型质量故障冷却，避免逐条重打继续撞同一模型。
+            _cooldown_analysis_model(client, reason="补充批次不可解析")
     except Exception as exc:
         if not _is_item_specific_error(exc):
             # 整批性故障：再逐条打只会把同一个失败放大成 N 倍，留给下轮补扫。
@@ -1139,6 +1185,8 @@ async def _analyze_chunk(
 
     if not batch_results:
         # 一条都没解析出来：多半是输出被截断或格式整体跑偏（批量越大越容易）。
+        # 这也是当前模型的质量故障：先冷却，让下面的拆分/逐条重试自动落到池内其它候选。
+        _cooldown_analysis_model(client, reason="批量输出不可解析")
         # 一直对半拆直到单条或达到最大深度，避免 depth=1 后整批丢弃——
         # 量化视角：盘中信号延迟几分钟就是交易机会丢失，拆到底比留待下轮补扫更稳妥。
         max_depth = 4  # log2(BATCH_ANALYZE_SIZE) + 2，5→4

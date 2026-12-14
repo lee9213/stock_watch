@@ -165,11 +165,25 @@ class Dependencies:
 class InvestmentResearch:
     """Reusable compiled graphs; all per-run mutable dependencies stay in Runtime.context."""
 
-    def __init__(self):
+    def __init__(self, on_quality_failure=None):
+        self._on_quality_failure = on_quality_failure
         self.expert_graph = self._expert_graph()
         self.research_graph = self._research_graph()
         self.graph = self._run_graph()
         self.fast_graph = build_fast_graph(self, State, Dependencies)
+
+    def _note_quality_failure(self, reply):
+        """Surface unusable model output (length/parse/validation) so the host can cool the candidate."""
+        callback = self._on_quality_failure
+        if callback is None:
+            return
+        label = getattr(reply, "candidate_label", "") or getattr(reply, "model", "")
+        if not label:
+            return
+        try:
+            callback(label)
+        except Exception:
+            pass
 
     async def _model(self, role, payload, deps, *, messages=None, tools=None, prepared=None):
         reserve = (0 if role == "strategy" else 1) if deps.policy.graph == "intraday_fast" else {"manager": 3, "strategy": 2, "risk": 1, "decision": 0}.get(role, 4)
@@ -259,6 +273,7 @@ class InvestmentResearch:
             raise RuntimeError("model adapter did not acquire an attempt permit")
         deps.budget.record_usage(reply.usage)
         if reply.finish_reason == "length":
+            self._note_quality_failure(reply)
             raise BudgetExceeded("model output exhausted its token limit; increase the configured output budget")
         await deps.emit(role, "done", model=reply.model, usage=deps.budget.snapshot())
         return reply, messages
@@ -318,6 +333,7 @@ class InvestmentResearch:
                 return report, reply.model
             except ValueError as exc:
                 if attempt or budget_key in deps.repaired:
+                    self._note_quality_failure(reply)
                     raise
                 deps.repaired.add(budget_key)
                 messages += [{"role": "assistant", "content": reply.content},

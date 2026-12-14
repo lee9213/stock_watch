@@ -298,6 +298,39 @@ def _clean_one_liner(text: str, max_chars: int = 120) -> str:
     return candidate
 
 
+def _compact_ta_verdict(row, *, within_days: int, today: date) -> dict | None:
+    """把一行 TA 深度记录压成紧凑结论；不合法/过期返回 None。"""
+    date_str = str(getattr(row, "analysis_date", "") or "")
+    try:
+        row_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return None
+
+    age_days = (today - row_date).days
+    if age_days < 0 or age_days > max(1, int(within_days)):
+        return None
+
+    raw = getattr(row, "raw_data", None) or {}
+    if not isinstance(raw, dict):
+        return None
+    sug = raw.get("suggestion") or {}
+    if not isinstance(sug, dict):
+        sug = {}
+
+    rating = sug.get("rating_raw") or raw.get("rating") or sug.get("action") or "hold"
+    action_label = sug.get("action_label") or ""
+    reason = sug.get("reason") or getattr(row, "content", "") or ""
+    one_liner = _clean_one_liner(reason)
+
+    return {
+        "rating": str(rating),
+        "action_label": str(action_label),
+        "one_liner": one_liner,
+        "date": date_str,
+        "age_days": int(age_days),
+    }
+
+
 def get_latest_ta_verdict(
     symbol: str,
     within_days: int = 14,
@@ -319,36 +352,53 @@ def get_latest_ta_verdict(
         row = get_latest_ta_verdict_row(symbol, within_days=within_days, today=today)
         if row is None:
             return None
-
-        date_str = str(getattr(row, "analysis_date", "") or "")
-        try:
-            row_date = datetime.strptime(date_str, "%Y-%m-%d").date()
-        except (ValueError, TypeError):
-            return None
-
-        age_days = (today - row_date).days
-        if age_days < 0 or age_days > max(1, int(within_days)):
-            return None
-
-        raw = getattr(row, "raw_data", None) or {}
-        if not isinstance(raw, dict):
-            return None
-        sug = raw.get("suggestion") or {}
-        if not isinstance(sug, dict):
-            sug = {}
-
-        rating = sug.get("rating_raw") or raw.get("rating") or sug.get("action") or "hold"
-        action_label = sug.get("action_label") or ""
-        reason = sug.get("reason") or getattr(row, "content", "") or ""
-        one_liner = _clean_one_liner(reason)
-
-        return {
-            "rating": str(rating),
-            "action_label": str(action_label),
-            "one_liner": one_liner,
-            "date": date_str,
-            "age_days": int(age_days),
-        }
+        return _compact_ta_verdict(row, within_days=within_days, today=today)
     except Exception as e:  # 任何意外都 fail-soft
         logger.debug(f"提取 TA 深度结论失败: {symbol} - {e}")
         return None
+
+
+def get_latest_ta_verdicts(
+    symbols: list[str],
+    within_days: int = 14,
+    today: date | None = None,
+) -> dict[str, dict | None]:
+    """批量版 get_latest_ta_verdict：一次查询为所有标的取最近一条 TA 结论。
+
+    返回 ``{symbol: verdict | None}``，未命中或异常一律 None（逐标的 fail-soft）。
+    """
+    if today is None:
+        today = date.today()
+    ordered = list(dict.fromkeys(str(s) for s in symbols if s))
+    result: dict[str, dict | None] = {symbol: None for symbol in ordered}
+    if not ordered:
+        return result
+    latest_day = (today + timedelta(days=1)).strftime("%Y-%m-%d")
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(AnalysisHistory)
+            .filter(
+                AnalysisHistory.agent_name == TA_AGENT_NAME,
+                AnalysisHistory.stock_symbol.in_(ordered),
+                AnalysisHistory.analysis_date < latest_day,
+            )
+            .order_by(AnalysisHistory.analysis_date.desc())
+            .all()
+        )
+    except Exception as e:
+        logger.debug(f"批量提取 TA 深度结论失败: {e}")
+        return result
+    finally:
+        db.close()
+    seen: set[str] = set()
+    for row in rows:
+        symbol = str(getattr(row, "stock_symbol", "") or "")
+        if symbol in seen or symbol not in result:
+            continue
+        seen.add(symbol)
+        try:
+            result[symbol] = _compact_ta_verdict(row, within_days=within_days, today=today)
+        except Exception:
+            result[symbol] = None
+    return result

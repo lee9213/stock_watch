@@ -4,9 +4,7 @@ import logging
 from datetime import datetime
 
 from src.modules.automation.base import AgentContext
-from src.modules.automation.session_research import SessionResearchAgent
-from src.modules.research.context_builder import ContextBuilder
-from src.modules.research.signals import SignalPackBuilder
+from src.modules.automation.session_research import SessionResearchAgent, collect_batch_context
 from src.platform.marketdata.models import MarketCode, IndexData
 
 logger = logging.getLogger(__name__)
@@ -66,32 +64,8 @@ class DailyReportAgent(SessionResearchAgent):
             except Exception as e:
                 logger.warning(f"获取 {market_code.value} 指数失败: {e}")
 
-        builder = SignalPackBuilder()
-        sym_list = [(s.symbol, s.market, s.name) for s in context.watchlist]
-        packs = await builder.build_for_symbols(
-            symbols=sym_list,
-            include_news=True,
-            news_hours=72,
-            portfolio=context.portfolio,
-            include_technical=True,
-            include_capital_flow=True,
-            include_events=True,
-            events_days=7,
-        )
-
-        context_builder = ContextBuilder()
-        context_pack = await context_builder.build_symbol_contexts(
-            agent_name=self.name,
-            context=context,
-            packs=packs,
-            realtime_hours=24,
-            extended_hours=72,
-            history_days=30,
-            kline_days=120,
-            # 收盘复盘每天只跑一次：快照必须落库。_research_collect 是证据编排层
-            # 给所有 agent collect 打的标记（表示「本轮走新编排管线」），按它跳过
-            # 持久化会让快照永远写不进——实测两张快照表一直为空。
-            persist_snapshot=True,
+        packs, context_pack = await collect_batch_context(
+            self, context, realtime_hours=24, extended_hours=72, history_days=30, kline_days=120,
         )
 
         if not all_indices and not any(p.quote for p in packs.values()):

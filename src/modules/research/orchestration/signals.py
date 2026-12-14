@@ -16,6 +16,10 @@ from src.platform.runtime.paths import get_data_dir
 
 _LOCK = threading.Lock()
 
+# Only A-shares are supported; unknown markets keep the old fail-closed behavior
+# (published() drops the item) and the gates fall back to UTC day boundaries.
+_ZONE_BY_MARKET = {"CN": "Asia/Shanghai"}
+
 
 def _path():
     return str(get_data_dir() / "state/intraday_research_signals.json")
@@ -34,7 +38,7 @@ def published(item, now, market):
     try:
         value = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         if value.tzinfo is None:
-            value = value.replace(tzinfo=ZoneInfo({"CN": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "US": "America/New_York"}[market]))
+            value = value.replace(tzinfo=ZoneInfo(_ZONE_BY_MARKET[market]))
         return value.astimezone(timezone.utc)
     except (KeyError, TypeError, ValueError):
         return None
@@ -84,7 +88,7 @@ def _within_technical_cooldown(previous: dict, now: datetime, agent) -> bool:
 
 def inspect_changes(key, pack, positions, now, agent, *, event_only=True):
     market = key.split(":", 1)[0]
-    day = now.astimezone(ZoneInfo({"CN": "Asia/Shanghai", "HK": "Asia/Hong_Kong", "US": "America/New_York"}.get(market, "UTC"))).date().isoformat()
+    day = now.astimezone(ZoneInfo(_ZONE_BY_MARKET.get(market, "UTC"))).date().isoformat()
     with _LOCK:
         state = read_json(_path(), default={})
     previous = state.get(key, {}) if isinstance(state, dict) else {}
@@ -94,8 +98,13 @@ def inspect_changes(key, pack, positions, now, agent, *, event_only=True):
     cp, price = number(getattr(quote, "change_pct", None)), number(getattr(quote, "current_price", None))
     vr = number(tech.get("volume_ratio"))
     styles = [getattr(p, "trading_style", "swing") for p in positions]
-    style_floor = min(({"short": 2, "swing": 3, "long": 5}.get(style, 3) for style in styles), default=0)
-    threshold = adaptive_price_threshold(number(tech.get("atr_pct")), max(agent.price_alert_threshold, style_floor))
+    style_floors = getattr(agent, "style_floors", None) or {"short": 2, "swing": 3, "long": 5}
+    style_floor = min((style_floors.get(style, 3) for style in styles), default=0)
+    threshold = adaptive_price_threshold(
+        number(tech.get("atr_pct")),
+        max(agent.price_alert_threshold, style_floor),
+        k=getattr(agent, "atr_k", 1.5),
+    )
     technical = []
     old_cp, old_vr, old_price = previous.get("change_pct"), previous.get("volume_ratio"), previous.get("price")
     if cp is not None and threshold > 0 and abs(cp) >= threshold and (

@@ -56,6 +56,50 @@ def test_two_horizons_saved_for_one_suggestion_share_group_id(monkeypatch):
         session.close()
 
 
+def test_intraday_dedupe_pending_keeps_latest_and_spares_evaluated(monkeypatch):
+    """盘中同日同股同周期只保留最新 pending；已评估记录不受影响。"""
+    from src.modules.research.context_store import save_agent_prediction_outcome
+    from src.platform.persistence.database import Base
+    from src.platform.persistence.models import AgentPredictionOutcome
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    monkeypatch.setattr("src.modules.research.context_store.SessionLocal", lambda: session)
+
+    def record(confidence, *, dedupe, day="2026-08-28"):
+        assert save_agent_prediction_outcome(
+            agent_name="intraday_monitor", stock_symbol="600000", stock_market="CN",
+            prediction_date=day, horizon_days=1, action="buy", action_label="买入",
+            confidence=confidence, dedupe_pending=dedupe,
+        )
+
+    try:
+        record(0.5, dedupe=True)
+        record(0.7, dedupe=True)
+        rows = session.query(AgentPredictionOutcome).all()
+        assert len(rows) == 1 and rows[0].confidence == 0.7
+
+        # 已评估的行必须保留，只有 pending 会被替换
+        rows[0].outcome_status, rows[0].outcome_return_pct = "evaluated", 1.2
+        session.commit()
+        record(0.9, dedupe=True)
+        rows = session.query(AgentPredictionOutcome).order_by(AgentPredictionOutcome.id).all()
+        assert [(r.outcome_status, r.confidence) for r in rows] == [("evaluated", 0.7), ("pending", 0.9)]
+
+        # 非盘中 agent 不去重：同条件多次落库保持独立记录
+        for _ in range(2):
+            assert save_agent_prediction_outcome(
+                agent_name="daily_report", stock_symbol="600000", stock_market="CN",
+                prediction_date="2026-08-28", horizon_days=1, action="buy", action_label="买入",
+            )
+        daily = session.query(AgentPredictionOutcome).filter(
+            AgentPredictionOutcome.agent_name == "daily_report").all()
+        assert len(daily) == 2
+    finally:
+        session.close()
+
+
 def _outcome(
     group_id: str,
     horizon: int,

@@ -2,7 +2,7 @@
 
 覆盖:
 1. kline_collector._calculate_atr / get_technical_indicators 的 atr / atr_pct 字段
-2. intraday_event_gate.is_abnormal_move 自适应异动判定(含固定阈值兜底)
+2. intraday_event_gate.adaptive_price_threshold 自适应阈值(含固定阈值兜底)
 3. 图门控与 ATR 注入见 test_research_signals.py / test_research_templates.py
 """
 
@@ -82,43 +82,33 @@ class MarketStub:
         self.value = MarketCode.CN
 
 
-# ── is_abnormal_move (自适应异动判定) ─────────────────────────────────────
+# ── adaptive_price_threshold (自适应异动阈值) ─────────────────────────────
 
 
-def test_is_abnormal_move_beyond_k_times_atr() -> None:
-    """自适应异动 — 涨跌幅超过 k×ATR% 判为异动。"""
-    from src.modules.strategy.intraday_event_gate import is_abnormal_move
+def test_adaptive_threshold_beyond_k_times_atr() -> None:
+    """自适应阈值 — ATR 高波动时阈值抬升到 k×ATR%。"""
+    from src.modules.strategy.intraday_event_gate import adaptive_price_threshold
 
-    # atr_pct=2, k=1.5 -> 阈值=3.0;change=4 应异动
-    assert is_abnormal_move(change_pct=4.0, atr_pct=2.0, k=1.5) is True
-    assert is_abnormal_move(change_pct=-4.0, atr_pct=2.0, k=1.5) is True
+    assert adaptive_price_threshold(2.0, 0.0, k=1.5) == 3.0
 
 
-def test_is_abnormal_move_within_band_is_normal() -> None:
-    """自适应异动 — 涨跌幅在 k×ATR% 以内判为正常波动。"""
-    from src.modules.strategy.intraday_event_gate import is_abnormal_move
+def test_adaptive_threshold_falls_back_to_fixed_threshold() -> None:
+    """自适应阈值 — atr_pct 为 None/0 时回退到固定阈值。"""
+    from src.modules.strategy.intraday_event_gate import adaptive_price_threshold
 
-    # atr_pct=2, k=1.5 -> 阈值=3.0;change=2 在带内
-    assert is_abnormal_move(change_pct=2.0, atr_pct=2.0, k=1.5) is False
-    assert is_abnormal_move(change_pct=-2.5, atr_pct=2.0, k=1.5) is False
-
-
-def test_is_abnormal_move_falls_back_to_fixed_threshold() -> None:
-    """自适应异动 — atr_pct 为 None/0 时回退到固定阈值。"""
-    from src.modules.strategy.intraday_event_gate import is_abnormal_move
-
-    # 无 ATR -> 用固定阈值 3.0
-    assert is_abnormal_move(change_pct=4.0, atr_pct=None, fixed_threshold=3.0) is True
-    assert is_abnormal_move(change_pct=2.0, atr_pct=None, fixed_threshold=3.0) is False
-    # atr_pct=0 同样回退
-    assert is_abnormal_move(change_pct=4.0, atr_pct=0.0, fixed_threshold=3.0) is True
-    assert is_abnormal_move(change_pct=2.0, atr_pct=0.0, fixed_threshold=3.0) is False
+    assert adaptive_price_threshold(None, 3.0) == 3.0
+    assert adaptive_price_threshold(0.0, 3.0) == 3.0
 
 
-def test_is_abnormal_move_default_k() -> None:
-    """自适应异动 — k 有默认值(1.5)。"""
-    from src.modules.strategy.intraday_event_gate import is_abnormal_move
+def test_adaptive_threshold_keeps_fixed_as_floor() -> None:
+    """自适应阈值 — 固定阈值始终是下限,低波动个股不被放宽。"""
+    from src.modules.strategy.intraday_event_gate import adaptive_price_threshold
 
-    # 默认 k=1.5, atr_pct=2 -> 阈值=3.0
-    assert is_abnormal_move(change_pct=3.5, atr_pct=2.0) is True
-    assert is_abnormal_move(change_pct=2.5, atr_pct=2.0) is False
+    assert adaptive_price_threshold(0.5, 3.0, k=1.5) == 3.0
+
+
+def test_adaptive_threshold_default_k() -> None:
+    """自适应阈值 — k 有默认值(1.5)。"""
+    from src.modules.strategy.intraday_event_gate import adaptive_price_threshold
+
+    assert adaptive_price_threshold(2.0, 0.0) == 3.0

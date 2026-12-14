@@ -130,6 +130,51 @@ def test_ta_verdict_parse_error_failsoft(monkeypatch):
     assert analysis_history.get_latest_ta_verdict("600519") is None
 
 
+def test_ta_verdicts_bulk_one_row_per_symbol(monkeypatch):
+    """批量版：一次查询取回多只股票的最新结论，未知/过期代码为 None。"""
+    today = date.today()
+    rows = [
+        SimpleNamespace(
+            agent_name="tradingagents", stock_symbol="600519",
+            analysis_date=today.strftime("%Y-%m-%d"), content="",
+            raw_data={"suggestion": {"action_label": "买入", "rating_raw": "buy", "reason": "强势"}},
+        ),
+        SimpleNamespace(  # 同股更早一条，应被最新记录覆盖
+            agent_name="tradingagents", stock_symbol="600519",
+            analysis_date=(today - timedelta(days=3)).strftime("%Y-%m-%d"), content="",
+            raw_data={"suggestion": {"action_label": "观望", "rating_raw": "hold", "reason": "震荡"}},
+        ),
+    ]
+
+    class _Query:
+        def filter(self, *a, **k):
+            return self
+
+        def order_by(self, *a, **k):
+            return self
+
+        def all(self):
+            return rows
+
+    class _DB:
+        def query(self, *a, **k):
+            return _Query()
+
+        def close(self):
+            return None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(analysis_history, "SessionLocal", lambda: _DB())
+    out = analysis_history.get_latest_ta_verdicts(["600519", "000001"], within_days=14)
+    assert out["600519"]["action_label"] == "买入"
+    assert out["000001"] is None
+
+
 # --------------------------------------------------------------------------- #
 # ② 相对大盘强度
 # --------------------------------------------------------------------------- #
@@ -169,7 +214,7 @@ def test_relative_strength_missing_stock_returns_none():
     """个股 K线缺失时返回 None。"""
     cb = ContextBuilder()
     rs = cb._compute_relative_strength(
-        market=MarketCode.HK,
+        market=MarketCode.CN,
         kline_history={"available": False},
         index_ctx={"available": True, "ret_5d": 1.0, "ret_20d": 4.0},
     )
@@ -177,9 +222,9 @@ def test_relative_strength_missing_stock_returns_none():
 
 
 def test_index_symbol_map_covers_markets():
-    """三大市场都映射到一个指数代码 + 中文标签。"""
+    """支持的 A 股市场都映射到一个指数代码 + 中文标签。"""
     cb = ContextBuilder()
-    for mkt in (MarketCode.CN, MarketCode.HK, MarketCode.US):
+    for mkt in (MarketCode.CN,):
         sym, label = cb._index_for_market(mkt)
         assert sym
         assert label
@@ -397,13 +442,16 @@ def test_build_symbol_contexts_injects_new_keys(monkeypatch):
     )
     monkeypatch.setattr(
         context_builder,
-        "get_latest_ta_verdict",
-        lambda symbol, within_days=14: {
-            "rating": "buy",
-            "action_label": "买入",
-            "one_liner": "基本面强劲,维持买入",
-            "date": date.today().strftime("%Y-%m-%d"),
-            "age_days": 0,
+        "get_latest_ta_verdicts",
+        lambda symbols, within_days=14, today=None: {
+            s: {
+                "rating": "buy",
+                "action_label": "买入",
+                "one_liner": "基本面强劲,维持买入",
+                "date": date.today().strftime("%Y-%m-%d"),
+                "age_days": 0,
+            }
+            for s in symbols
         },
     )
     # 历史新闻 / 快照持久化 / 主题快照都打桩,避免触库
@@ -437,7 +485,7 @@ def test_build_symbol_contexts_injects_new_keys(monkeypatch):
 
 def test_build_symbol_contexts_failsoft_when_index_missing(monkeypatch):
     """指数取数失败时 relative_strength=None,且整体不崩溃。"""
-    stock = SimpleNamespace(symbol="00700", market=MarketCode.HK, name="腾讯控股")
+    stock = SimpleNamespace(symbol="600519", market=MarketCode.CN, name="贵州茅台")
     context = _FakeContext([stock])
     pack = SimpleNamespace(
         quote=object(),
@@ -447,7 +495,7 @@ def test_build_symbol_contexts_failsoft_when_index_missing(monkeypatch):
     )
 
     def fake_kline(*, symbol, market, lookback_days=120):
-        if symbol == "00700":
+        if symbol == "600519":
             return {"available": True, "ret_5d": 3.0, "ret_20d": 9.0}
         return {"available": False}  # 指数取不到
 
@@ -456,7 +504,9 @@ def test_build_symbol_contexts_failsoft_when_index_missing(monkeypatch):
     monkeypatch.setattr(
         ContextBuilder, "_fetch_index_context", lambda self, symbol, market: {"available": False}
     )
-    monkeypatch.setattr(context_builder, "get_latest_ta_verdict", lambda symbol, within_days=14: None)
+    monkeypatch.setattr(
+        context_builder, "get_latest_ta_verdicts", lambda symbols, within_days=14, today=None: {s: None for s in symbols}
+    )
     monkeypatch.setattr(ContextBuilder, "_load_history_news", staticmethod(lambda *a, **k: []))
 
     cb = ContextBuilder()
@@ -464,10 +514,10 @@ def test_build_symbol_contexts_failsoft_when_index_missing(monkeypatch):
         cb.build_symbol_contexts(
             agent_name="daily_report",
             context=context,
-            packs={"00700": pack},
+            packs={"600519": pack},
             persist_snapshot=False,
         )
     )
-    payload = result["symbols"]["00700"]
+    payload = result["symbols"]["600519"]
     assert payload["relative_strength"] is None
     assert payload["ta_verdict"] is None

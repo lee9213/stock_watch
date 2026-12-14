@@ -460,3 +460,27 @@ def test_prior_plan_is_same_market_day_before_cutoff_and_excludes_account_prose(
         row = db.scalars(select(AnalysisHistory)).one()
         row.updated_at = now + timedelta(hours=1)
     assert asyncio.run(prior_plan('CN:600519', now, 'Asia/Shanghai')) is None
+
+
+def test_prior_plans_bulk_fills_all_hit_keys_with_trimmed_fields(host):
+    """批量版一次读取多键并保持单键语义：命中的裁剪字段齐全，未命中不出现。"""
+    from datetime import timedelta
+    from src.modules.research.orchestration.evidence import prior_plans
+    engine, _ = host
+    now = datetime.now(timezone.utc)
+    day = now.astimezone(__import__('zoneinfo').ZoneInfo('Asia/Shanghai')).date().isoformat()
+    with Session(engine) as db, db.begin():
+        db.add(AnalysisHistory(agent_name='premarket_outlook', stock_symbol='*', analysis_date=day, content='',
+            created_at=now - timedelta(hours=1), updated_at=now - timedelta(hours=1), raw_data={
+                'suggestions': {
+                    'CN:600519': {'outlook': 'bullish', 'action': 'buy', 'reason': 'PRIVATE_CASH_PROSE',
+                        'triggers': ['Break resistance'], 'invalidations': ['Break support']},
+                    'CN:000001': {'outlook': 'neutral', 'action': 'watch'},
+                }}))
+    out = asyncio.run(prior_plans(['CN:600519', 'CN:000001', 'CN:300750'], now, 'Asia/Shanghai'))
+    assert set(out) == {'CN:600519', 'CN:000001'}
+    assert out['CN:600519']['action'] == 'buy'
+    assert out['CN:600519']['analysis_date'] == day
+    assert out['CN:600519']['triggers'] == ['Break resistance']
+    assert 'reason' not in out['CN:600519']
+    assert out['CN:000001']['outlook'] == 'neutral'

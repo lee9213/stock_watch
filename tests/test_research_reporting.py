@@ -55,6 +55,14 @@ def test_report_recovers_readable_sections_without_changing_plan(sample, agent, 
     assert "HK:12345 技术结论" not in cn_section
 
 
+def test_low_data_quality_adds_header_notice(sample):
+    keys, research = sample
+    low = build_report("premarket_outlook", research, scope=keys, as_of="2026-10-19T10:00:00Z", quality_overview={"min_score": 55})
+    assert "数据质量提示" in low["content"] and "55" in low["content"]
+    ok = build_report("premarket_outlook", research, scope=keys, as_of="2026-10-19T10:00:00Z", quality_overview={"min_score": 88})
+    assert "数据质量提示" not in ok["content"]
+
+
 def test_incomplete_results_remain_drafts_and_missing_market_is_explicit(sample):
     keys, research = sample
     research.update(completion="budget_exhausted", reason="test budget", recommendations=[])

@@ -95,7 +95,7 @@ class ResearchModelGateway:
             except Exception:
                 pass
         calls = [c.model_dump() for c in (message.tool_calls or [])]
-        return ModelReply(content, str(getattr(reply, "model", None) or label), calls, usage, reply.choices[0].finish_reason or "")
+        return ModelReply(content, str(getattr(reply, "model", None) or label), calls, usage, reply.choices[0].finish_reason or "", label)
 
     async def complete(self, *, role, messages, tools, schema, max_output_tokens, timeout, before_attempt):
         raw_candidates = (

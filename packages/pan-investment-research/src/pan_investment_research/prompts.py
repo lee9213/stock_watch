@@ -21,7 +21,7 @@ ROLE_GUIDANCE = {
 }
 
 SESSION_GUIDANCE = {
-    "premarket": "Plan today's opening scenarios, overnight market transmission, catalysts, support/resistance and conditional responses. Do not assume today's opening/closing prices are already known. Analyze the scoped stocks independently of whether a postmarket report exists.",
+    "premarket": "Plan today's opening scenarios, overnight news and catalyst transmission, support/resistance and conditional responses. Index snapshots are captured facts; when no overnight overseas market data is supplied, do not invent it. If a prior postmarket review is supplied, reassess it as a dated view rather than an instruction. Do not assume today's opening/closing prices are already known. Analyze the scoped stocks independently of whether a postmarket report exists.",
     "postmarket": "Review the supplied session's market context, each stock's technical/flow/event evidence, portfolio differences and next-session focus. Distinguish observed closing facts from intraday snapshots and avoid calling an unfinished session a closing fact.",
     "intraday": "Focus on what changed at the captured time, whether the move exceeds normal ATR volatility, immediate levels and when the view fails. Future closing confirmation belongs to a plan condition. Avoid repeating unchanged background or manufacturing an alert from missing evidence.",
 }

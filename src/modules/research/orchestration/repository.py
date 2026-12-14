@@ -121,7 +121,8 @@ async def commit(run_id, agent, prepared, research, result, snapshots, targets, 
                 save_agent_prediction_outcome(agent_name=agent.name, stock_symbol=symbol, stock_market=market,
                     prediction_date=day, horizon_days=horizon, action=rec.action, action_label=suggestion["action_label"],
                     prediction_group_id=prediction_id, confidence=rec.confidence,
-                    meta={"run_id": run_id, "suggestion_state": suggestion}, db_session=db)
+                    meta={"run_id": run_id, "suggestion_state": suggestion}, db_session=db,
+                    dedupe_pending=agent.name == "intraday_monitor")
         # 单只标的研究（如 intraday_monitor 逐只模式）按具体股票代码独立落库，
         # 避免同一天多只自选股的分析历史互相覆盖在 stock_symbol="*" 上。
         history_symbol = (

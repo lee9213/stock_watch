@@ -1,13 +1,11 @@
 """Session collection for the mandatory investment-research graph."""
-import asyncio
 import logging
 import time
 from datetime import datetime
 
 from src.modules.automation.base import AgentContext
-from src.modules.automation.session_research import SessionResearchAgent
-from src.modules.research.context_builder import ContextBuilder
-from src.modules.research.signals import SignalPackBuilder
+from src.modules.automation.session_research import SessionResearchAgent, collect_batch_context
+from src.modules.research.orchestration.reporting import LOW_QUALITY_SCORE_THRESHOLD
 from src.platform.observability.log_context import get_log_context
 
 logger = logging.getLogger(__name__)
@@ -33,21 +31,25 @@ class PremarketOutlookAgent(SessionResearchAgent):
             ",".join(symbols[:12]),
         )
 
-        # 2. 隔夜指数（当前仅保留 A 股，不再拉取美股指数）
-        us_indices = []
+        # 2. 隔夜指数：按自选股涉及的市场取大盘快照（当前仅 A 股有数据源）
+        indices = []
+        seen_markets = set()
+        from src.modules.automation.daily_report import DailyReportAgent
 
-        # 3/4. SignalPack（技术面+持仓+新闻）
-        builder = SignalPackBuilder()
-        sym_list = [(s.symbol, s.market, s.name) for s in context.watchlist]
-        packs = await builder.build_for_symbols(
-            symbols=sym_list,
-            include_news=True,
-            news_hours=72,
-            portfolio=context.portfolio,
-            include_technical=True,
-            include_capital_flow=True,
-            include_events=True,
-            events_days=7,
+        for s in context.watchlist:
+            if s.market in seen_markets:
+                continue
+            seen_markets.add(s.market)
+            try:
+                indices.extend(
+                    await DailyReportAgent()._fetch_index_for_market(s.market) or []
+                )
+            except Exception as e:
+                logger.warning("[%s] 指数快照获取失败 %s: %s", trace_id, s.market, e)
+
+        # 3/4. SignalPack + 上下文（与盘后复盘共用同一装配）
+        packs, context_pack = await collect_batch_context(
+            self, context, realtime_hours=18, extended_hours=72, history_days=30, kline_days=120,
         )
         quote_ok = 0
         technical_ok = 0
@@ -72,25 +74,12 @@ class PremarketOutlookAgent(SessionResearchAgent):
             event_total,
         )
 
-        context_builder = ContextBuilder()
-        context_pack = await context_builder.build_symbol_contexts(
-            agent_name=self.name,
-            context=context,
-            packs=packs,
-            realtime_hours=12,
-            extended_hours=72,
-            history_days=30,
-            kline_days=120,
-            # 同 daily_report：盘前分析一天一次，快照落库；_research_collect 只表示
-            # 本轮走证据编排管线，不是「跳过持久化」的意思。
-            persist_snapshot=True,
-        )
         symbol_contexts = context_pack.get("symbols", {}) or {}
         quality_overview = context_pack.get("quality_overview", {}) or {}
         low_quality = []
         for sym, item in symbol_contexts.items():
             score = ((item.get("data_quality") or {}).get("score") or 0)
-            if int(score) < 70:
+            if int(score) < LOW_QUALITY_SCORE_THRESHOLD:
                 low_quality.append(f"{sym}:{score}")
         logger.info(
             "[%s] 上下文构建完成: symbol_ctx=%s avg=%s min=%s max=%s low_quality=%s",
@@ -102,39 +91,37 @@ class PremarketOutlookAgent(SessionResearchAgent):
             ",".join(low_quality[:8]) if low_quality else "-",
         )
 
-        # Flatten news for headline section (优先实时，其次扩展，再次历史记忆)
+        # Flatten news for headline section：实时/扩展/历史记忆合并去重，按重要性取头部
         news_items = []
         try:
+            merged = []
             seen = set()
             for sym in [s.symbol for s in context.watchlist]:
                 ctx = symbol_contexts.get(sym) or {}
                 layered = (ctx.get("news") or {})
-                candidates = (
-                    layered.get("realtime")
-                    or layered.get("extended")
-                    or layered.get("history")
-                    or []
-                )
-                for it in candidates[:3]:
+                candidates = [
+                    *(layered.get("realtime") or []),
+                    *(layered.get("extended") or []),
+                    *(layered.get("history") or []),
+                ]
+                for it in candidates:
                     key = (it.get("source"), it.get("external_id"), it.get("title"))
                     if key in seen:
                         continue
                     seen.add(key)
-                    news_items.append(
+                    merged.append(
                         {
                             "source": it.get("source"),
                             "title": it.get("title"),
                             "content": it.get("content") or "",
-                            "time": str(it.get("time") or "").split(" ")[-1],
+                            "time": str(it.get("time") or it.get("publish_time") or ""),
                             "symbols": it.get("symbols") or [sym],
                             "importance": it.get("importance") or 0,
                             "url": it.get("url"),
                         }
                     )
-                    if len(news_items) >= 10:
-                        break
-                if len(news_items) >= 10:
-                    break
+            merged.sort(key=lambda it: int(it.get("importance") or 0), reverse=True)
+            news_items = merged[:10]
         except Exception as e:
             logger.warning("[%s] 头条新闻组装失败: %s", trace_id, e)
             news_items = []
@@ -146,7 +133,7 @@ class PremarketOutlookAgent(SessionResearchAgent):
         )
 
         return {
-            "us_indices": us_indices,
+            "indices": indices,
             "signal_packs": packs,
             "symbol_contexts": symbol_contexts,
             "quality_overview": quality_overview,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -27,11 +28,59 @@ _SOURCE_POLICY_TTL_SEC = 30.0
 _SOURCE_POLICY_LOCK = threading.Lock()
 _SOURCE_POLICY_CACHE: dict[str, tuple[float, list[tuple[str, dict]], bool]] = {}
 
+# 进程级短 TTL 缓存：盘中每 5 分钟一轮都会重建 builder，实例缓存起不到跨轮作用，
+# 新闻/公告/技术指标会被全量重抓。价格保持每轮实时，这里只缓存慢变数据。
+# 各 TTL 可用环境变量覆盖（秒，<=0 关闭该域缓存）；盘中节奏默认值已按轮询周期调优。
+def _ttl_from_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return default
+
+
+_RUN_CACHE_TTL_SEC = {
+    "technical": _ttl_from_env("SIGNAL_PACK_TECHNICAL_TTL_SEC", 300.0),
+    "news": _ttl_from_env("SIGNAL_PACK_NEWS_TTL_SEC", 180.0),
+    "events": _ttl_from_env("SIGNAL_PACK_EVENTS_TTL_SEC", 600.0),
+    "capital_flow": _ttl_from_env("SIGNAL_PACK_FLOW_TTL_SEC", 180.0),
+}
+_RUN_CACHE_LOCK = threading.Lock()
+_RUN_CACHE: dict[tuple[str, tuple], tuple[float, object]] = {}
+
+
+def _cache_get(kind: str, key: tuple):
+    with _RUN_CACHE_LOCK:
+        entry = _RUN_CACHE.get((kind, key))
+        if entry is None:
+            return False, None
+        if entry[0] <= time.monotonic():
+            _RUN_CACHE.pop((kind, key), None)
+            return False, None
+        return True, entry[1]
+
+
+def _cache_set(kind: str, key: tuple, value: object) -> None:
+    ttl = _RUN_CACHE_TTL_SEC.get(kind, 0.0)
+    if ttl <= 0:
+        return
+    with _RUN_CACHE_LOCK:
+        _RUN_CACHE[(kind, key)] = (time.monotonic() + ttl, value)
+
+
+def invalidate_signal_pack_caches() -> None:
+    """清空跨轮共享缓存（数据源配置变化或测试隔离时调用）。"""
+    with _RUN_CACHE_LOCK:
+        _RUN_CACHE.clear()
+
 
 def invalidate_source_policy_cache() -> None:
     """清空 SignalPack 数据源策略缓存。"""
     with _SOURCE_POLICY_LOCK:
         _SOURCE_POLICY_CACHE.clear()
+    invalidate_signal_pack_caches()
 
 
 @dataclass(frozen=True)
@@ -258,6 +307,11 @@ class SignalPackBuilder:
             for sym, market, _ in symbols:
                 key = (market, sym)
                 if key not in self._tech_cache:
+                    hit, cached = _cache_get("technical", key)
+                    if hit:
+                        self._tech_cache[key] = dict(cached[0]) if isinstance(cached[0], dict) else cached[0]
+                        self._tech_source_cache[key] = cached[1]
+                if key not in self._tech_cache:
                     if kline_disabled:
                         self._tech_cache[key] = {"error": "K线数据源已禁用"}
                         self._tech_source_cache[key] = "disabled"
@@ -279,6 +333,7 @@ class SignalPackBuilder:
                                 collector.get_kline_summary, sym
                             )
                             self._tech_source_cache[key] = supported_kline[0]
+                            _cache_set("technical", key, (dict(self._tech_cache[key]), supported_kline[0]))
                         except Exception as e:
                             self._tech_cache[key] = {"error": str(e) or "获取K线失败"}
                             self._tech_source_cache.setdefault(key, "unavailable")
@@ -301,16 +356,21 @@ class SignalPackBuilder:
                 int(news_hours),
             )
             if key not in self._news_cache:
-                try:
-                    collector = NewsCollector.from_database()
-                    all_news = await collector.fetch_all(
-                        symbols=sorted(symbol_set),
-                        since_hours=news_hours,
-                    )
-                    self._news_cache[key] = all_news
-                except Exception as e:
-                    logger.warning(f"SignalPack news 采集失败: {e}")
-                    self._news_cache[key] = []
+                hit, cached = _cache_get("news", key)
+                if hit:
+                    self._news_cache[key] = cached
+                else:
+                    try:
+                        collector = NewsCollector.from_database()
+                        all_news = await collector.fetch_all(
+                            symbols=sorted(symbol_set),
+                            since_hours=news_hours,
+                        )
+                        self._news_cache[key] = all_news
+                        _cache_set("news", key, all_news)
+                    except Exception as e:
+                        logger.warning(f"SignalPack news 采集失败: {e}")
+                        self._news_cache[key] = []
 
             for it in self._news_cache[key]:
                 # attach to each symbol
@@ -353,6 +413,11 @@ class SignalPackBuilder:
                         for sym in cn_symbols:
                             key = (MarketCode.CN, sym)
                             if key not in self._flow_cache:
+                                hit, cached = _cache_get("capital_flow", key)
+                                if hit:
+                                    self._flow_cache[key] = cached[0]
+                                    self._flow_source_cache[key] = cached[1]
+                            if key not in self._flow_cache:
                                 if not supported_flow:
                                     self._flow_cache[key] = {"error": "无可用资金流向数据源"}
                                     self._flow_source_cache[key] = "unavailable"
@@ -370,6 +435,7 @@ class SignalPackBuilder:
                                             collector.get_capital_flow_summary, sym
                                         )
                                         self._flow_source_cache[key] = supported_flow[0]
+                                        _cache_set("capital_flow", key, (self._flow_cache[key], supported_flow[0]))
                                     except Exception as e:
                                         self._flow_cache[key] = {
                                             "error": str(e) or "获取资金流向失败"
@@ -394,6 +460,11 @@ class SignalPackBuilder:
         events_by_symbol: dict[str, list[dict]] = {}
         events_key = (",".join(sorted(symbol_set)), int(events_days))
         if include_events:
+            if events_key not in self._events_cache:
+                hit, cached = _cache_get("events", events_key)
+                if hit:
+                    self._events_cache[events_key] = cached[0]
+                    self._events_source_cache[events_key] = cached[1]
             if events_key not in self._events_cache:
                 if events_disabled:
                     self._events_cache[events_key] = []
@@ -446,6 +517,13 @@ class SignalPackBuilder:
                         logger.warning(f"SignalPack events 采集失败: {last_err}")
                         self._events_cache[events_key] = []
                         self._events_source_cache[events_key] = "unavailable"
+
+                if self._events_source_cache.get(events_key) != "unavailable":
+                    _cache_set(
+                        "events",
+                        events_key,
+                        (self._events_cache[events_key], self._events_source_cache.get(events_key, "unavailable")),
+                    )
 
             for it in self._events_cache.get(events_key, []):
                 for sym in it.get("symbols") or []:

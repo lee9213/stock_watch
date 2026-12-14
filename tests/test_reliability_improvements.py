@@ -47,12 +47,11 @@ def test_pending_detection_does_not_write_schema(tmp_path):
 
 def test_all_persistent_paths_follow_data_dir(tmp_path, monkeypatch):
     from src.platform.runtime.paths import get_data_dir
-    from src.modules.strategy.intraday_event_gate import _state_path
     from src.modules.research.orchestration.signals import _path
     from src.modules.administration.api.settings import _avatar_dir
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     assert get_data_dir() == tmp_path.resolve()
-    for path in (_state_path(), _path(), _avatar_dir()):
+    for path in (_path(), _avatar_dir()):
         assert Path(path).resolve().is_relative_to(tmp_path.resolve())
 
 

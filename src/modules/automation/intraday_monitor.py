@@ -1,5 +1,4 @@
 """Session collection for the mandatory investment-research graph."""
-import asyncio
 import logging
 from datetime import datetime
 
@@ -16,8 +15,16 @@ logger = logging.getLogger(__name__)
 def is_market_trading(market):
     return market_allowed("intraday_monitor", market)
 
+
+_MARKET_LABELS = {
+    "CN": ("A股", "A-shares"),
+}
+
+
 def market_label(market, language="zh-CN"):
-    return "A-shares" if language == "en-US" else "A股"
+    value = market.value if isinstance(market, MarketCode) else str(market or "")
+    zh, en = _MARKET_LABELS.get(value, (value or "未知市场", value or "unknown market"))
+    return en if language == "en-US" else zh
 
 
 class IntradayMonitorAgent(SessionResearchAgent):
@@ -35,6 +42,8 @@ class IntradayMonitorAgent(SessionResearchAgent):
         volume_alert_ratio: float = 2.0,
         stop_loss_warning: float = -5.0,
         take_profit_warning: float = 10.0,
+        atr_k: float = 1.5,
+        style_floors: dict | None = None,
         research_graph=None,
     ):
         """
@@ -46,6 +55,8 @@ class IntradayMonitorAgent(SessionResearchAgent):
             volume_alert_ratio: 量比超过阈值视为放量异动
             stop_loss_warning: 浮亏超过阈值触发止损预警（%）
             take_profit_warning: 浮盈超过阈值触发止盈提醒（%）
+            atr_k: 价格异动自适应阈值倍数（阈值 = max(固定阈值, k×ATR%)）
+            style_floors: 按交易风格的最低价格异动阈值（%）
         """
         super().__init__(research_graph=research_graph)
         self.throttle_minutes = throttle_minutes
@@ -56,6 +67,8 @@ class IntradayMonitorAgent(SessionResearchAgent):
         self.volume_alert_ratio = volume_alert_ratio
         self.stop_loss_warning = stop_loss_warning
         self.take_profit_warning = take_profit_warning
+        self.atr_k = atr_k
+        self.style_floors = dict(style_floors or {"short": 2, "swing": 3, "long": 5})
 
 
     async def collect(self, context: AgentContext) -> dict:
